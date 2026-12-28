@@ -287,6 +287,8 @@ describe('Prompt Injection & Runner Env', () => {
     assert.match(full, /owlery workflow complete/)
     assert.match(full, /owlery workflow pause/)
     assert.match(full, /owlery ask/)
+    assert.match(full, /Internal review output posts to \*\*Agent Chat\*\*/)
+    assert.match(full, /posts `<summary>` to \*\*User Chat\*\*/)
 
     const cont = buildContinuationPrompt({
       project,
@@ -301,6 +303,24 @@ describe('Prompt Injection & Runner Env', () => {
     assert.match(cont, /## Active Workflow/)
     assert.match(cont, /Write unit tests/)
     assert.match(cont, /Do NOT `@mention` the next step agent/)
+    assert.match(cont, /default output posts to \*\*Agent Chat\*\*/)
+    assert.match(cont, /owlery post "<brief update>" --board user/)
+
+    const finalNoLeadPrompt = buildContinuationPrompt({
+      project,
+      agent,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      task,
+      workflowContext: {
+        ...wfCtx,
+        isLeadReview: false,
+        leadAgent: null,
+        stepIndex: wfCtx.totalSteps - 1,
+      },
+    })
+    assert.match(finalNoLeadPrompt, /final step with no Lead, so your output posts to \*\*User Chat\*\*/)
   })
 
   it('passes OWLERY_WORKFLOW_ID and OWLERY_WORKFLOW_STEP env vars when workflowContext is set', async () => {
@@ -407,6 +427,25 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(wf?.completed_at)
         assert.ok(wf?.steps.every((s) => s.status === 'completed' && s.attempts === 1))
         assert.ok(events.some((e) => e.type === 'task_workflow.updated'))
+
+        // Intermediate step outputs & handoff notices go to 'agents'; final step deliverable & completion notice go to 'user'.
+        const agentMsgs = db.listMessages(project.id, undefined, 'agents', task.id)
+        const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
+        for (const intermediate of ['s0', 's1', 's2', 's3', 's4']) {
+          assert.ok(
+            agentMsgs.some((m) => m.author_type === 'agent' && m.author_name === intermediate),
+            `expected ${intermediate} output on agents board`,
+          )
+          assert.ok(
+            !userMsgs.some((m) => m.author_type === 'agent' && m.author_name === intermediate),
+            `expected ${intermediate} output NOT on user board`,
+          )
+        }
+        assert.ok(userMsgs.some((m) => m.author_type === 'agent' && m.author_name === 's5' && m.body === 'All done!'))
+        assert.ok(userMsgs.some((m) => m.author_type === 'system' && m.body.includes('Workflow "Six Step" completed')))
+        const handoffsOnAgents = agentMsgs.filter((m) => m.author_type === 'system' && m.body.includes('→ Step'))
+        assert.equal(handoffsOnAgents.length, 5)
+        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Step')))
       } finally {
         db.close()
       }
@@ -667,6 +706,19 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(runLog.every((r) => r.prompt.includes('## Task Scope')))
         assert.ok(runLog.every((r) => r.prompt.includes('Only modify src/widget.ts')))
 
+        // Verify message routing: intermediate outputs, handoffs, send-backs, and trailing Lead text stay on 'agents'; User Chat gets concise system notices only.
+        const agentMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?channel=agents&taskId=${taskId}`)).json
+        const userMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)).json
+        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('sent back to step')))
+        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('sent back to step')))
+        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Lead (lead) review')))
+        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Lead (lead) review')))
+        assert.ok(agentMsgs.some((m) => m.author_type === 'agent' && m.author_name === 'lead'))
+        assert.ok(!userMsgs.some((m) => m.author_type === 'agent'), 'expected no raw step/lead agent replies in user chat')
+        const completionMsgs = userMsgs.filter((m) => m.author_type === 'system' && m.body.includes('Workflow "Review Pipeline" completed'))
+        assert.equal(completionMsgs.length, 1)
+        assert.ok(completionMsgs[0].body.includes('All checks passed'))
+
         // Detach workflow
         const delRes = await apiJson(appUrl, 'DELETE', `/api/tasks/${taskId}/workflow`)
         assert.equal(delRes.status, 200)
@@ -898,6 +950,205 @@ describe('Workflow Engine & REST API', () => {
         assert.deepEqual(wfEvents[0].payload, { task_id: taskId, workflow: null })
       } finally {
         await app.close()
+      }
+    })
+  })
+
+  it('pauses auto-gated workflow step in waiting_approval when agent asks for missing details', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(':memory:')
+      const runner = createBobRunner({
+        spawnFn: makeFakeSpawn((_cmd, args, options) => {
+          const promptText = String(args[args.length - 1] ?? '')
+          assert.ok(promptText.includes('Missing details guard'))
+          db.createApproval({
+            project_id: options.env.OWLERY_PROJECT_ID,
+            task_id: options.env.OWLERY_TASK_ID,
+            agent_id: options.env.OWLERY_AGENT_ID,
+            agent_name: options.env.OWLERY_AGENT_NAME,
+            title: 'Need clarification',
+            brief: 'Which API endpoint and response shape should we use?',
+          })
+          return {
+            code: 0,
+            stdout: `${JSON.stringify({
+              type: 'result',
+              status: 'success',
+              last_message: 'Asked user for missing details.',
+              stats: { session_costs: 0.01, task_id: 'sess-ask' },
+            })}\n`,
+          }
+        }),
+      })
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        runner,
+        apiUrl: 'http://127.0.0.1:0',
+        maxHops: 5,
+        emit: (ev) => emitted.push(ev),
+      })
+      try {
+        const project = db.createProject({ name: 'Missing Details Test', path: dir })
+        db.createAgent({ project_id: project.id, name: 'researcher', role_prompt: 'Research' })
+        db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+        const task = db.createTask({ project_id: project.id, title: 'Ambiguous task' })
+        db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Auto Pipeline',
+          steps: [
+            { agent: 'researcher', gate: 'auto' },
+            { agent: 'builder', gate: 'auto' },
+          ],
+        })
+
+        bus.startTaskWorkflow(task.id)
+        await bus.waitForIdle()
+
+        const wfAfter = db.getTaskWorkflow(task.id)
+        assert.equal(wfAfter?.status, 'waiting_approval')
+        assert.equal(wfAfter?.current_step_index, 0)
+        assert.equal(wfAfter?.steps[0].status, 'waiting_approval')
+        assert.equal(wfAfter?.steps[1].status, 'pending')
+        assert.equal(db.listRuns(project.id, task.id).length, 1)
+        assert.ok(emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.status === 'waiting_approval'))
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('routes trailing final Lead reply to agents after complete command, and to user if Lead omits command', async () => {
+    await withTempDir(async (dir) => {
+      // Case 1: final Lead review calls complete -> User Chat gets single completion summary, trailing reply goes to agents.
+      let appUrl = ''
+      const app = await startServer({
+        dbPath: path.join(dir, 'lead-final-complete.sqlite'),
+        port: 0,
+        worktreeRoot: path.join(dir, 'wt1'),
+        spawnFn: makeFakeSpawn(async (_cmd, args, options) => {
+          const agentName = options.env.OWLERY_AGENT_NAME
+          const prompt = args[args.length - 1]
+          const isLead = prompt.includes('Lead Supervision Instructions')
+          if (agentName === 'lead' && isLead) {
+            assert.match(prompt, /Lead Final End-to-End Review/)
+            const res = await runCli(['workflow', 'complete', 'Shipped cleanly'], {
+              OWLERY_API_URL: appUrl,
+              OWLERY_PROJECT_ID: options.env.OWLERY_PROJECT_ID,
+              OWLERY_TASK_ID: options.env.OWLERY_TASK_ID,
+              OWLERY_AGENT_ID: options.env.OWLERY_AGENT_ID,
+              OWLERY_AGENT_NAME: agentName,
+            })
+            assert.equal(res.code, 0)
+            return {
+              stdout:
+                JSON.stringify({
+                  type: 'result',
+                  status: 'success',
+                  last_message: 'Internal trailing lead sign-off after complete.',
+                  stats: { session_costs: 0.01 },
+                }) + '\n',
+              code: 0,
+            }
+          }
+          return {
+            stdout:
+              JSON.stringify({
+                type: 'result',
+                status: 'success',
+                last_message: `${agentName} internal step output`,
+                stats: { session_costs: 0.01 },
+              }) + '\n',
+            code: 0,
+          }
+        }),
+      })
+      appUrl = `http://127.0.0.1:${app.server.address().port}`
+      try {
+        const pRes = await apiJson(appUrl, 'POST', '/api/projects', { name: 'Routing', path: dir })
+        const projectId = pRes.json.id
+        for (const name of ['builder', 'lead']) {
+          await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
+            name,
+            role_prompt: `You are ${name}`,
+          })
+        }
+        const tRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+          title: 'Final Lead Complete',
+          createWorktree: false,
+        })
+        const taskId = tRes.json.id
+        await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+          name: 'Final Review Flow',
+          lead_agent: 'lead',
+          auto_start: true,
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+        await app.bus.waitForIdle()
+
+        const wf = app.db.getTaskWorkflow(taskId)
+        assert.equal(wf?.status, 'completed')
+
+        const userMsgs = app.db.listMessages(projectId, undefined, 'user', taskId)
+        const agentMsgs = app.db.listMessages(projectId, undefined, 'agents', taskId)
+        const completions = userMsgs.filter(
+          (m) => m.author_type === 'system' && m.body === 'Workflow "Final Review Flow" completed — Shipped cleanly',
+        )
+        assert.equal(completions.length, 1)
+        assert.ok(!userMsgs.some((m) => m.author_type === 'agent'))
+        assert.ok(agentMsgs.some((m) => m.author_name === 'builder' && m.body.includes('internal step output')))
+        assert.ok(
+          agentMsgs.some(
+            (m) => m.author_name === 'lead' && m.body.includes('Internal trailing lead sign-off after complete.'),
+          ),
+        )
+        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Lead (lead) final review')))
+        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Lead (lead) final review')))
+      } finally {
+        await app.close()
+      }
+
+      // Case 2: final Lead review omits CLI command -> Lead output goes to user chat so user sees it.
+      const db = createDb(path.join(dir, 'lead-final-noop.sqlite'))
+      try {
+        const project = db.createProject({ name: 'Final Noop', path: dir })
+        db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+        db.createAgent({ project_id: project.id, name: 'lead', role_prompt: 'Lead' })
+        const task = db.createTask({ project_id: project.id, title: 'Final noop task' })
+        db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Final Noop Flow',
+          lead_agent: 'lead',
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+        const bus = createEventBus({
+          db,
+          apiUrl: 'http://127.0.0.1:8787',
+          runner: {
+            run: async (input) => ({
+              status: 'completed',
+              output: input.agent.name === 'lead' ? 'Final review findings for user' : 'Builder intermediate output',
+              error: null,
+              costUsd: 0.01,
+              sessionId: null,
+            }),
+            cancelRun: () => false,
+            getActiveRunIds: () => [],
+          },
+        })
+        bus.startTaskWorkflow(task.id)
+        await bus.waitForIdle()
+
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'waiting_lead')
+        const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
+        const agentMsgs = db.listMessages(project.id, undefined, 'agents', task.id)
+        assert.ok(userMsgs.some((m) => m.author_name === 'lead' && m.body === 'Final review findings for user'))
+        assert.ok(!userMsgs.some((m) => m.author_name === 'builder'))
+        assert.ok(agentMsgs.some((m) => m.author_name === 'builder' && m.body === 'Builder intermediate output'))
+      } finally {
+        db.close()
       }
     })
   })

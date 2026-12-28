@@ -328,14 +328,20 @@ function formatWorkflowContext(wf: WorkflowContext | null | undefined): string[]
       `- \`owlery workflow status\` — inspect current workflow state`,
       `- \`owlery workflow advance ["note"]\` — approve this step and advance to the next step`,
       `- \`owlery workflow send-back <stepIndexOrAgentName> "<feedback>"\` — send work back for revisions (counts toward loop limit)`,
-      `- \`owlery workflow complete "<summary>"\` — mark the entire workflow complete`,
+      `- \`owlery workflow complete "<summary>"\` — mark the entire workflow complete (posts \`<summary>\` to **User Chat** for the user)`,
       `- \`owlery workflow pause "<reason>"\` — pause the workflow for human review`,
       `- \`owlery ask "<title>" "<brief>"\` — escalate a decision to the user's Needs You inbox`,
+      `- **Board routing**: Internal review output posts to **Agent Chat**. Calling \`owlery workflow complete "<summary>"\` posts \`<summary>\` to **User Chat** for the user.`,
     )
   } else {
+    const isFinalNoLead = !wf.leadAgent && wf.stepIndex === wf.totalSteps - 1
     lines.push(
       ``,
       `**Automated pipeline**: Owlery handles pipeline advancement automatically when your run completes. Do NOT \`@mention\` the next step agent unless asking for help outside the pipeline.`,
+      isFinalNoLead
+        ? `- **Board routing**: This is the final step with no Lead, so your output posts to **User Chat**.`
+        : `- **Board routing**: Your default output posts to **Agent Chat** for handoff to the next agent/Lead. Use \`owlery post "<brief update>" --board user\` only for concise user-facing updates.`,
+      `- **Missing details guard**: If required details, context, or acceptance criteria are missing or ambiguous, do NOT guess or start making changes — ask the user via \`owlery ask "<title>" "<what you need>"\` (Needs You) before proceeding.`,
     )
   }
   return lines

@@ -216,6 +216,7 @@ export function createEventBus(options: EventBusOptions) {
     stepIndex: number,
     promptOverride: string | null,
     reviewNote?: string | null,
+    handoffNotice?: string | null,
   ): TaskWorkflow {
     const budget = isBudgetExceeded(wf, wf.task_id)
     if (budget.exceeded) {
@@ -282,6 +283,10 @@ export function createEventBus(options: EventBusOptions) {
       ? promptOverride.trim()
       : defaultPromptLines.join('\n')
 
+    if (handoffNotice) {
+      postSystemMessage(wf.project_id, wf.task_id, handoffNotice, 'agents')
+    }
+
     const run = enqueueTask(agent, null, finalPrompt, 0, wf.task_id, wfCtx)
     const stepsWithRun: TaskWorkflowStepState[] = nextSteps.map((s, idx) =>
       idx === stepIndex ? { ...s, run_id: run.id } : s,
@@ -338,7 +343,15 @@ export function createEventBus(options: EventBusOptions) {
       if (isFinalReview || stepIndex + 1 >= wf.steps.length) {
         return finishWorkflowCompleted(wf, reviewNote)
       }
-      return dispatchWorkflowStep(wf, stepIndex + 1, null, reviewNote)
+      const curStep = wf.steps[stepIndex]
+      const nextStep = wf.steps[stepIndex + 1]
+      return dispatchWorkflowStep(
+        wf,
+        stepIndex + 1,
+        null,
+        reviewNote,
+        `Workflow "${wf.name}": Step ${stepIndex + 1} (${curStep.agent}) → Step ${stepIndex + 2} (${nextStep.agent})`,
+      )
     }
 
     const leadAgent = db.getAgentByName(wf.project_id, wf.lead_agent)
@@ -364,6 +377,16 @@ export function createEventBus(options: EventBusOptions) {
         last_error: null,
       }) ?? wf
     emitTaskWorkflow(waitingWf)
+
+    const stepAgent = wf.steps[stepIndex]?.agent ?? ''
+    postSystemMessage(
+      wf.project_id,
+      wf.task_id,
+      isFinalReview
+        ? `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Lead (${wf.lead_agent}) final review`
+        : `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Lead (${wf.lead_agent}) review`,
+      'agents',
+    )
 
     const wfCtx = buildWorkflowContext(waitingWf, stepIndex, true, isFinalReview, reviewNote)
     const prompt = isFinalReview
@@ -790,8 +813,22 @@ export function createEventBus(options: EventBusOptions) {
         const hasOtherAgentMention = mentions.some(
           (m) => m !== selfLower && projectAgents.some((a) => a.name.toLowerCase() === m),
         )
-        const replyChannel: MessageChannel =
-          hasOtherAgentMention || item.triggerMessage?.channel === 'agents' ? 'agents' : 'user'
+        let replyChannel: MessageChannel
+        if (item.workflowContext) {
+          const wfCtx = item.workflowContext
+          const leadAlreadyActedPreview =
+            wfCtx.isLeadReview && handledLeadRunIds.has(item.runId)
+          const isFinalNoLeadStep =
+            !wfCtx.isLeadReview &&
+            !wfCtx.leadAgent &&
+            wfCtx.stepIndex === wfCtx.totalSteps - 1
+          const isUnhandledFinalLeadReview =
+            wfCtx.isLeadReview && Boolean(wfCtx.isFinalReview) && !leadAlreadyActedPreview
+          replyChannel = isFinalNoLeadStep || isUnhandledFinalLeadReview ? 'user' : 'agents'
+        } else {
+          replyChannel =
+            hasOtherAgentMention || item.triggerMessage?.channel === 'agents' ? 'agents' : 'user'
+        }
 
         const runMessages = db
           .listMessages(project.id, undefined, undefined, item.taskId)
@@ -964,6 +1001,23 @@ export function createEventBus(options: EventBusOptions) {
           continue
         }
 
+        const pendingApprovalCreated = db
+          .listApprovals(project.id, 'pending')
+          .some((a) => a.task_id === item.taskId && a.created_at >= startedAt)
+        if (pendingApprovalCreated) {
+          const approvalSteps = completedSteps.map((s, idx) =>
+            idx === wfCtx.stepIndex ? { ...s, status: 'waiting_approval' as const } : s,
+          )
+          const waitingWf =
+            db.updateTaskWorkflow(savedWf.id, {
+              status: 'waiting_approval',
+              steps: approvalSteps,
+              last_error: null,
+            }) ?? savedWf
+          emitTaskWorkflow(waitingWf)
+          continue
+        }
+
         const selfName = latestAgent?.name ?? agent.name
         if (step.gate === 'approval') {
           const approvalSteps = completedSteps.map((s, idx) =>
@@ -1009,7 +1063,14 @@ export function createEventBus(options: EventBusOptions) {
         } else {
           // gate === 'auto' (or 'lead' with no lead_agent)
           if (wfCtx.stepIndex + 1 < savedWf.steps.length) {
-            dispatchWorkflowStep(savedWf, wfCtx.stepIndex + 1, null)
+            const nextStep = savedWf.steps[wfCtx.stepIndex + 1]
+            dispatchWorkflowStep(
+              savedWf,
+              wfCtx.stepIndex + 1,
+              null,
+              null,
+              `Workflow "${savedWf.name}": Step ${wfCtx.stepIndex + 1} (${selfName}) → Step ${wfCtx.stepIndex + 2} (${nextStep.agent})`,
+            )
           } else if (savedWf.lead_agent) {
             dispatchLeadReview(savedWf, wfCtx.stepIndex, true)
           } else {
@@ -1279,7 +1340,15 @@ export function createEventBus(options: EventBusOptions) {
       }) ?? wf
 
     if (idx + 1 < updatedWf.steps.length) {
-      return dispatchWorkflowStep(updatedWf, idx + 1, null, cleanNote)
+      const curStep = updatedWf.steps[idx]
+      const nextStep = updatedWf.steps[idx + 1]
+      return dispatchWorkflowStep(
+        updatedWf,
+        idx + 1,
+        null,
+        cleanNote,
+        `Workflow "${updatedWf.name}": Step ${idx + 1} (${curStep.agent}) → Step ${idx + 2} (${nextStep.agent})`,
+      )
     }
     // Last step
     if (updatedWf.lead_agent && prevStatus === 'waiting_approval') {
@@ -1308,7 +1377,15 @@ export function createEventBus(options: EventBusOptions) {
       }) ?? wf
 
     if (idx + 1 < updatedWf.steps.length) {
-      return dispatchWorkflowStep(updatedWf, idx + 1, null)
+      const curStep = updatedWf.steps[idx]
+      const nextStep = updatedWf.steps[idx + 1]
+      return dispatchWorkflowStep(
+        updatedWf,
+        idx + 1,
+        null,
+        null,
+        `Workflow "${updatedWf.name}": Step ${idx + 1} (${curStep.agent}) skipped → Step ${idx + 2} (${nextStep.agent})`,
+      )
     }
     if (updatedWf.lead_agent) {
       return dispatchLeadReview(updatedWf, idx, true)
@@ -1370,6 +1447,7 @@ export function createEventBus(options: EventBusOptions) {
       wf.project_id,
       wf.task_id,
       `Workflow "${wf.name}" sent back to step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}]: ${cleanFeedback}`,
+      'agents',
     )
     const prompt = [
       `Revision requested for workflow "${wf.name}" step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}].`,
