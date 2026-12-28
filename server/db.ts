@@ -10,6 +10,120 @@ export type MessageChannel = 'user' | 'agents'
 export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 export type TaskStatus = 'open' | 'done'
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
+export type WorkflowStepGate = 'auto' | 'approval' | 'lead'
+export type TaskWorkflowStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'waiting_approval'
+  | 'waiting_lead'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+export type TaskWorkflowStepStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_lead'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+
+export interface WorkflowStepDef {
+  agent: string
+  instruction?: string
+  gate: WorkflowStepGate
+}
+
+export interface Workflow {
+  id: string
+  project_id: string
+  name: string
+  description: string
+  lead_agent: string | null
+  max_loops: number
+  max_cost_usd: number | null
+  steps: WorkflowStepDef[]
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateWorkflowInput {
+  project_id: string
+  name: string
+  description?: string
+  lead_agent?: string | null
+  max_loops?: number
+  max_cost_usd?: number | null
+  steps: WorkflowStepDef[]
+}
+
+export interface UpdateWorkflowInput {
+  name?: string
+  description?: string
+  lead_agent?: string | null
+  max_loops?: number
+  max_cost_usd?: number | null
+  steps?: WorkflowStepDef[]
+}
+
+export interface TaskWorkflowStepState {
+  agent: string
+  instruction?: string
+  gate: WorkflowStepGate
+  status: TaskWorkflowStepStatus
+  run_id?: string | null
+  summary?: string | null
+  attempts: number
+}
+
+export interface TaskWorkflow {
+  id: string
+  project_id: string
+  task_id: string
+  workflow_id: string | null
+  name: string
+  lead_agent: string | null
+  status: TaskWorkflowStatus
+  current_step_index: number
+  loop_count: number
+  max_loops: number
+  max_cost_usd: number | null
+  steps: TaskWorkflowStepState[]
+  last_error: string | null
+  created_at: string
+  updated_at: string
+  completed_at: string | null
+}
+
+export interface CreateTaskWorkflowInput {
+  project_id: string
+  task_id: string
+  workflow_id?: string | null
+  name: string
+  lead_agent?: string | null
+  status?: TaskWorkflowStatus
+  current_step_index?: number
+  loop_count?: number
+  max_loops?: number
+  max_cost_usd?: number | null
+  steps: WorkflowStepDef[] | TaskWorkflowStepState[]
+  last_error?: string | null
+  completed_at?: string | null
+}
+
+export interface UpdateTaskWorkflowInput {
+  name?: string
+  lead_agent?: string | null
+  status?: TaskWorkflowStatus
+  current_step_index?: number
+  loop_count?: number
+  max_loops?: number
+  max_cost_usd?: number | null
+  steps?: TaskWorkflowStepState[]
+  last_error?: string | null
+  completed_at?: string | null
+}
 
 export interface Project {
   id: string
@@ -76,6 +190,7 @@ export interface Task {
   project_id: string
   title: string
   description: string
+  scope: string
   status: TaskStatus
   branch_name: string | null
   worktree_path: string | null
@@ -95,6 +210,7 @@ export interface CreateTaskInput {
   project_id: string
   title: string
   description?: string
+  scope?: string
   status?: TaskStatus
   branch_name?: string | null
   worktree_path?: string | null
@@ -104,6 +220,7 @@ export interface CreateTaskInput {
 export interface UpdateTaskInput {
   title?: string
   description?: string
+  scope?: string
   status?: TaskStatus
   branch_name?: string | null
   worktree_path?: string | null
@@ -122,6 +239,7 @@ export interface Approval {
   next_agent: string | null
   next_prompt: string | null
   next_event: string | null
+  workflow_step_index: number | null
   status: ApprovalStatus
   decision_note: string | null
   created_at: string
@@ -138,6 +256,7 @@ export interface CreateApprovalInput {
   next_agent?: string | null
   next_prompt?: string | null
   next_event?: string | null
+  workflow_step_index?: number | null
 }
 
 export interface DecideApprovalInput {
@@ -370,6 +489,245 @@ function toRun(row: Record<string, unknown>): Run {
   }
 }
 
+const VALID_GATES = new Set<WorkflowStepGate>(['auto', 'approval', 'lead'])
+const VALID_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
+  'idle',
+  'running',
+  'paused',
+  'waiting_approval',
+  'waiting_lead',
+  'completed',
+  'failed',
+  'cancelled',
+])
+const VALID_STEP_STATUSES = new Set<TaskWorkflowStepStatus>([
+  'pending',
+  'running',
+  'waiting_approval',
+  'waiting_lead',
+  'completed',
+  'failed',
+  'skipped',
+])
+
+function normalizeLeadAgent(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'string') {
+    throw makeDbError('lead_agent must be a string or null', 400)
+  }
+  const trimmed = raw.replace(/^@+/, '').trim()
+  return trimmed || null
+}
+
+function validateMaxLoops(raw: unknown): number {
+  if (raw === undefined || raw === null) return 2
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 0) {
+    throw makeDbError('max_loops must be a non-negative integer', 400)
+  }
+  return num
+}
+
+function validateMaxCostUsd(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num < 0) {
+    throw makeDbError('max_cost_usd must be a non-negative number or null', 400)
+  }
+  return num
+}
+
+function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw makeDbError('steps must be a non-empty array', 400)
+  }
+  return raw.map((item, idx) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw makeDbError(`steps[${idx}] must be an object`, 400)
+    }
+    const obj = item as Record<string, unknown>
+    if (typeof obj.agent !== 'string') {
+      throw makeDbError(`steps[${idx}].agent is required`, 400)
+    }
+    const agent = obj.agent.replace(/^@+/, '').trim()
+    if (!agent) {
+      throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+    }
+    const gate = obj.gate as WorkflowStepGate
+    if (!VALID_GATES.has(gate)) {
+      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval, lead`, 400)
+    }
+    const instruction =
+      typeof obj.instruction === 'string' && obj.instruction.trim()
+        ? obj.instruction.trim()
+        : undefined
+    return instruction !== undefined ? { agent, instruction, gate } : { agent, gate }
+  })
+}
+
+function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw makeDbError('steps must be a non-empty array', 400)
+  }
+  return raw.map((item, idx) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw makeDbError(`steps[${idx}] must be an object`, 400)
+    }
+    const obj = item as Record<string, unknown>
+    if (typeof obj.agent !== 'string') {
+      throw makeDbError(`steps[${idx}].agent is required`, 400)
+    }
+    const agent = obj.agent.replace(/^@+/, '').trim()
+    if (!agent) {
+      throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+    }
+    const gate = obj.gate as WorkflowStepGate
+    if (!VALID_GATES.has(gate)) {
+      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval, lead`, 400)
+    }
+    const rawStatus = obj.status
+    const status: TaskWorkflowStepStatus =
+      typeof rawStatus === 'string' && VALID_STEP_STATUSES.has(rawStatus as TaskWorkflowStepStatus)
+        ? (rawStatus as TaskWorkflowStepStatus)
+        : 'pending'
+    const attempts =
+      typeof obj.attempts === 'number' && Number.isInteger(obj.attempts) && obj.attempts >= 0
+        ? obj.attempts
+        : 0
+    const instruction =
+      typeof obj.instruction === 'string' && obj.instruction.trim()
+        ? obj.instruction.trim()
+        : undefined
+    const run_id =
+      obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
+    const summary =
+      obj.summary === null || obj.summary === undefined ? null : String(obj.summary)
+    return {
+      agent,
+      ...(instruction !== undefined ? { instruction } : {}),
+      gate,
+      status,
+      run_id,
+      summary,
+      attempts,
+    }
+  })
+}
+
+function parseWorkflowStepDefsJson(raw: unknown): WorkflowStepDef[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+      .map((obj) => {
+        const agent = typeof obj.agent === 'string' ? obj.agent : ''
+        const gate: WorkflowStepGate = VALID_GATES.has(obj.gate as WorkflowStepGate)
+          ? (obj.gate as WorkflowStepGate)
+          : 'auto'
+        const instruction =
+          typeof obj.instruction === 'string' && obj.instruction.trim()
+            ? obj.instruction.trim()
+            : undefined
+        return instruction !== undefined ? { agent, instruction, gate } : { agent, gate }
+      })
+  } catch {
+    return []
+  }
+}
+
+function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+      .map((obj) => {
+        const agent = typeof obj.agent === 'string' ? obj.agent : ''
+        const gate: WorkflowStepGate = VALID_GATES.has(obj.gate as WorkflowStepGate)
+          ? (obj.gate as WorkflowStepGate)
+          : 'auto'
+        const status: TaskWorkflowStepStatus = VALID_STEP_STATUSES.has(
+          obj.status as TaskWorkflowStepStatus,
+        )
+          ? (obj.status as TaskWorkflowStepStatus)
+          : 'pending'
+        const instruction =
+          typeof obj.instruction === 'string' && obj.instruction.trim()
+            ? obj.instruction.trim()
+            : undefined
+        const run_id =
+          obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
+        const summary =
+          obj.summary === null || obj.summary === undefined ? null : String(obj.summary)
+        const attempts =
+          typeof obj.attempts === 'number' && Number.isInteger(obj.attempts) && obj.attempts >= 0
+            ? obj.attempts
+            : 0
+        return {
+          agent,
+          ...(instruction !== undefined ? { instruction } : {}),
+          gate,
+          status,
+          run_id,
+          summary,
+          attempts,
+        }
+      })
+  } catch {
+    return []
+  }
+}
+
+function toWorkflow(row: Record<string, unknown>): Workflow {
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    lead_agent:
+      row.lead_agent === null || row.lead_agent === undefined ? null : String(row.lead_agent),
+    max_loops: Number(row.max_loops ?? 2),
+    max_cost_usd:
+      row.max_cost_usd === null || row.max_cost_usd === undefined ? null : Number(row.max_cost_usd),
+    steps: parseWorkflowStepDefsJson(row.steps),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  }
+}
+
+function toTaskWorkflow(row: Record<string, unknown>): TaskWorkflow {
+  const rawStatus = String(row.status)
+  const status: TaskWorkflowStatus = VALID_WORKFLOW_STATUSES.has(rawStatus as TaskWorkflowStatus)
+    ? (rawStatus as TaskWorkflowStatus)
+    : 'idle'
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    task_id: String(row.task_id),
+    workflow_id:
+      row.workflow_id === null || row.workflow_id === undefined ? null : String(row.workflow_id),
+    name: String(row.name),
+    lead_agent:
+      row.lead_agent === null || row.lead_agent === undefined ? null : String(row.lead_agent),
+    status,
+    current_step_index: Number(row.current_step_index ?? 0),
+    loop_count: Number(row.loop_count ?? 0),
+    max_loops: Number(row.max_loops ?? 2),
+    max_cost_usd:
+      row.max_cost_usd === null || row.max_cost_usd === undefined ? null : Number(row.max_cost_usd),
+    steps: parseTaskWorkflowStepsJson(row.steps),
+    last_error:
+      row.last_error === null || row.last_error === undefined ? null : String(row.last_error),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    completed_at:
+      row.completed_at === null || row.completed_at === undefined ? null : String(row.completed_at),
+  }
+}
+
 function toTask(row: Record<string, unknown>): Task {
   const status: TaskStatus = row.status === 'done' ? 'done' : 'open'
   return {
@@ -377,6 +735,7 @@ function toTask(row: Record<string, unknown>): Task {
     project_id: String(row.project_id),
     title: String(row.title),
     description: String(row.description ?? ''),
+    scope: String(row.scope ?? ''),
     status,
     branch_name:
       row.branch_name === null || row.branch_name === undefined ? null : String(row.branch_name),
@@ -417,6 +776,10 @@ function toApproval(row: Record<string, unknown>): Approval {
       row.next_prompt === null || row.next_prompt === undefined ? null : String(row.next_prompt),
     next_event:
       row.next_event === null || row.next_event === undefined ? null : String(row.next_event),
+    workflow_step_index:
+      row.workflow_step_index === null || row.workflow_step_index === undefined
+        ? null
+        : Number(row.workflow_step_index),
     status,
     decision_note:
       row.decision_note === null || row.decision_note === undefined
@@ -469,12 +832,48 @@ export function createDb(dbPath?: string) {
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
+      scope TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'open',
       branch_name TEXT,
       worktree_path TEXT,
       pr_url TEXT,
       created_at TEXT NOT NULL,
       closed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS workflows (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      lead_agent TEXT,
+      max_loops INTEGER NOT NULL DEFAULT 2,
+      max_cost_usd REAL,
+      steps TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_workflows_project_name_ci
+      ON workflows (project_id, LOWER(name));
+
+    CREATE TABLE IF NOT EXISTS task_workflows (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+      workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      lead_agent TEXT,
+      status TEXT NOT NULL DEFAULT 'idle',
+      current_step_index INTEGER NOT NULL DEFAULT 0,
+      loop_count INTEGER NOT NULL DEFAULT 0,
+      max_loops INTEGER NOT NULL DEFAULT 2,
+      max_cost_usd REAL,
+      steps TEXT NOT NULL DEFAULT '[]',
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS task_sessions (
@@ -535,6 +934,7 @@ export function createDb(dbPath?: string) {
       next_agent TEXT,
       next_prompt TEXT,
       next_event TEXT,
+      workflow_step_index INTEGER,
       status TEXT NOT NULL DEFAULT 'pending',
       decision_note TEXT,
       created_at TEXT NOT NULL,
@@ -561,6 +961,12 @@ export function createDb(dbPath?: string) {
   }
   if (!hasColumn('agents', 'bob_session_id')) {
     sqlite.exec('ALTER TABLE agents ADD COLUMN bob_session_id TEXT;')
+  }
+  if (!hasColumn('tasks', 'scope')) {
+    sqlite.exec("ALTER TABLE tasks ADD COLUMN scope TEXT NOT NULL DEFAULT '';")
+  }
+  if (!hasColumn('approvals', 'workflow_step_index')) {
+    sqlite.exec('ALTER TABLE approvals ADD COLUMN workflow_step_index INTEGER;')
   }
 
   const getRow = (sql: string, ...params: SQLInputValue[]): Record<string, unknown> | undefined => {
@@ -886,6 +1292,7 @@ export function createDb(dbPath?: string) {
     const id = crypto.randomUUID()
     const created_at = new Date().toISOString()
     const description = (input.description ?? '').trim()
+    const scope = (input.scope ?? '').trim()
     const status: TaskStatus = input.status === 'done' ? 'done' : 'open'
     const branch_name = input.branch_name ?? null
     const worktree_path = input.worktree_path ?? null
@@ -894,12 +1301,13 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO tasks
-        (id, project_id, title, description, status, branch_name, worktree_path, pr_url, created_at, closed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, created_at, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       title,
       description,
+      scope,
       status,
       branch_name,
       worktree_path,
@@ -912,6 +1320,7 @@ export function createDb(dbPath?: string) {
       project_id: input.project_id,
       title,
       description,
+      scope,
       status,
       branch_name,
       worktree_path,
@@ -929,6 +1338,7 @@ export function createDb(dbPath?: string) {
     if (!nextTitle) throw makeDbError('Task title cannot be empty', 400)
     const nextDescription =
       input.description !== undefined ? input.description.trim() : existing.description
+    const nextScope = input.scope !== undefined ? input.scope.trim() : existing.scope
     const nextStatus: TaskStatus = input.status ?? existing.status
     const nextBranchName =
       input.branch_name !== undefined ? input.branch_name : existing.branch_name
@@ -944,10 +1354,11 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE tasks
-       SET title = ?, description = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, closed_at = ?
+       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, closed_at = ?
        WHERE id = ?`,
       nextTitle,
       nextDescription,
+      nextScope,
       nextStatus,
       nextBranchName,
       nextWorktreePath,
@@ -959,6 +1370,7 @@ export function createDb(dbPath?: string) {
       ...existing,
       title: nextTitle,
       description: nextDescription,
+      scope: nextScope,
       status: nextStatus,
       branch_name: nextBranchName,
       worktree_path: nextWorktreePath,
@@ -1270,12 +1682,16 @@ export function createDb(dbPath?: string) {
     const next_agent = input.next_agent?.replace(/^@+/, '').trim() || null
     const next_prompt = input.next_prompt?.trim() || null
     const next_event = input.next_event?.trim() || null
+    const workflow_step_index =
+      input.workflow_step_index === undefined || input.workflow_step_index === null
+        ? null
+        : Number(input.workflow_step_index)
     const status: ApprovalStatus = 'pending'
 
     runSql(
       `INSERT INTO approvals
-        (id, project_id, task_id, agent_id, agent_name, title, brief, next_agent, next_prompt, next_event, status, decision_note, created_at, decided_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+        (id, project_id, task_id, agent_id, agent_name, title, brief, next_agent, next_prompt, next_event, workflow_step_index, status, decision_note, created_at, decided_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
       id,
       input.project_id,
       task_id,
@@ -1286,6 +1702,7 @@ export function createDb(dbPath?: string) {
       next_agent,
       next_prompt,
       next_event,
+      workflow_step_index,
       status,
       created_at,
     )
@@ -1300,6 +1717,7 @@ export function createDb(dbPath?: string) {
       next_agent,
       next_prompt,
       next_event,
+      workflow_step_index,
       status,
       decision_note: null,
       created_at,
@@ -1326,6 +1744,281 @@ export function createDb(dbPath?: string) {
       decision_note,
       decided_at,
     }
+  }
+
+  // Workflows (Project Templates)
+  function listWorkflows(projectId: string): Workflow[] {
+    return allRows(
+      'SELECT * FROM workflows WHERE project_id = ? ORDER BY created_at ASC, rowid ASC',
+      projectId,
+    ).map(toWorkflow)
+  }
+
+  function getWorkflow(id: string): Workflow | null {
+    const row = getRow('SELECT * FROM workflows WHERE id = ?', id)
+    return row ? toWorkflow(row) : null
+  }
+
+  function getWorkflowByName(projectId: string, name: string): Workflow | null {
+    const row = getRow(
+      'SELECT * FROM workflows WHERE project_id = ? AND LOWER(name) = LOWER(?)',
+      projectId,
+      name.trim(),
+    )
+    return row ? toWorkflow(row) : null
+  }
+
+  function createWorkflow(input: CreateWorkflowInput): Workflow {
+    const name = input.name.trim()
+    if (!name) throw makeDbError('Workflow name is required', 400)
+    const existing = getWorkflowByName(input.project_id, name)
+    if (existing) {
+      throw makeDbError(`Workflow "${name}" already exists in this project`, 409)
+    }
+    const description = (input.description ?? '').trim()
+    const lead_agent = normalizeLeadAgent(input.lead_agent)
+    const max_loops = validateMaxLoops(input.max_loops)
+    const max_cost_usd = validateMaxCostUsd(input.max_cost_usd)
+    const steps = normalizeWorkflowStepDefs(input.steps)
+    const id = crypto.randomUUID()
+    const now = new Date().toISOString()
+
+    runSql(
+      `INSERT INTO workflows
+        (id, project_id, name, description, lead_agent, max_loops, max_cost_usd, steps, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.project_id,
+      name,
+      description,
+      lead_agent,
+      max_loops,
+      max_cost_usd,
+      JSON.stringify(steps),
+      now,
+      now,
+    )
+    return {
+      id,
+      project_id: input.project_id,
+      name,
+      description,
+      lead_agent,
+      max_loops,
+      max_cost_usd,
+      steps,
+      created_at: now,
+      updated_at: now,
+    }
+  }
+
+  function updateWorkflow(id: string, input: UpdateWorkflowInput): Workflow | null {
+    const existing = getWorkflow(id)
+    if (!existing) return null
+
+    const nextName = input.name !== undefined ? input.name.trim() : existing.name
+    if (!nextName) throw makeDbError('Workflow name cannot be empty', 400)
+    if (nextName.toLowerCase() !== existing.name.toLowerCase()) {
+      const collision = getWorkflowByName(existing.project_id, nextName)
+      if (collision && collision.id !== existing.id) {
+        throw makeDbError(`Workflow "${nextName}" already exists in this project`, 409)
+      }
+    }
+    const nextDescription =
+      input.description !== undefined ? input.description.trim() : existing.description
+    const nextLeadAgent =
+      input.lead_agent !== undefined ? normalizeLeadAgent(input.lead_agent) : existing.lead_agent
+    const nextMaxLoops =
+      input.max_loops !== undefined ? validateMaxLoops(input.max_loops) : existing.max_loops
+    const nextMaxCostUsd =
+      input.max_cost_usd !== undefined
+        ? validateMaxCostUsd(input.max_cost_usd)
+        : existing.max_cost_usd
+    const nextSteps =
+      input.steps !== undefined ? normalizeWorkflowStepDefs(input.steps) : existing.steps
+    const updated_at = new Date().toISOString()
+
+    runSql(
+      `UPDATE workflows
+       SET name = ?, description = ?, lead_agent = ?, max_loops = ?, max_cost_usd = ?, steps = ?, updated_at = ?
+       WHERE id = ?`,
+      nextName,
+      nextDescription,
+      nextLeadAgent,
+      nextMaxLoops,
+      nextMaxCostUsd,
+      JSON.stringify(nextSteps),
+      updated_at,
+      id,
+    )
+    return {
+      ...existing,
+      name: nextName,
+      description: nextDescription,
+      lead_agent: nextLeadAgent,
+      max_loops: nextMaxLoops,
+      max_cost_usd: nextMaxCostUsd,
+      steps: nextSteps,
+      updated_at,
+    }
+  }
+
+  function deleteWorkflow(id: string): boolean {
+    const info = runSql('DELETE FROM workflows WHERE id = ?', id)
+    return Number(info.changes) > 0
+  }
+
+  // Task Workflows (Instances)
+  function getTaskWorkflow(taskId: string): TaskWorkflow | null {
+    const row = getRow('SELECT * FROM task_workflows WHERE task_id = ?', taskId)
+    return row ? toTaskWorkflow(row) : null
+  }
+
+  function getTaskWorkflowById(id: string): TaskWorkflow | null {
+    const row = getRow('SELECT * FROM task_workflows WHERE id = ?', id)
+    return row ? toTaskWorkflow(row) : null
+  }
+
+  function createTaskWorkflow(input: CreateTaskWorkflowInput): TaskWorkflow {
+    const name = input.name.trim()
+    if (!name) throw makeDbError('Workflow name is required', 400)
+    const existing = getTaskWorkflow(input.task_id)
+    if (existing) {
+      throw makeDbError('Task already has a workflow attached', 409)
+    }
+    const lead_agent = normalizeLeadAgent(input.lead_agent)
+    const max_loops = validateMaxLoops(input.max_loops)
+    const max_cost_usd = validateMaxCostUsd(input.max_cost_usd)
+    const steps = normalizeTaskWorkflowSteps(input.steps)
+    const status: TaskWorkflowStatus =
+      input.status && VALID_WORKFLOW_STATUSES.has(input.status) ? input.status : 'idle'
+    const current_step_index =
+      typeof input.current_step_index === 'number' && Number.isInteger(input.current_step_index)
+        ? Math.max(0, input.current_step_index)
+        : 0
+    const loop_count =
+      typeof input.loop_count === 'number' && Number.isInteger(input.loop_count)
+        ? Math.max(0, input.loop_count)
+        : 0
+    const workflow_id = input.workflow_id ?? null
+    const last_error = input.last_error ?? null
+    const completed_at = input.completed_at ?? null
+    const id = crypto.randomUUID()
+    const now = new Date().toISOString()
+
+    runSql(
+      `INSERT INTO task_workflows
+        (id, project_id, task_id, workflow_id, name, lead_agent, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.project_id,
+      input.task_id,
+      workflow_id,
+      name,
+      lead_agent,
+      status,
+      current_step_index,
+      loop_count,
+      max_loops,
+      max_cost_usd,
+      JSON.stringify(steps),
+      last_error,
+      now,
+      now,
+      completed_at,
+    )
+    return {
+      id,
+      project_id: input.project_id,
+      task_id: input.task_id,
+      workflow_id,
+      name,
+      lead_agent,
+      status,
+      current_step_index,
+      loop_count,
+      max_loops,
+      max_cost_usd,
+      steps,
+      last_error,
+      created_at: now,
+      updated_at: now,
+      completed_at,
+    }
+  }
+
+  function updateTaskWorkflow(id: string, input: UpdateTaskWorkflowInput): TaskWorkflow | null {
+    const existing = getTaskWorkflowById(id)
+    if (!existing) return null
+
+    const nextName = input.name !== undefined ? input.name.trim() : existing.name
+    if (!nextName) throw makeDbError('Workflow name cannot be empty', 400)
+    const nextLeadAgent =
+      input.lead_agent !== undefined ? normalizeLeadAgent(input.lead_agent) : existing.lead_agent
+    const nextStatus: TaskWorkflowStatus =
+      input.status && VALID_WORKFLOW_STATUSES.has(input.status) ? input.status : existing.status
+    const nextStepIndex =
+      input.current_step_index !== undefined && Number.isInteger(input.current_step_index)
+        ? Math.max(0, input.current_step_index)
+        : existing.current_step_index
+    const nextLoopCount =
+      input.loop_count !== undefined && Number.isInteger(input.loop_count)
+        ? Math.max(0, input.loop_count)
+        : existing.loop_count
+    const nextMaxLoops =
+      input.max_loops !== undefined ? validateMaxLoops(input.max_loops) : existing.max_loops
+    const nextMaxCostUsd =
+      input.max_cost_usd !== undefined
+        ? validateMaxCostUsd(input.max_cost_usd)
+        : existing.max_cost_usd
+    const nextSteps =
+      input.steps !== undefined ? normalizeTaskWorkflowSteps(input.steps) : existing.steps
+    const nextLastError = input.last_error !== undefined ? input.last_error : existing.last_error
+    const nextCompletedAt =
+      input.completed_at !== undefined ? input.completed_at : existing.completed_at
+    const updated_at = new Date().toISOString()
+
+    runSql(
+      `UPDATE task_workflows
+       SET name = ?, lead_agent = ?, status = ?, current_step_index = ?, loop_count = ?, max_loops = ?, max_cost_usd = ?, steps = ?, last_error = ?, updated_at = ?, completed_at = ?
+       WHERE id = ?`,
+      nextName,
+      nextLeadAgent,
+      nextStatus,
+      nextStepIndex,
+      nextLoopCount,
+      nextMaxLoops,
+      nextMaxCostUsd,
+      JSON.stringify(nextSteps),
+      nextLastError,
+      updated_at,
+      nextCompletedAt,
+      id,
+    )
+    return {
+      ...existing,
+      name: nextName,
+      lead_agent: nextLeadAgent,
+      status: nextStatus,
+      current_step_index: nextStepIndex,
+      loop_count: nextLoopCount,
+      max_loops: nextMaxLoops,
+      max_cost_usd: nextMaxCostUsd,
+      steps: nextSteps,
+      last_error: nextLastError,
+      updated_at,
+      completed_at: nextCompletedAt,
+    }
+  }
+
+  function deleteTaskWorkflow(taskId: string): boolean {
+    const info = runSql('DELETE FROM task_workflows WHERE task_id = ?', taskId)
+    return Number(info.changes) > 0
+  }
+
+  function getTaskTotalCostUsd(taskId: string): number {
+    const row = getRow('SELECT COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE task_id = ?', taskId)
+    return Number(row?.total ?? 0)
   }
 
   function close(): void {
@@ -1375,6 +2068,18 @@ export function createDb(dbPath?: string) {
     getApproval,
     createApproval,
     decideApproval,
+    listWorkflows,
+    getWorkflow,
+    getWorkflowByName,
+    createWorkflow,
+    updateWorkflow,
+    deleteWorkflow,
+    getTaskWorkflow,
+    getTaskWorkflowById,
+    createTaskWorkflow,
+    updateTaskWorkflow,
+    deleteTaskWorkflow,
+    getTaskTotalCostUsd,
   }
 }
 

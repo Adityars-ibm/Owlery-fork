@@ -1,6 +1,15 @@
-import type { Agent, Message, MessageChannel, OwleryDb, Run, Task } from './db.ts'
+import type {
+  Agent,
+  Message,
+  MessageChannel,
+  OwleryDb,
+  Run,
+  Task,
+  TaskWorkflow,
+  TaskWorkflowStepState,
+} from './db.ts'
 import { buildContinuationPrompt, buildPrompt } from './bob.ts'
-import type { BobRunner } from './bob.ts'
+import type { BobRunner, WorkflowContext } from './bob.ts'
 import { createTaskWorktree } from './worktree.ts'
 
 const PR_URL_RE = /https:\/\/github\.com\/[^\s)\]>]+\/pull\/\d+/i
@@ -28,6 +37,7 @@ interface QueuedTask {
   triggerMessage: Message | null
   promptOverride: string | null
   hopCount: number
+  workflowContext?: WorkflowContext | null
 }
 
 interface HttpError extends Error {
@@ -46,6 +56,22 @@ function makeLaneKey(agentId: string, taskId: string | null): string {
 
 function normalizeText(value: string): string {
   return value.trim().replace(/\s+/g, ' ')
+}
+
+function truncateSummary(text: string, maxLen = 280): string {
+  const cleaned = text.trim().replace(/\s+/g, ' ')
+  if (!cleaned) return ''
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned
+}
+
+function formatStepsSummary(steps: TaskWorkflowStepState[], currentIndex: number): string {
+  return steps
+    .map((s, idx) => {
+      const marker = idx === currentIndex ? '→ ' : '  '
+      const summary = s.summary ? ` — ${truncateSummary(s.summary, 120)}` : ''
+      return `${marker}${idx}. ${s.agent} [${s.gate}] (${s.status})${summary}`
+    })
+    .join('\n')
 }
 
 function extractTriggerPrompt(fullPrompt: string): string {
@@ -87,12 +113,302 @@ export function createEventBus(options: EventBusOptions) {
   const activeRunIdByKey = new Map<string, string>()
   const activeCountByAgent = new Map<string, number>()
   const workerPromises = new Set<Promise<void>>()
+  const activeLeadRunByWorkflowId = new Map<string, string>()
+  const handledLeadRunIds = new Set<string>()
 
   function enrichTask(task: Task) {
     return {
       ...task,
       sessions: db.listTaskSessions(task.id),
+      workflow: db.getTaskWorkflow(task.id),
     }
+  }
+
+  function emitTaskWorkflow(wf: TaskWorkflow): void {
+    emit({ type: 'task_workflow.updated', projectId: wf.project_id, payload: wf })
+  }
+
+  function postSystemMessage(
+    projectId: string,
+    taskId: string | null,
+    body: string,
+    channel: MessageChannel = 'user',
+  ): Message {
+    const msg = db.createMessage({
+      project_id: projectId,
+      task_id: taskId,
+      author_type: 'system',
+      author_name: 'owlery',
+      body,
+      channel,
+      event_type: null,
+      mentions: [],
+      hop_count: 0,
+    })
+    emit({ type: 'message.created', projectId, payload: msg })
+    return msg
+  }
+
+  function markLeadRunHandled(workflowId: string): void {
+    const leadRunId = activeLeadRunByWorkflowId.get(workflowId)
+    if (leadRunId) {
+      handledLeadRunIds.add(leadRunId)
+      activeLeadRunByWorkflowId.delete(workflowId)
+    }
+  }
+
+  function isBudgetExceeded(wf: TaskWorkflow, taskId: string): { exceeded: boolean; totalCost: number } {
+    if (wf.max_cost_usd === null) return { exceeded: false, totalCost: 0 }
+    const totalCost = db.getTaskTotalCostUsd(taskId)
+    return { exceeded: totalCost >= wf.max_cost_usd, totalCost }
+  }
+
+  function pauseForBudgetCap(wf: TaskWorkflow, totalCost: number): TaskWorkflow {
+    const cap = wf.max_cost_usd ?? 0
+    const reason = `Paused: reached budget cap ($${totalCost.toFixed(2)} / $${cap.toFixed(2)})`
+    const updated =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'paused',
+        last_error: reason,
+      }) ?? wf
+    emitTaskWorkflow(updated)
+    postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: budget cap reached ($${totalCost.toFixed(2)} / $${cap.toFixed(2)}).`)
+    return updated
+  }
+
+  function buildWorkflowContext(
+    wf: TaskWorkflow,
+    stepIndex: number,
+    isLeadReview: boolean,
+    isFinalReview = false,
+    reviewNote?: string | null,
+  ): WorkflowContext {
+    const safeIdx = Math.min(Math.max(0, stepIndex), Math.max(0, wf.steps.length - 1))
+    const step = wf.steps[safeIdx]
+    return {
+      workflowId: wf.id,
+      workflowName: wf.name,
+      stepIndex: safeIdx,
+      totalSteps: wf.steps.length,
+      stepAgent: step?.agent ?? '',
+      stepInstruction: step?.instruction,
+      gate: step?.gate ?? 'auto',
+      leadAgent: wf.lead_agent,
+      isLeadReview,
+      isFinalReview,
+      loopCount: wf.loop_count,
+      maxLoops: wf.max_loops,
+      stepsSummary: formatStepsSummary(wf.steps, safeIdx),
+      reviewNote: reviewNote ?? null,
+    }
+  }
+
+  function requireTaskWorkflow(taskId: string): TaskWorkflow {
+    const wf = db.getTaskWorkflow(taskId)
+    if (!wf) {
+      throw makeHttpError('No workflow attached to this task', 404)
+    }
+    return wf
+  }
+
+  function dispatchWorkflowStep(
+    wf: TaskWorkflow,
+    stepIndex: number,
+    promptOverride: string | null,
+    reviewNote?: string | null,
+  ): TaskWorkflow {
+    const budget = isBudgetExceeded(wf, wf.task_id)
+    if (budget.exceeded) {
+      return pauseForBudgetCap(wf, budget.totalCost)
+    }
+
+    const task = db.getTask(wf.task_id)
+    if (!task) {
+      throw makeHttpError('Task not found', 404)
+    }
+    if (task.status === 'done') {
+      throw makeHttpError(`Task "${task.title}" is already completed`, 409)
+    }
+
+    const step = wf.steps[stepIndex]
+    if (!step) {
+      throw makeHttpError(`Invalid workflow step index: ${stepIndex}`, 400)
+    }
+
+    const agent = db.getAgentByName(wf.project_id, step.agent)
+    if (!agent || agent.status === 'paused') {
+      const reason = !agent
+        ? `Agent "${step.agent}" not found in project`
+        : `Agent "${step.agent}" is paused`
+      const paused =
+        db.updateTaskWorkflow(wf.id, {
+          status: 'paused',
+          current_step_index: stepIndex,
+          last_error: reason,
+        }) ?? wf
+      emitTaskWorkflow(paused)
+      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`)
+      return paused
+    }
+
+    const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) =>
+      idx === stepIndex
+        ? { ...s, status: 'running', attempts: (s.attempts ?? 0) + 1 }
+        : s,
+    )
+    const updatedWf =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'running',
+        current_step_index: stepIndex,
+        steps: nextSteps,
+        last_error: null,
+      }) ?? wf
+
+    const wfCtx = buildWorkflowContext(updatedWf, stepIndex, false, false, reviewNote)
+    const prevStep = stepIndex > 0 ? wf.steps[stepIndex - 1] : null
+    const defaultPromptLines = [
+      `Execute workflow step ${stepIndex + 1}/${wf.steps.length} for "${wf.name}".`,
+    ]
+    if (step.instruction) {
+      defaultPromptLines.push(`Instruction: ${step.instruction}`)
+    }
+    if (prevStep?.summary) {
+      defaultPromptLines.push(`Previous step (${prevStep.agent}) summary: ${prevStep.summary}`)
+    }
+    if (reviewNote && reviewNote.trim()) {
+      defaultPromptLines.push(`Note / Feedback: ${reviewNote.trim()}`)
+    }
+    const finalPrompt = promptOverride && promptOverride.trim()
+      ? promptOverride.trim()
+      : defaultPromptLines.join('\n')
+
+    const run = enqueueTask(agent, null, finalPrompt, 0, wf.task_id, wfCtx)
+    const stepsWithRun: TaskWorkflowStepState[] = nextSteps.map((s, idx) =>
+      idx === stepIndex ? { ...s, run_id: run.id } : s,
+    )
+    const withRun =
+      db.updateTaskWorkflow(wf.id, {
+        steps: stepsWithRun,
+      }) ?? updatedWf
+    emitTaskWorkflow(withRun)
+    return withRun
+  }
+
+  function finishWorkflowCompleted(wf: TaskWorkflow, summary?: string | null): TaskWorkflow {
+    const now = new Date().toISOString()
+    const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) => {
+      if (s.status === 'waiting_lead' || s.status === 'waiting_approval') {
+        return {
+          ...s,
+          status: 'completed',
+          summary: summary && idx === wf.current_step_index ? truncateSummary(summary) : s.summary,
+        }
+      }
+      return s
+    })
+    const completed =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'completed',
+        steps: nextSteps,
+        last_error: null,
+        completed_at: now,
+      }) ?? wf
+    emitTaskWorkflow(completed)
+    const summaryText = summary?.trim() ? ` — ${summary.trim()}` : ''
+    postSystemMessage(
+      wf.project_id,
+      wf.task_id,
+      `Workflow "${wf.name}" completed${summaryText}`,
+    )
+    return completed
+  }
+
+  function dispatchLeadReview(
+    wf: TaskWorkflow,
+    stepIndex: number,
+    isFinalReview: boolean,
+    reviewNote?: string | null,
+  ): TaskWorkflow {
+    const budget = isBudgetExceeded(wf, wf.task_id)
+    if (budget.exceeded) {
+      return pauseForBudgetCap(wf, budget.totalCost)
+    }
+
+    if (!wf.lead_agent) {
+      if (isFinalReview || stepIndex + 1 >= wf.steps.length) {
+        return finishWorkflowCompleted(wf, reviewNote)
+      }
+      return dispatchWorkflowStep(wf, stepIndex + 1, null, reviewNote)
+    }
+
+    const leadAgent = db.getAgentByName(wf.project_id, wf.lead_agent)
+    if (!leadAgent || leadAgent.status === 'paused') {
+      const reason = !leadAgent
+        ? `Lead agent "${wf.lead_agent}" not found in project`
+        : `Lead agent "${wf.lead_agent}" is paused`
+      const paused =
+        db.updateTaskWorkflow(wf.id, {
+          status: 'paused',
+          current_step_index: stepIndex,
+          last_error: reason,
+        }) ?? wf
+      emitTaskWorkflow(paused)
+      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`)
+      return paused
+    }
+
+    const waitingWf =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'waiting_lead',
+        current_step_index: stepIndex,
+        last_error: null,
+      }) ?? wf
+    emitTaskWorkflow(waitingWf)
+
+    const wfCtx = buildWorkflowContext(waitingWf, stepIndex, true, isFinalReview, reviewNote)
+    const prompt = isFinalReview
+      ? `All steps in workflow "${wf.name}" have completed. Perform a final end-to-end review against the task scope, then run \`owlery workflow complete "<summary>"\`, \`owlery workflow send-back <target> "<feedback>"\`, or \`owlery workflow pause "<reason>"\`.`
+      : `Step ${stepIndex + 1} (${wf.steps[stepIndex]?.agent}) of workflow "${wf.name}" is ready for Lead review. Inspect the result and run \`owlery workflow advance ["note"]\`, \`owlery workflow send-back <target> "<feedback>"\`, \`owlery workflow complete "<summary>"\`, or \`owlery workflow pause "<reason>"\`.`
+
+    const run = enqueueTask(leadAgent, null, prompt, 0, wf.task_id, wfCtx)
+    activeLeadRunByWorkflowId.set(wf.id, run.id)
+    return waitingWf
+  }
+
+  function resolveSendBackTarget(steps: TaskWorkflowStepState[], target: string | number): number {
+    if (typeof target === 'number') {
+      if (!Number.isInteger(target) || target < 0 || target >= steps.length) {
+        throw makeHttpError(
+          `Invalid target step index ${target} (expected 0..${steps.length - 1})`,
+          400,
+        )
+      }
+      return target
+    }
+    const trimmed = String(target ?? '').trim()
+    if (!trimmed) {
+      throw makeHttpError('target is required', 400)
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const idx = Number(trimmed)
+      if (idx < 0 || idx >= steps.length) {
+        throw makeHttpError(
+          `Invalid target step index ${idx} (expected 0..${steps.length - 1})`,
+          400,
+        )
+      }
+      return idx
+    }
+    const lower = trimmed.replace(/^@+/, '').toLowerCase()
+    const matchIdx = steps.findIndex((s) => s.agent.toLowerCase() === lower)
+    if (matchIdx === -1) {
+      const available = steps.map((s, i) => `${i}:${s.agent}`).join(', ')
+      throw makeHttpError(
+        `No workflow step matches target "${trimmed}" (available: ${available})`,
+        400,
+      )
+    }
+    return matchIdx
   }
 
   function hasQueuedForAgent(agentId: string): boolean {
@@ -135,6 +451,7 @@ export function createEventBus(options: EventBusOptions) {
     promptOverride: string | null,
     hopCount: number,
     taskId: string | null,
+    workflowContext?: WorkflowContext | null,
   ): Run {
     const project = db.getProject(agent.project_id)
     if (!project) {
@@ -165,6 +482,7 @@ export function createEventBus(options: EventBusOptions) {
       task,
       triggerMessage,
       promptOverride,
+      workflowContext: workflowContext ?? null,
     }
     const prompt = sessionId
       ? buildContinuationPrompt(promptInput)
@@ -191,6 +509,7 @@ export function createEventBus(options: EventBusOptions) {
       triggerMessage,
       promptOverride,
       hopCount,
+      workflowContext: workflowContext ?? null,
     })
     queues.set(laneKey, queue)
 
@@ -288,6 +607,7 @@ export function createEventBus(options: EventBusOptions) {
         task,
         triggerMessage: item.triggerMessage,
         promptOverride: item.promptOverride,
+        workflowContext: item.workflowContext ?? null,
       }
       const fallbackPrompt = buildPrompt({
         ...promptInput,
@@ -333,6 +653,7 @@ export function createEventBus(options: EventBusOptions) {
           resumeSessionId,
           hopCount: item.hopCount,
           apiUrl: getApiUrl(),
+          workflowContext: item.workflowContext ?? null,
           onActivity: (activity) => {
             emit({
               type: 'run.activity',
@@ -530,7 +851,170 @@ export function createEventBus(options: EventBusOptions) {
             hop_count: item.hopCount + 1,
           })
           emit({ type: 'message.created', projectId: project.id, payload: replyMsg })
-          dispatchMessage(replyMsg, notifiedPeers.size > 0 ? notifiedPeers : undefined)
+          if (!item.workflowContext) {
+            dispatchMessage(replyMsg, notifiedPeers.size > 0 ? notifiedPeers : undefined)
+          }
+        }
+      }
+
+      if (item.workflowContext && item.taskId && db.getProject(project.id)) {
+        const wfCtx = item.workflowContext
+        const wasLeadRun = wfCtx.isLeadReview
+        if (wasLeadRun) {
+          if (activeLeadRunByWorkflowId.get(wfCtx.workflowId) === item.runId) {
+            activeLeadRunByWorkflowId.delete(wfCtx.workflowId)
+          }
+        }
+        const leadAlreadyActed = wasLeadRun && handledLeadRunIds.delete(item.runId)
+        const currentWf = db.getTaskWorkflowById(wfCtx.workflowId)
+
+        if (!currentWf) {
+          continue
+        }
+        if (
+          currentWf.status === 'paused' ||
+          currentWf.status === 'cancelled' ||
+          currentWf.status === 'completed'
+        ) {
+          continue
+        }
+
+        if (wasLeadRun) {
+          if (leadAlreadyActed) {
+            continue
+          }
+          if (result.status === 'failed') {
+            const errMsg = result.error || 'Lead review failed'
+            const failedWf = db.updateTaskWorkflow(currentWf.id, {
+              status: 'failed',
+              last_error: errMsg,
+            })
+            if (failedWf) emitTaskWorkflow(failedWf)
+            postSystemMessage(
+              project.id,
+              item.taskId,
+              `Workflow "${currentWf.name}" Lead review failed: ${errMsg}`,
+            )
+            continue
+          }
+          if (result.status === 'cancelled') {
+            continue
+          }
+          const budget = isBudgetExceeded(currentWf, item.taskId)
+          if (budget.exceeded) {
+            pauseForBudgetCap(currentWf, budget.totalCost)
+            continue
+          }
+          emitTaskWorkflow(currentWf)
+          postSystemMessage(
+            project.id,
+            item.taskId,
+            `Lead @${latestAgent?.name ?? agent.name} finished reviewing workflow "${currentWf.name}" without calling a workflow command. Workflow remains \`waiting_lead\` — use \`owlery workflow advance\`, \`send-back\`, \`complete\`, or \`pause\`.`,
+          )
+          continue
+        }
+
+        // Regular workflow step finished. Ignore stale runs if workflow already moved on.
+        const step = currentWf.steps[wfCtx.stepIndex]
+        if (
+          !step ||
+          currentWf.current_step_index !== wfCtx.stepIndex ||
+          currentWf.status !== 'running' ||
+          (step.run_id && step.run_id !== item.runId)
+        ) {
+          continue
+        }
+
+        if (result.status === 'failed' || result.status === 'cancelled') {
+          const errMsg =
+            result.error || (result.status === 'cancelled' ? 'Step cancelled' : 'Step failed')
+          const failedSteps = currentWf.steps.map((s, idx) =>
+            idx === wfCtx.stepIndex ? { ...s, status: 'failed' as const } : s,
+          )
+          const failedWf = db.updateTaskWorkflow(currentWf.id, {
+            status: 'failed',
+            steps: failedSteps,
+            last_error: errMsg,
+          })
+          if (failedWf) emitTaskWorkflow(failedWf)
+          postSystemMessage(
+            project.id,
+            item.taskId,
+            `Workflow "${currentWf.name}" failed at step ${wfCtx.stepIndex + 1} (${step.agent}): ${errMsg}`,
+          )
+          continue
+        }
+
+        // Step completed cleanly
+        const summary = truncateSummary(result.output)
+        const completedSteps = currentWf.steps.map((s, idx) =>
+          idx === wfCtx.stepIndex
+            ? { ...s, status: 'completed' as const, summary: summary || s.summary }
+            : s,
+        )
+        const savedWf =
+          db.updateTaskWorkflow(currentWf.id, {
+            steps: completedSteps,
+            last_error: null,
+          }) ?? currentWf
+
+        const budget = isBudgetExceeded(savedWf, item.taskId)
+        if (budget.exceeded) {
+          pauseForBudgetCap(savedWf, budget.totalCost)
+          continue
+        }
+
+        const selfName = latestAgent?.name ?? agent.name
+        if (step.gate === 'approval') {
+          const approvalSteps = completedSteps.map((s, idx) =>
+            idx === wfCtx.stepIndex ? { ...s, status: 'waiting_approval' as const } : s,
+          )
+          const waitingWf =
+            db.updateTaskWorkflow(savedWf.id, {
+              status: 'waiting_approval',
+              steps: approvalSteps,
+              last_error: null,
+            }) ?? savedWf
+          emitTaskWorkflow(waitingWf)
+
+          const nextStep = savedWf.steps[wfCtx.stepIndex + 1]
+          const nextAgent = nextStep ? nextStep.agent : savedWf.lead_agent
+          const approval = db.createApproval({
+            project_id: project.id,
+            task_id: item.taskId,
+            agent_id: agent.id,
+            agent_name: selfName,
+            title: `${savedWf.name}: Step ${wfCtx.stepIndex + 1} (${selfName}) approval`,
+            brief: result.output.trim() || `Step ${wfCtx.stepIndex + 1} (${selfName}) completed and awaits approval.`,
+            next_agent: nextAgent ?? null,
+            workflow_step_index: wfCtx.stepIndex,
+          })
+          emit({ type: 'approval.created', projectId: project.id, payload: approval })
+          postSystemMessage(
+            project.id,
+            item.taskId,
+            `Needs your approval: **${approval.title}** (from ${selfName}). Review in the Needs You inbox.`,
+          )
+        } else if (step.gate === 'lead' && savedWf.lead_agent) {
+          const leadSteps = completedSteps.map((s, idx) =>
+            idx === wfCtx.stepIndex ? { ...s, status: 'waiting_lead' as const } : s,
+          )
+          const waitingWf =
+            db.updateTaskWorkflow(savedWf.id, {
+              status: 'waiting_lead',
+              steps: leadSteps,
+              last_error: null,
+            }) ?? savedWf
+          dispatchLeadReview(waitingWf, wfCtx.stepIndex, false)
+        } else {
+          // gate === 'auto' (or 'lead' with no lead_agent)
+          if (wfCtx.stepIndex + 1 < savedWf.steps.length) {
+            dispatchWorkflowStep(savedWf, wfCtx.stepIndex + 1, null)
+          } else if (savedWf.lead_agent) {
+            dispatchLeadReview(savedWf, wfCtx.stepIndex, true)
+          } else {
+            finishWorkflowCompleted(savedWf, summary || null)
+          }
         }
       }
     }
@@ -677,6 +1161,237 @@ export function createEventBus(options: EventBusOptions) {
     return enqueueTask(agent, triggerMessage, promptOverride, hopCount, existing.task_id)
   }
 
+  function cancelWorkflowActiveStepRun(wf: TaskWorkflow): void {
+    const step = wf.steps[wf.current_step_index]
+    if (step?.run_id) {
+      const r = db.getRun(step.run_id)
+      if (r && (r.status === 'queued' || r.status === 'running')) {
+        cancelRun(r.id)
+      }
+    }
+  }
+
+  function startTaskWorkflow(taskId: string, prompt?: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    const task = db.getTask(taskId)
+    if (!task) throw makeHttpError('Task not found', 404)
+    if (task.status === 'done') {
+      throw makeHttpError(`Task "${task.title}" is already completed`, 409)
+    }
+    if (wf.status === 'running') {
+      throw makeHttpError('Workflow is already running', 409)
+    }
+    markLeadRunHandled(wf.id)
+    const resetSteps: TaskWorkflowStepState[] = wf.steps.map((s) => ({
+      ...s,
+      status: 'pending',
+      run_id: null,
+      summary: null,
+      attempts: 0,
+    }))
+    const resetWf =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'idle',
+        current_step_index: 0,
+        loop_count: 0,
+        steps: resetSteps,
+        last_error: null,
+        completed_at: null,
+      }) ?? wf
+    return dispatchWorkflowStep(resetWf, 0, prompt?.trim() || null)
+  }
+
+  function pauseTaskWorkflow(taskId: string, reason?: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    markLeadRunHandled(wf.id)
+    cancelWorkflowActiveStepRun(wf)
+    const cleanReason = reason?.trim() || 'Paused'
+    const updated =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'paused',
+        last_error: cleanReason,
+      }) ?? wf
+    emitTaskWorkflow(updated)
+    if (reason?.trim()) {
+      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${cleanReason}`)
+    }
+    return updated
+  }
+
+  function resumeTaskWorkflow(taskId: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled') {
+      throw makeHttpError(`Cannot resume a ${wf.status} workflow`, 409)
+    }
+    if (wf.status === 'running') return wf
+    if (wf.status === 'idle') {
+      return startTaskWorkflow(taskId)
+    }
+    const allFinished = wf.steps.every((s) => s.status === 'completed' || s.status === 'skipped')
+    if (allFinished) {
+      if (wf.lead_agent) {
+        return dispatchLeadReview(wf, wf.steps.length - 1, true)
+      }
+      return finishWorkflowCompleted(wf)
+    }
+    const curStep = wf.steps[wf.current_step_index]
+    if (curStep?.status === 'waiting_lead' && wf.lead_agent) {
+      return dispatchLeadReview(wf, wf.current_step_index, false)
+    }
+    return dispatchWorkflowStep(wf, wf.current_step_index, null, 'Resuming workflow step.')
+  }
+
+  function advanceTaskWorkflow(taskId: string, note?: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled') {
+      throw makeHttpError(`Cannot advance a ${wf.status} workflow`, 409)
+    }
+    const prevStatus = wf.status
+    markLeadRunHandled(wf.id)
+    cancelWorkflowActiveStepRun(wf)
+
+    const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
+    const cleanNote = note?.trim() || null
+    const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, i) => {
+      if (i !== idx) return s
+      const summary = cleanNote
+        ? s.summary
+          ? truncateSummary(`${s.summary} (note: ${cleanNote})`)
+          : truncateSummary(cleanNote)
+        : s.summary
+      return { ...s, status: 'completed', summary }
+    })
+
+    const updatedWf =
+      db.updateTaskWorkflow(wf.id, {
+        steps: nextSteps,
+        last_error: null,
+      }) ?? wf
+
+    if (idx + 1 < updatedWf.steps.length) {
+      return dispatchWorkflowStep(updatedWf, idx + 1, null, cleanNote)
+    }
+    // Last step
+    if (updatedWf.lead_agent && prevStatus === 'waiting_approval') {
+      return dispatchLeadReview(updatedWf, idx, true, cleanNote)
+    }
+    return finishWorkflowCompleted(updatedWf, cleanNote)
+  }
+
+  function skipTaskWorkflowStep(taskId: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled') {
+      throw makeHttpError(`Cannot skip a step in a ${wf.status} workflow`, 409)
+    }
+    markLeadRunHandled(wf.id)
+    cancelWorkflowActiveStepRun(wf)
+
+    const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
+    const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, i) =>
+      i === idx ? { ...s, status: 'skipped' } : s,
+    )
+    const updatedWf =
+      db.updateTaskWorkflow(wf.id, {
+        steps: nextSteps,
+        last_error: null,
+      }) ?? wf
+
+    if (idx + 1 < updatedWf.steps.length) {
+      return dispatchWorkflowStep(updatedWf, idx + 1, null)
+    }
+    if (updatedWf.lead_agent) {
+      return dispatchLeadReview(updatedWf, idx, true)
+    }
+    return finishWorkflowCompleted(updatedWf)
+  }
+
+  function sendBackTaskWorkflow(
+    taskId: string,
+    target: string | number,
+    feedback: string,
+  ): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    const cleanFeedback = feedback.trim()
+    if (!cleanFeedback) {
+      throw makeHttpError('feedback is required', 400)
+    }
+    const targetIdx = resolveSendBackTarget(wf.steps, target)
+    markLeadRunHandled(wf.id)
+    cancelWorkflowActiveStepRun(wf)
+
+    if (wf.loop_count >= wf.max_loops) {
+      const reason = `Paused: max loops reached (${wf.loop_count}/${wf.max_loops})`
+      const paused =
+        db.updateTaskWorkflow(wf.id, {
+          status: 'paused',
+          last_error: reason,
+        }) ?? wf
+      emitTaskWorkflow(paused)
+      postSystemMessage(
+        wf.project_id,
+        wf.task_id,
+        `Workflow "${wf.name}" paused: max loops reached (${wf.loop_count}/${wf.max_loops}). Feedback was: ${cleanFeedback}`,
+      )
+      return paused
+    }
+
+    const nextLoopCount = wf.loop_count + 1
+    const resetSteps: TaskWorkflowStepState[] = wf.steps.map((s, i) => {
+      if (i > targetIdx) {
+        return { ...s, status: 'pending', run_id: null, summary: null }
+      }
+      return s
+    })
+    const updatedWf =
+      db.updateTaskWorkflow(wf.id, {
+        loop_count: nextLoopCount,
+        current_step_index: targetIdx,
+        steps: resetSteps,
+        last_error: null,
+      }) ?? wf
+
+    const targetStep = updatedWf.steps[targetIdx]
+    postSystemMessage(
+      wf.project_id,
+      wf.task_id,
+      `Workflow "${wf.name}" sent back to step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}]: ${cleanFeedback}`,
+    )
+    const prompt = [
+      `Revision requested for workflow "${wf.name}" step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}].`,
+      `Feedback: ${cleanFeedback}`,
+      targetStep.instruction ? `Original step instruction: ${targetStep.instruction}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    return dispatchWorkflowStep(updatedWf, targetIdx, prompt, cleanFeedback)
+  }
+
+  function completeTaskWorkflow(taskId: string, summary?: string): TaskWorkflow {
+    const wf = requireTaskWorkflow(taskId)
+    markLeadRunHandled(wf.id)
+    cancelWorkflowActiveStepRun(wf)
+    return finishWorkflowCompleted(wf, summary ?? null)
+  }
+
+  function cancelTaskWorkflow(taskId: string): TaskWorkflow | null {
+    const wf = db.getTaskWorkflow(taskId)
+    if (!wf) return null
+    const leadRunId = activeLeadRunByWorkflowId.get(wf.id)
+    if (leadRunId) {
+      handledLeadRunIds.add(leadRunId)
+      activeLeadRunByWorkflowId.delete(wf.id)
+      cancelRun(leadRunId)
+    }
+    cancelWorkflowActiveStepRun(wf)
+    const cancelled =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'cancelled',
+        last_error: 'Cancelled',
+      }) ?? wf
+    emitTaskWorkflow(cancelled)
+    return cancelled
+  }
+
   async function waitForIdle(): Promise<void> {
     while (workerPromises.size > 0 || queues.size > 0) {
       const pending = Array.from(workerPromises)
@@ -692,6 +1407,14 @@ export function createEventBus(options: EventBusOptions) {
     cancelRun,
     retryRun,
     waitForIdle,
+    startTaskWorkflow,
+    advanceTaskWorkflow,
+    sendBackTaskWorkflow,
+    completeTaskWorkflow,
+    pauseTaskWorkflow,
+    resumeTaskWorkflow,
+    skipTaskWorkflowStep,
+    cancelTaskWorkflow,
     getActiveRunIdForAgent: (agentId: string, taskId: string | null = null) =>
       activeRunIdByKey.get(makeLaneKey(agentId, taskId)) ?? null,
   }

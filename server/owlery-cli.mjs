@@ -55,13 +55,13 @@ function parseArgs(argv) {
   return { positionals, flags }
 }
 
-async function postJson(url, payload) {
+async function requestJson(url, method = 'GET', payload) {
   let response
   try {
     response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      method,
+      headers: payload !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
     })
   } catch (err) {
     fail(`Request failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -86,6 +86,14 @@ async function postJson(url, payload) {
   } catch {
     return text
   }
+}
+
+function getJson(url) {
+  return requestJson(url, 'GET')
+}
+
+function postJson(url, payload) {
+  return requestJson(url, 'POST', payload)
 }
 
 async function main() {
@@ -186,7 +194,57 @@ async function main() {
     return
   }
 
-  fail('Usage: owlery <post|remember|ask> ...')
+  if (command === 'workflow') {
+    const [sub, ...subArgs] = positionals
+    const taskId =
+      flags.task !== undefined
+        ? String(flags.task).trim() || null
+        : (process.env.OWLERY_TASK_ID || '').trim() || null
+
+    if (!taskId) {
+      fail('Missing OWLERY_TASK_ID environment variable (or pass --task <id>)')
+    }
+    const base = `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/workflow`
+
+    if (sub === 'status') {
+      const result = await getJson(base)
+      console.log(JSON.stringify(result))
+      return
+    }
+    if (sub === 'advance') {
+      const note = subArgs.join(' ').trim()
+      const result = await postJson(`${base}/advance`, note ? { note } : {})
+      console.log(JSON.stringify(result))
+      return
+    }
+    if (sub === 'send-back') {
+      const [rawTarget, ...feedbackParts] = subArgs
+      const feedback = feedbackParts.join(' ').trim()
+      if (!rawTarget || !feedback) {
+        fail('Usage: owlery workflow send-back <stepIndexOrAgentName> "<feedback>" [--task <id>]')
+      }
+      const target = /^\d+$/.test(rawTarget) ? Number(rawTarget) : rawTarget
+      const result = await postJson(`${base}/send-back`, { target, feedback })
+      console.log(JSON.stringify(result))
+      return
+    }
+    if (sub === 'complete') {
+      const summary = subArgs.join(' ').trim()
+      const result = await postJson(`${base}/complete`, summary ? { summary } : {})
+      console.log(JSON.stringify(result))
+      return
+    }
+    if (sub === 'pause') {
+      const reason = subArgs.join(' ').trim()
+      const result = await postJson(`${base}/pause`, reason ? { reason } : {})
+      console.log(JSON.stringify(result))
+      return
+    }
+
+    fail('Usage: owlery workflow <status|advance|send-back|complete|pause> ... [--task <id>]')
+  }
+
+  fail('Usage: owlery <post|remember|ask|workflow> ...')
 }
 
 main().catch((err) => {

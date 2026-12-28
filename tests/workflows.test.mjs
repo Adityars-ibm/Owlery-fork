@@ -1,0 +1,720 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
+import { buildContinuationPrompt, buildPrompt, createBobRunner } from '../server/bob.ts'
+import { createDb } from '../server/db.ts'
+import { createEventBus } from '../server/events.ts'
+import { startServer } from '../server/index.ts'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const CLI_PATH = path.resolve(__dirname, '../server/owlery-cli.mjs')
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-workflows-test-'))
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+}
+
+async function apiJson(baseUrl, method, route, body) {
+  const res = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await res.text()
+  const json = text ? JSON.parse(text) : null
+  return { status: res.status, json }
+}
+
+function runCli(args, env) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [CLI_PATH, ...args], { env: { ...process.env, ...env } }, (err, stdout, stderr) => {
+      resolve({ code: err ? err.code ?? 1 : 0, stdout: stdout.trim(), stderr: stderr.trim() })
+    })
+  })
+}
+
+function makeFakeSpawn(onSpawn) {
+  return (cmd, args, options) => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.kill = () => {
+      setImmediate(() => child.emit('close', null, 'SIGTERM'))
+      return true
+    }
+    setImmediate(async () => {
+      const outcome = await onSpawn(cmd, args, options)
+      if (outcome.stdout) child.stdout.emit('data', Buffer.from(outcome.stdout))
+      if (outcome.stderr) child.stderr.emit('data', Buffer.from(outcome.stderr))
+      child.emit('close', outcome.code ?? 0, null)
+    })
+    return child
+  }
+}
+
+describe('Workflows DB & Migrations', () => {
+  it('supports CRUD, validation, case-insensitive uniqueness, and cascades', async () => {
+    await withTempDir((dir) => {
+      const db = createDb(path.join(dir, 'test.sqlite'))
+      try {
+        const project = db.createProject({ name: 'P', path: dir })
+        const task = db.createTask({
+          project_id: project.id,
+          title: 'T1',
+          scope: 'Only edit server/',
+        })
+        assert.equal(task.scope, 'Only edit server/')
+        const updatedTask = db.updateTask(task.id, { scope: 'Only edit server/db.ts' })
+        assert.equal(updatedTask?.scope, 'Only edit server/db.ts')
+
+        // Validation errors
+        assert.throws(
+          () => db.createWorkflow({ project_id: project.id, name: 'Empty', steps: [] }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () =>
+            db.createWorkflow({
+              project_id: project.id,
+              name: 'BadGate',
+              steps: [{ agent: 'builder', gate: 'invalid' }],
+            }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () =>
+            db.createWorkflow({
+              project_id: project.id,
+              name: 'BadAgent',
+              steps: [{ agent: '   ', gate: 'auto' }],
+            }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () =>
+            db.createWorkflow({
+              project_id: project.id,
+              name: 'BadLoops',
+              max_loops: -1,
+              steps: [{ agent: 'builder', gate: 'auto' }],
+            }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () =>
+            db.createWorkflow({
+              project_id: project.id,
+              name: 'BadCost',
+              max_cost_usd: -0.5,
+              steps: [{ agent: 'builder', gate: 'auto' }],
+            }),
+          (err) => err.statusCode === 400,
+        )
+
+        const wf = db.createWorkflow({
+          project_id: project.id,
+          name: 'Feature Flow',
+          description: 'Full pipeline',
+          lead_agent: '@lead',
+          max_loops: 3,
+          max_cost_usd: 2.5,
+          steps: [
+            { agent: 'researcher', instruction: 'Explore codebase', gate: 'auto' },
+            { agent: '@builder', gate: 'lead' },
+          ],
+        })
+        assert.equal(wf.lead_agent, 'lead')
+        assert.equal(wf.steps[1].agent, 'builder')
+        assert.equal(wf.max_loops, 3)
+        assert.equal(wf.max_cost_usd, 2.5)
+        assert.equal(db.listWorkflows(project.id).length, 1)
+
+        // Duplicate name (case-insensitive)
+        assert.throws(
+          () =>
+            db.createWorkflow({
+              project_id: project.id,
+              name: 'feature flow',
+              steps: [{ agent: 'builder', gate: 'auto' }],
+            }),
+          (err) => err.statusCode === 409,
+        )
+
+        const wfUpdated = db.updateWorkflow(wf.id, { max_loops: 4, description: 'Updated' })
+        assert.equal(wfUpdated?.max_loops, 4)
+        assert.equal(wfUpdated?.description, 'Updated')
+
+        // Task workflow CRUD
+        const tw = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          workflow_id: wf.id,
+          name: wf.name,
+          lead_agent: wf.lead_agent,
+          max_loops: wf.max_loops,
+          max_cost_usd: wf.max_cost_usd,
+          steps: wf.steps,
+        })
+        assert.equal(tw.status, 'idle')
+        assert.equal(tw.steps[0].status, 'pending')
+        assert.equal(tw.steps[0].attempts, 0)
+        assert.deepEqual(db.getTaskWorkflow(task.id), tw)
+        assert.deepEqual(db.getTaskWorkflowById(tw.id), tw)
+
+        // Approval workflow_step_index
+        const approval = db.createApproval({
+          project_id: project.id,
+          task_id: task.id,
+          agent_name: 'builder',
+          title: 'Step 1',
+          brief: 'Please review',
+          workflow_step_index: 1,
+        })
+        assert.equal(approval.workflow_step_index, 1)
+        assert.equal(db.getApproval(approval.id)?.workflow_step_index, 1)
+
+        // Deleting template sets workflow_id = NULL on task_workflow
+        assert.equal(db.deleteWorkflow(wf.id), true)
+        assert.equal(db.getWorkflow(wf.id), null)
+        assert.equal(db.getTaskWorkflow(task.id)?.workflow_id, null)
+
+        // Deleting task cascades task_workflow
+        assert.equal(db.deleteTask(task.id), true)
+        assert.equal(db.getTaskWorkflow(task.id), null)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('migrates legacy DBs missing tasks.scope and approvals.workflow_step_index', async () => {
+    await withTempDir((dir) => {
+      const dbPath = path.join(dir, 'legacy.sqlite')
+      const raw = new DatabaseSync(dbPath)
+      raw.exec(`
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, role_prompt TEXT NOT NULL, subscriptions TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'idle', max_turns INTEGER, max_cost_usd REAL, created_at TEXT NOT NULL);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', branch_name TEXT, worktree_path TEXT, pr_url TEXT, created_at TEXT NOT NULL, closed_at TEXT);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, thread_id TEXT, author_type TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL, event_type TEXT, mentions TEXT NOT NULL DEFAULT '[]', hop_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_message_id TEXT, status TEXT NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, cost_usd REAL NOT NULL DEFAULT 0, started_at TEXT NOT NULL, finished_at TEXT);
+        CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, agent_id TEXT, agent_name TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, next_agent TEXT, next_prompt TEXT, next_event TEXT, status TEXT NOT NULL DEFAULT 'pending', decision_note TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+      `)
+      raw.prepare('INSERT INTO projects VALUES (?, ?, ?, ?, ?)').run('p1', 'Legacy', dir, '', '2026-01-01T00:00:00Z')
+      raw.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)').run('t1', 'p1', 'Old Task', '', 'open', '2026-01-01T00:00:00Z')
+      raw.prepare('INSERT INTO approvals VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, NULL, NULL, ?, NULL, ?, NULL)').run('a1', 'p1', 't1', 'builder', 'Old Appr', 'Brief', 'pending', '2026-01-01T00:00:00Z')
+      raw.close()
+
+      const db = createDb(dbPath)
+      try {
+        assert.equal(db.getTask('t1')?.scope, '')
+        assert.equal(db.getApproval('a1')?.workflow_step_index, null)
+        assert.equal(db.listWorkflows('p1').length, 0)
+        assert.equal(db.getTaskWorkflow('t1'), null)
+      } finally {
+        db.close()
+      }
+    })
+  })
+})
+
+describe('Prompt Injection & Runner Env', () => {
+  it('injects ## Task Scope and ## Active Workflow into buildPrompt & buildContinuationPrompt', () => {
+    const project = { id: 'p1', name: 'Demo', path: '/repo', description: '', created_at: '' }
+    const agent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'lead',
+      role_prompt: 'Supervise',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      bob_session_id: null,
+      created_at: '',
+    }
+    const task = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Add auth',
+      description: 'Auth endpoints',
+      scope: 'Touch only server/auth.ts and tests/auth.test.mjs',
+      status: 'open',
+      branch_name: null,
+      worktree_path: null,
+      pr_url: null,
+      created_at: '',
+      closed_at: null,
+    }
+    const wfCtx = {
+      workflowId: 'wf-123',
+      workflowName: 'Feature E2E',
+      stepIndex: 1,
+      totalSteps: 3,
+      stepAgent: 'builder',
+      gate: 'lead',
+      leadAgent: 'lead',
+      isLeadReview: true,
+      isFinalReview: false,
+      loopCount: 1,
+      maxLoops: 2,
+      stepsSummary: '0. researcher [auto] (completed)\n1. builder [lead] (waiting_lead)',
+    }
+
+    const full = buildPrompt({
+      project,
+      agent,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      task,
+      workflowContext: wfCtx,
+    })
+    assert.match(full, /## Task Scope\nTouch only server\/auth\.ts/)
+    assert.match(full, /## Active Workflow/)
+    assert.match(full, /owlery workflow status/)
+    assert.match(full, /owlery workflow advance/)
+    assert.match(full, /owlery workflow send-back/)
+    assert.match(full, /owlery workflow complete/)
+    assert.match(full, /owlery workflow pause/)
+    assert.match(full, /owlery ask/)
+
+    const cont = buildContinuationPrompt({
+      project,
+      agent,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      task,
+      workflowContext: { ...wfCtx, isLeadReview: false, stepInstruction: 'Write unit tests' },
+    })
+    assert.match(cont, /## Task Scope\nTouch only server\/auth\.ts/)
+    assert.match(cont, /## Active Workflow/)
+    assert.match(cont, /Write unit tests/)
+    assert.match(cont, /Do NOT `@mention` the next step agent/)
+  })
+
+  it('passes OWLERY_WORKFLOW_ID and OWLERY_WORKFLOW_STEP env vars when workflowContext is set', async () => {
+    let capturedEnv = null
+    const runner = createBobRunner({
+      spawnFn: makeFakeSpawn((_cmd, _args, options) => {
+        capturedEnv = options.env
+        return {
+          stdout: JSON.stringify({ type: 'result', status: 'success', last_message: 'ok' }) + '\n',
+          code: 0,
+        }
+      }),
+    })
+    const res = await runner.run({
+      runId: 'r1',
+      project: { id: 'p1', name: 'P', path: process.cwd(), description: '', created_at: '' },
+      agent: {
+        id: 'a1',
+        project_id: 'p1',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'idle',
+        max_turns: null,
+        max_cost_usd: null,
+        bob_session_id: null,
+        created_at: '',
+      },
+      prompt: 'hi',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      workflowContext: {
+        workflowId: 'wf-99',
+        workflowName: 'Pipeline',
+        stepIndex: 2,
+        totalSteps: 4,
+        stepAgent: 'builder',
+        gate: 'auto',
+        leadAgent: null,
+        isLeadReview: false,
+        loopCount: 0,
+        maxLoops: 2,
+        stepsSummary: '',
+      },
+    })
+    assert.equal(res.status, 'completed')
+    assert.equal(capturedEnv.OWLERY_WORKFLOW_ID, 'wf-99')
+    assert.equal(capturedEnv.OWLERY_WORKFLOW_STEP, '2')
+  })
+})
+
+describe('Workflow Engine & REST API', () => {
+  it('auto-advances a 6-step pipeline (> maxHops=5) without double-wakeup from @mentions', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'bus.sqlite'))
+      const events = []
+      const executed = []
+      const stepAgents = ['s0', 's1', 's2', 's3', 's4', 's5']
+      const project = db.createProject({ name: 'Big', path: dir })
+      for (const name of stepAgents) {
+        db.createAgent({ project_id: project.id, name, role_prompt: `Role ${name}` })
+      }
+      const task = db.createTask({ project_id: project.id, title: '6-step task', scope: 'Stay focused' })
+      db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Six Step',
+        lead_agent: null,
+        max_loops: 1,
+        steps: stepAgents.map((agent) => ({ agent, gate: 'auto' })),
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        maxHops: 2,
+        emit: (ev) => events.push(ev),
+        runner: {
+          run: async (input) => {
+            executed.push(input.agent.name)
+            // Even if output @mentions the next agent, workflow engine must NOT double-wake it!
+            const idx = stepAgents.indexOf(input.agent.name)
+            const next = stepAgents[idx + 1]
+            return {
+              status: 'completed',
+              output: next ? `Done ${input.agent.name}, handing off to @${next}` : 'All done!',
+              error: null,
+              costUsd: 0.01,
+              sessionId: null,
+            }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus.startTaskWorkflow(task.id, 'Begin 6-step run')
+        await bus.waitForIdle()
+
+        assert.deepEqual(executed, stepAgents)
+        const wf = db.getTaskWorkflow(task.id)
+        assert.equal(wf?.status, 'completed')
+        assert.ok(wf?.completed_at)
+        assert.ok(wf?.steps.every((s) => s.status === 'completed' && s.attempts === 1))
+        assert.ok(events.some((e) => e.type === 'task_workflow.updated'))
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('pauses workflow when max_cost_usd budget cap is reached', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'cost.sqlite'))
+      const project = db.createProject({ name: 'Cost', path: dir })
+      db.createAgent({ project_id: project.id, name: 'a', role_prompt: 'A' })
+      db.createAgent({ project_id: project.id, name: 'b', role_prompt: 'B' })
+      const task = db.createTask({ project_id: project.id, title: 'Budgeted' })
+      db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Budgeted Flow',
+        max_cost_usd: 0.5,
+        steps: [
+          { agent: 'a', gate: 'auto' },
+          { agent: 'b', gate: 'auto' },
+        ],
+      })
+
+      const calls = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            calls.push(input.agent.name)
+            return { status: 'completed', output: 'done A', error: null, costUsd: 0.55, sessionId: null }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus.startTaskWorkflow(task.id)
+        await bus.waitForIdle()
+        assert.deepEqual(calls, ['a'])
+        const wf = db.getTaskWorkflow(task.id)
+        assert.equal(wf?.status, 'paused')
+        assert.match(wf?.last_error ?? '', /budget cap/i)
+        assert.equal(wf?.steps[0].status, 'completed')
+        assert.equal(wf?.steps[1].status, 'pending')
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('pauses workflow gracefully when a step agent is missing', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'missing.sqlite'))
+      const project = db.createProject({ name: 'Miss', path: dir })
+      const task = db.createTask({ project_id: project.id, title: 'Missing Agent' })
+      db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'NeedsGhost',
+        steps: [{ agent: 'ghost', gate: 'auto' }],
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async () => ({ status: 'completed', output: 'nope', error: null, costUsd: 0, sessionId: null }),
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        const wf = bus.startTaskWorkflow(task.id)
+        assert.equal(wf.status, 'paused')
+        assert.match(wf.last_error ?? '', /ghost/i)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('handles approval gate, send-back loop, max_loops, save_as_template, auto_start, and Lead CLI end-to-end', async () => {
+    await withTempDir(async (dir) => {
+      const runLog = []
+      let appUrl = ''
+      const app = await startServer({
+        dbPath: path.join(dir, 'e2e.sqlite'),
+        port: 0,
+        worktreeRoot: path.join(dir, 'wt'),
+        spawnFn: makeFakeSpawn(async (_cmd, args, options) => {
+          const agentName = options.env.OWLERY_AGENT_NAME
+          const prompt = args[args.length - 1]
+          const isLead = prompt.includes('Lead Supervision Instructions')
+          runLog.push({
+            agentName,
+            isLead,
+            wfId: options.env.OWLERY_WORKFLOW_ID || null,
+            wfStep: options.env.OWLERY_WORKFLOW_STEP || null,
+            prompt,
+          })
+
+          // Lead agent exercises owlery-cli workflow subcommands
+          if (agentName === 'lead' && isLead) {
+            const leadCallCount = runLog.filter((r) => r.agentName === 'lead').length
+            const cliEnv = {
+              OWLERY_API_URL: appUrl,
+              OWLERY_PROJECT_ID: options.env.OWLERY_PROJECT_ID,
+              OWLERY_TASK_ID: options.env.OWLERY_TASK_ID,
+              OWLERY_AGENT_ID: options.env.OWLERY_AGENT_ID,
+              OWLERY_AGENT_NAME: agentName,
+            }
+            if (leadCallCount === 1) {
+              // First review: inspect status & send back to builder
+              const statusRes = await runCli(['workflow', 'status'], cliEnv)
+              assert.equal(statusRes.code, 0)
+              const sbRes = await runCli(['workflow', 'send-back', 'builder', 'Add error handling'], cliEnv)
+              assert.equal(sbRes.code, 0)
+            } else if (leadCallCount === 2) {
+              // Second review (after builder retry): final review -> complete!
+              const compRes = await runCli(['workflow', 'complete', 'All checks passed'], cliEnv)
+              assert.equal(compRes.code, 0)
+            }
+          }
+
+          return {
+            stdout:
+              JSON.stringify({
+                type: 'result',
+                status: 'success',
+                last_message: `${agentName} completed step (mentioning @reviewer should not double-wake)`,
+                stats: { session_costs: 0.02 },
+              }) + '\n',
+            code: 0,
+          }
+        }),
+      })
+      const addr = app.server.address()
+      appUrl = `http://127.0.0.1:${addr.port}`
+
+      try {
+        // Setup project + agents
+        const pRes = await apiJson(appUrl, 'POST', '/api/projects', { name: 'E2E', path: dir })
+        assert.equal(pRes.status, 201)
+        const projectId = pRes.json.id
+
+        for (const name of ['builder', 'reviewer', 'lead']) {
+          const aRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
+            name,
+            role_prompt: `You are ${name}`,
+          })
+          assert.equal(aRes.status, 201)
+        }
+
+        // Create task with scope
+        const tRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+          title: 'Workflow task',
+          scope: 'Only modify src/widget.ts',
+          createWorktree: false,
+        })
+        assert.equal(tRes.status, 201)
+        const taskId = tRes.json.id
+        assert.equal(tRes.json.scope, 'Only modify src/widget.ts')
+        assert.equal(tRes.json.workflow, null)
+
+        // Attach workflow with save_as_template: true and auto_start: true
+        const attachRes = await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+          name: 'Review Pipeline',
+          description: 'Build, approve, review',
+          lead_agent: 'lead',
+          max_loops: 1,
+          save_as_template: true,
+          auto_start: true,
+          initial_prompt: 'Build the widget',
+          steps: [
+            { agent: 'builder', gate: 'approval' },
+            { agent: 'reviewer', gate: 'lead' },
+          ],
+        })
+        assert.equal(attachRes.status, 201)
+        assert.ok(attachRes.json.workflow_id)
+
+        // Template was saved
+        const templatesRes = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/workflows`)
+        assert.equal(templatesRes.status, 200)
+        assert.equal(templatesRes.json.length, 1)
+        assert.equal(templatesRes.json[0].name, 'Review Pipeline')
+
+        await app.bus.waitForIdle()
+
+        // Step 0 (builder) finished and created an approval with workflow_step_index=0
+        let wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(wfRes.json.status, 'waiting_approval')
+        assert.equal(wfRes.json.steps[0].status, 'waiting_approval')
+
+        const approvalsRes = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
+        assert.equal(approvalsRes.json.length, 1)
+        assert.equal(approvalsRes.json[0].workflow_step_index, 0)
+
+        // Reject with note -> sends back to builder (loop 1/1)
+        const rejectRes = await apiJson(appUrl, 'POST', `/api/approvals/${approvalsRes.json[0].id}/decide`, {
+          decision: 'rejected',
+          note: 'Handle empty array',
+        })
+        assert.equal(rejectRes.status, 200)
+        await app.bus.waitForIdle()
+
+        wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(wfRes.json.loop_count, 1)
+        assert.equal(wfRes.json.status, 'waiting_approval')
+        assert.equal(wfRes.json.steps[0].attempts, 2)
+
+        // Reject again -> max_loops (1) reached -> workflow pauses!
+        const approvals2 = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
+        assert.equal(approvals2.json.length, 1)
+        const reject2 = await apiJson(appUrl, 'POST', `/api/approvals/${approvals2.json[0].id}/decide`, {
+          decision: 'rejected',
+          note: 'Still broken',
+        })
+        assert.equal(reject2.status, 200)
+        wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(wfRes.json.status, 'paused')
+        assert.match(wfRes.json.last_error, /max loops/i)
+
+        // Increase max_loops by updating task workflow directly, then advance past step 0 -> reviewer -> Lead review -> send-back -> complete
+        app.db.updateTaskWorkflow(wfRes.json.id, { max_loops: 3 })
+        const advRes = await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow/advance`, { note: 'Proceed' })
+        assert.equal(advRes.status, 200)
+        await app.bus.waitForIdle()
+
+        // Reviewer ran -> Lead called send-back builder -> Builder ran (hits approval gate again)
+        wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(wfRes.json.status, 'waiting_approval')
+        assert.equal(wfRes.json.loop_count, 2)
+
+        // Approve step 0 -> advances to reviewer -> Lead runs 2nd time -> calls complete!
+        const approvals3 = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
+        assert.equal(approvals3.json.length, 1)
+        const approveRes = await apiJson(appUrl, 'POST', `/api/approvals/${approvals3.json[0].id}/decide`, {
+          decision: 'approved',
+          note: 'Looks good',
+        })
+        assert.equal(approveRes.status, 200)
+        await app.bus.waitForIdle()
+
+        wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(wfRes.json.status, 'completed')
+        assert.ok(wfRes.json.completed_at)
+
+        // Verify reviewer was NOT double-woken by builder's @reviewer mention
+        const reviewerRuns = runLog.filter((r) => r.agentName === 'reviewer')
+        assert.equal(reviewerRuns.length, 2) // Once after manual advance, once after approval
+
+        // Verify scope was injected in run prompts
+        assert.ok(runLog.every((r) => r.prompt.includes('## Task Scope')))
+        assert.ok(runLog.every((r) => r.prompt.includes('Only modify src/widget.ts')))
+
+        // Detach workflow
+        const delRes = await apiJson(appUrl, 'DELETE', `/api/tasks/${taskId}/workflow`)
+        assert.equal(delRes.status, 200)
+        assert.deepEqual(delRes.json, { ok: true })
+        const afterDel = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+        assert.equal(afterDel.json, null)
+      } finally {
+        await app.close()
+      }
+    })
+  })
+
+  it('keeps workflow waiting_lead if Lead finishes without calling any workflow CLI command', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'lead-noop.sqlite'))
+      const project = db.createProject({ name: 'Noop', path: dir })
+      db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+      db.createAgent({ project_id: project.id, name: 'lead', role_prompt: 'Lead' })
+      const task = db.createTask({ project_id: project.id, title: 'Lead noop' })
+      db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Lead Gate',
+        lead_agent: 'lead',
+        steps: [{ agent: 'builder', gate: 'lead' }],
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async () => ({ status: 'completed', output: 'Looks fine.', error: null, costUsd: 0.01, sessionId: null }),
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus.startTaskWorkflow(task.id)
+        await bus.waitForIdle()
+
+        const wf = db.getTaskWorkflow(task.id)
+        assert.equal(wf?.status, 'waiting_lead')
+        const msgs = db.listMessages(project.id, undefined, 'user', task.id)
+        assert.ok(msgs.some((m) => m.author_type === 'system' && m.body.includes('waiting_lead')))
+      } finally {
+        db.close()
+      }
+    })
+  })
+})

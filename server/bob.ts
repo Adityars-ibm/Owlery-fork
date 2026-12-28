@@ -21,6 +21,23 @@ export interface ParsedBobResult {
   raw: Record<string, unknown>
 }
 
+export interface WorkflowContext {
+  workflowId: string
+  workflowName: string
+  stepIndex: number
+  totalSteps: number
+  stepAgent: string
+  stepInstruction?: string
+  gate: string
+  leadAgent: string | null
+  isLeadReview: boolean
+  isFinalReview?: boolean
+  loopCount: number
+  maxLoops: number
+  stepsSummary: string
+  reviewNote?: string | null
+}
+
 export interface BuildPromptInput {
   project: Project
   agent: Agent
@@ -30,6 +47,7 @@ export interface BuildPromptInput {
   task?: Task | null
   triggerMessage?: Message | null
   promptOverride?: string | null
+  workflowContext?: WorkflowContext | null
 }
 
 export interface RunAgentInput {
@@ -42,6 +60,7 @@ export interface RunAgentInput {
   resumeSessionId?: string | null
   hopCount: number
   apiUrl: string
+  workflowContext?: WorkflowContext | null
   onActivity?: (activity: string) => void
   onDelta?: (text: string) => void
 }
@@ -267,6 +286,58 @@ function formatActiveTask(task: Task | null | undefined, project: Project): stri
     lines.push(`PR URL: ${task.pr_url}`)
   }
   lines.push(`Messages posted via \`owlery post\` automatically stay scoped to this task.`)
+  if (task.scope && task.scope.trim()) {
+    lines.push(``, `## Task Scope`, task.scope.trim())
+  }
+  return lines
+}
+
+function formatWorkflowContext(wf: WorkflowContext | null | undefined): string[] {
+  if (!wf) return []
+  const lines: string[] = [
+    `## Active Workflow`,
+    `Workflow: ${wf.workflowName}`,
+    wf.isLeadReview
+      ? wf.isFinalReview
+        ? `Role: Lead Final End-to-End Review (all ${wf.totalSteps} steps finished)`
+        : `Role: Lead Review after Step ${wf.stepIndex + 1} of ${wf.totalSteps} (${wf.stepAgent})`
+      : `Step: ${wf.stepIndex + 1} of ${wf.totalSteps} (${wf.stepAgent}) | Gate: ${wf.gate}`,
+    `Loops: ${wf.loopCount}/${wf.maxLoops}`,
+  ]
+  if (wf.leadAgent) {
+    lines.push(`Lead Agent: ${wf.leadAgent}`)
+  }
+  if (wf.stepsSummary) {
+    lines.push(``, `Pipeline Status:`, wf.stepsSummary)
+  }
+  if (!wf.isLeadReview && wf.stepInstruction && wf.stepInstruction.trim()) {
+    lines.push(``, `Step Instruction: ${wf.stepInstruction.trim()}`)
+  }
+  if (wf.reviewNote && wf.reviewNote.trim()) {
+    lines.push(``, `Review Note / Feedback: ${wf.reviewNote.trim()}`)
+  }
+
+  if (wf.isLeadReview) {
+    lines.push(
+      ``,
+      `### Lead Supervision Instructions`,
+      wf.isFinalReview
+        ? `All pipeline steps have finished. Verify the overall task output against the task scope and decide whether to complete the workflow, send a step back for fixes, or pause/escalate.`
+        : `Review the output of Step ${wf.stepIndex + 1} (${wf.stepAgent}) against the task scope and decide how to proceed.`,
+      `You MUST control the workflow using one of these CLI commands:`,
+      `- \`owlery workflow status\` — inspect current workflow state`,
+      `- \`owlery workflow advance ["note"]\` — approve this step and advance to the next step`,
+      `- \`owlery workflow send-back <stepIndexOrAgentName> "<feedback>"\` — send work back for revisions (counts toward loop limit)`,
+      `- \`owlery workflow complete "<summary>"\` — mark the entire workflow complete`,
+      `- \`owlery workflow pause "<reason>"\` — pause the workflow for human review`,
+      `- \`owlery ask "<title>" "<brief>"\` — escalate a decision to the user's Needs You inbox`,
+    )
+  } else {
+    lines.push(
+      ``,
+      `**Automated pipeline**: Owlery handles pipeline advancement automatically when your run completes. Do NOT \`@mention\` the next step agent unless asking for help outside the pipeline.`,
+    )
+  }
   return lines
 }
 
@@ -304,6 +375,7 @@ export function buildPrompt(input: BuildPromptInput): string {
     task,
     triggerMessage,
     promptOverride,
+    workflowContext,
   } = input
 
   const parts: string[] = [
@@ -319,6 +391,11 @@ export function buildPrompt(input: BuildPromptInput): string {
   const taskLines = formatActiveTask(task, project)
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
+  }
+
+  const workflowLines = formatWorkflowContext(workflowContext)
+  if (workflowLines.length > 0) {
+    parts.push(``, ...workflowLines)
   }
 
   parts.push(``, `## Project Memory (Shared)`, formatMemories(projectMemories))
@@ -350,6 +427,7 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
     task,
     triggerMessage,
     promptOverride,
+    workflowContext,
   } = input
 
   const parts: string[] = [
@@ -359,6 +437,10 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
   const taskLines = formatActiveTask(task, project)
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
+  }
+  const workflowLines = formatWorkflowContext(workflowContext)
+  if (workflowLines.length > 0) {
+    parts.push(``, ...workflowLines)
   }
   parts.push(
     ``,
@@ -708,6 +790,12 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       OWLERY_AGENT_ID: input.agent.id,
       OWLERY_AGENT_NAME: input.agent.name,
       OWLERY_HOP_COUNT: String(input.hopCount),
+      ...(input.workflowContext
+        ? {
+            OWLERY_WORKFLOW_ID: input.workflowContext.workflowId,
+            OWLERY_WORKFLOW_STEP: String(input.workflowContext.stepIndex),
+          }
+        : {}),
     }
 
     const resumeSessionId = input.resumeSessionId?.trim() || null

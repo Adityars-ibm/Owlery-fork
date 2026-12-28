@@ -17,6 +17,7 @@ import type {
   MessageChannel,
   Task,
   TaskStatus,
+  WorkflowStepDef,
 } from './db.ts'
 import { createEventBus, parseMentions } from './events.ts'
 import type { SseEvent } from './events.ts'
@@ -269,6 +270,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const enrichTask = (task: Task) => ({
     ...task,
     sessions: db.listTaskSessions(task.id),
+    workflow: db.getTaskWorkflow(task.id),
   })
 
   const parseTaskIdQuery = (raw: string | null): string | null | undefined => {
@@ -490,6 +492,7 @@ export function createApp(options: CreateAppOptions = {}) {
           project_id: project.id,
           title: body.title,
           description: typeof body.description === 'string' ? body.description : '',
+          scope: typeof body.scope === 'string' ? body.scope : '',
         })
         if (body.createWorktree !== false) {
           const { worktreePath, branchName } = createTaskWorktree(
@@ -528,6 +531,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const updated = db.updateTask(params.taskId, {
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
+          scope: typeof body.scope === 'string' ? body.scope : undefined,
           status,
           pr_url:
             body.pr_url === null
@@ -627,6 +631,262 @@ export function createApp(options: CreateAppOptions = {}) {
       const enriched = enrichTask(existing)
       emit({ type: 'task.updated', projectId: existing.project_id, payload: enriched })
       sendJson(res, 200, { ok: true, task: enriched })
+      return
+    }
+
+    // Workflows (project templates)
+    params = matchPath(pathname, '/api/projects/:id/workflows')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.listWorkflows(project.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.name !== 'string' || !body.name.trim()) {
+          sendError(res, 400, 'name is required')
+          return
+        }
+        const workflow = db.createWorkflow({
+          project_id: project.id,
+          name: body.name,
+          description: typeof body.description === 'string' ? body.description : '',
+          lead_agent:
+            body.lead_agent === null
+              ? null
+              : typeof body.lead_agent === 'string'
+                ? body.lead_agent
+                : null,
+          max_loops: body.max_loops === undefined ? undefined : Number(body.max_loops),
+          max_cost_usd:
+            body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
+              ? null
+              : Number(body.max_cost_usd),
+          steps: body.steps as WorkflowStepDef[],
+        })
+        emit({ type: 'workflow.created', projectId: project.id, payload: workflow })
+        sendJson(res, 201, workflow)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/workflows/:workflowId')
+    if (params) {
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req)
+        const updated = db.updateWorkflow(params.workflowId, {
+          name: typeof body.name === 'string' ? body.name : undefined,
+          description: typeof body.description === 'string' ? body.description : undefined,
+          lead_agent:
+            body.lead_agent === undefined
+              ? undefined
+              : body.lead_agent === null
+                ? null
+                : typeof body.lead_agent === 'string'
+                  ? body.lead_agent
+                  : null,
+          max_loops: body.max_loops === undefined ? undefined : Number(body.max_loops),
+          max_cost_usd:
+            body.max_cost_usd === undefined
+              ? undefined
+              : body.max_cost_usd === null || body.max_cost_usd === ''
+                ? null
+                : Number(body.max_cost_usd),
+          steps: body.steps === undefined ? undefined : (body.steps as WorkflowStepDef[]),
+        })
+        if (!updated) {
+          sendError(res, 404, 'Workflow not found')
+          return
+        }
+        emit({ type: 'workflow.updated', projectId: updated.project_id, payload: updated })
+        sendJson(res, 200, updated)
+        return
+      }
+      if (method === 'DELETE') {
+        const existing = db.getWorkflow(params.workflowId)
+        if (!existing) {
+          sendError(res, 404, 'Workflow not found')
+          return
+        }
+        db.deleteWorkflow(existing.id)
+        emit({
+          type: 'workflow.deleted',
+          projectId: existing.project_id,
+          payload: { id: existing.id },
+        })
+        sendJson(res, 200, { ok: true, id: existing.id })
+        return
+      }
+    }
+
+    // Task Workflows
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow')
+    if (params) {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.getTaskWorkflow(task.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (db.getTaskWorkflow(task.id)) {
+          sendError(res, 409, 'Task already has a workflow attached')
+          return
+        }
+
+        let workflowId: string | null = null
+        let name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : ''
+        let description = typeof body.description === 'string' ? body.description : ''
+        let leadAgent: string | null =
+          typeof body.lead_agent === 'string' ? body.lead_agent : null
+        let maxLoops: number | undefined =
+          body.max_loops === undefined ? undefined : Number(body.max_loops)
+        let maxCostUsd: number | null =
+          body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
+            ? null
+            : Number(body.max_cost_usd)
+        let stepDefs: WorkflowStepDef[]
+
+        if (typeof body.workflow_id === 'string' && body.workflow_id.trim()) {
+          const template = db.getWorkflow(body.workflow_id.trim())
+          if (!template || template.project_id !== task.project_id) {
+            sendError(res, 404, 'Workflow template not found in this project')
+            return
+          }
+          workflowId = template.id
+          name = name || template.name
+          description = description || template.description
+          leadAgent = body.lead_agent !== undefined
+            ? (typeof body.lead_agent === 'string' ? body.lead_agent : null)
+            : template.lead_agent
+          maxLoops = maxLoops !== undefined ? maxLoops : template.max_loops
+          maxCostUsd = body.max_cost_usd !== undefined ? maxCostUsd : template.max_cost_usd
+          stepDefs = template.steps
+        } else {
+          stepDefs = body.steps as WorkflowStepDef[]
+          name = name || 'Custom Workflow'
+        }
+
+        if (body.save_as_template === true && !workflowId) {
+          const template = db.createWorkflow({
+            project_id: task.project_id,
+            name,
+            description,
+            lead_agent: leadAgent,
+            max_loops: maxLoops,
+            max_cost_usd: maxCostUsd,
+            steps: stepDefs,
+          })
+          emit({ type: 'workflow.created', projectId: task.project_id, payload: template })
+          workflowId = template.id
+          stepDefs = template.steps
+        }
+
+        const taskWorkflow = db.createTaskWorkflow({
+          project_id: task.project_id,
+          task_id: task.id,
+          workflow_id: workflowId,
+          name,
+          lead_agent: leadAgent,
+          max_loops: maxLoops,
+          max_cost_usd: maxCostUsd,
+          steps: stepDefs,
+        })
+        emit({ type: 'task_workflow.updated', projectId: task.project_id, payload: taskWorkflow })
+
+        if (body.auto_start === true) {
+          const initialPrompt =
+            typeof body.initial_prompt === 'string' ? body.initial_prompt : undefined
+          const started = bus.startTaskWorkflow(task.id, initialPrompt)
+          sendJson(res, 201, started)
+          return
+        }
+
+        sendJson(res, 201, taskWorkflow)
+        return
+      }
+      if (method === 'DELETE') {
+        bus.cancelTaskWorkflow(task.id)
+        db.deleteTaskWorkflow(task.id)
+        emit({
+          type: 'task_workflow.updated',
+          projectId: task.project_id,
+          payload: { task_id: task.id, workflow: null },
+        })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/start')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const prompt = typeof body.prompt === 'string' ? body.prompt : undefined
+      sendJson(res, 200, bus.startTaskWorkflow(params.taskId, prompt))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/pause')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const reason = typeof body.reason === 'string' ? body.reason : undefined
+      sendJson(res, 200, bus.pauseTaskWorkflow(params.taskId, reason))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/resume')
+    if (params && method === 'POST') {
+      sendJson(res, 200, bus.resumeTaskWorkflow(params.taskId))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/advance')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const note = typeof body.note === 'string' ? body.note : undefined
+      sendJson(res, 200, bus.advanceTaskWorkflow(params.taskId, note))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/skip')
+    if (params && method === 'POST') {
+      sendJson(res, 200, bus.skipTaskWorkflowStep(params.taskId))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/send-back')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      if (body.target === undefined || body.target === null || body.target === '') {
+        sendError(res, 400, 'target is required')
+        return
+      }
+      if (typeof body.feedback !== 'string' || !body.feedback.trim()) {
+        sendError(res, 400, 'feedback is required')
+        return
+      }
+      const target =
+        typeof body.target === 'number' || typeof body.target === 'string'
+          ? body.target
+          : String(body.target)
+      sendJson(res, 200, bus.sendBackTaskWorkflow(params.taskId, target, body.feedback))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/complete')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const summary = typeof body.summary === 'string' ? body.summary : undefined
+      sendJson(res, 200, bus.completeTaskWorkflow(params.taskId, summary))
       return
     }
 
@@ -992,7 +1252,57 @@ export function createApp(options: CreateAppOptions = {}) {
       emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
 
       let message
-      if (body.decision === 'approved') {
+      const isWorkflowApproval =
+        existing.workflow_step_index !== null &&
+        existing.task_id !== null &&
+        Boolean(db.getTaskWorkflow(existing.task_id))
+
+      if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
+        if (body.decision === 'approved') {
+          const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Approved "${existing.title}"${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.advanceTaskWorkflow(existing.task_id, trimmedNote || undefined)
+        } else if (trimmedNote) {
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Changes requested on "${existing.title}": ${trimmedNote}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.sendBackTaskWorkflow(existing.task_id, existing.workflow_step_index, trimmedNote)
+        } else {
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Rejected "${existing.title}".`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.pauseTaskWorkflow(existing.task_id, 'Approval rejected')
+        }
+      } else if (body.decision === 'approved') {
         const target = existing.next_agent?.replace(/^@+/, '').trim() || existing.agent_name
         const noteBlock = trimmedNote ? `\n\nUser note: ${trimmedNote}` : ''
         const msgBody = existing.next_agent
