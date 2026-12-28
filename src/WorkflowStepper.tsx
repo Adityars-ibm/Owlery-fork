@@ -4,18 +4,15 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
   Circle,
   Clock,
   FastForward,
-  FileText,
   GitBranch,
   Loader2,
   Pause,
-  Pencil,
   Play,
   Plus,
   SkipForward,
@@ -36,7 +33,6 @@ import {
   resumeTaskWorkflow,
   skipTaskWorkflowStep,
   startTaskWorkflow,
-  updateTask,
   type Agent,
   type Task,
   type TaskWorkflow,
@@ -47,13 +43,14 @@ import {
   type WorkflowStepGate,
 } from './api';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
-import { Markdown } from './Markdown';
 import { findMissingWorkflowAgents } from './workflowTemplates';
 
 interface WorkflowStepperProps {
   task: Task;
   agents: Agent[];
   workflows: Workflow[];
+  showAttachPanel?: boolean;
+  onCloseAttachPanel?: () => void;
   onTaskUpdated: (task: Task) => void;
   onWorkflowUpdated: (wf: TaskWorkflow | null) => void;
   onRefresh: () => void;
@@ -163,16 +160,13 @@ function parseOptionalFloat(raw: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function truncatePreview(text: string): string {
-  const firstLine = text.replace(/\s+/g, ' ').trim();
-  return firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
-}
-
 export function WorkflowStepper({
   task,
   agents,
   workflows,
-  onTaskUpdated,
+  showAttachPanel = false,
+  onCloseAttachPanel,
+  onTaskUpdated: _onTaskUpdated,
   onWorkflowUpdated,
   onRefresh,
   onError,
@@ -180,17 +174,11 @@ export function WorkflowStepper({
   const isDone = task.status === 'done';
   const workflow = task.workflow ?? null;
 
-  // Task Scope state
-  const [scopeOpen, setScopeOpen] = useState(false);
-  const [scopeEditing, setScopeEditing] = useState(false);
-  const [scopeDraft, setScopeDraft] = useState(task.scope ?? '');
-  const [savingScope, setSavingScope] = useState(false);
-
-  // Workflow action busy state
+  // Workflow strip & drawer state
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
 
   // Inline Attach Workflow panel state
-  const [showAttach, setShowAttach] = useState(false);
   const [attachMode, setAttachMode] = useState<AttachMode>(
     workflows.length > 0 ? 'saved' : 'custom'
   );
@@ -205,30 +193,29 @@ export function WorkflowStepper({
   ]);
   const [attaching, setAttaching] = useState(false);
 
-  // Sync scope draft when switching tasks or when external update arrives while not editing
+  // Collapse details drawer when switching tasks
   useEffect(() => {
-    setScopeOpen(false);
-    setScopeEditing(false);
-    setScopeDraft(task.scope ?? '');
-    setShowAttach(false);
+    setDetailsOpen(false);
   }, [task.id]);
 
+  // Reset inline attach draft whenever the attach panel is opened
   useEffect(() => {
-    if (!scopeEditing) {
-      setScopeDraft(task.scope ?? '');
-    }
-  }, [task.scope, scopeEditing]);
+    if (!showAttachPanel) return;
+    setAttachMode(workflows.length > 0 ? 'saved' : 'custom');
+    setSelectedWorkflowId(workflows[0]?.id ?? '');
+    setCustomName('');
+    setCustomLead('');
+    setCustomMaxLoops('2');
+    setCustomMaxCost('');
+    setSaveAsTemplate(false);
+    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'builder')]);
+  }, [showAttachPanel, task.id]);
 
   useEffect(() => {
     if (workflows.length > 0 && !workflows.some((w) => w.id === selectedWorkflowId)) {
       setSelectedWorkflowId(workflows[0].id);
     }
   }, [workflows, selectedWorkflowId]);
-
-  const knownAgentNames = useMemo(
-    () => new Set(agents.map((a) => a.name.toLowerCase())),
-    [agents]
-  );
 
   const selectedWorkflow = useMemo(
     () => workflows.find((w) => w.id === selectedWorkflowId) ?? null,
@@ -253,30 +240,6 @@ export function WorkflowStepper({
     () => findMissingWorkflowAgents(customSteps, customLead || null, agents),
     [customSteps, customLead, agents]
   );
-
-  const handleSaveScope = async () => {
-    setSavingScope(true);
-    try {
-      const updated = await updateTask(task.id, { scope: scopeDraft });
-      onTaskUpdated(updated);
-      setScopeEditing(false);
-      if (!updated.scope.trim()) {
-        setScopeOpen(false);
-      }
-    } catch (err) {
-      onError(err);
-    } finally {
-      setSavingScope(false);
-    }
-  };
-
-  const handleCancelScope = () => {
-    setScopeDraft(task.scope ?? '');
-    setScopeEditing(false);
-    if (!(task.scope ?? '').trim()) {
-      setScopeOpen(false);
-    }
-  };
 
   const runWorkflowAction = async (
     key: string,
@@ -303,24 +266,13 @@ export function WorkflowStepper({
     setBusyAction('detach');
     try {
       await detachTaskWorkflow(task.id);
+      setDetailsOpen(false);
       onWorkflowUpdated(null);
     } catch (err) {
       onError(err);
     } finally {
       setBusyAction(null);
     }
-  };
-
-  const openAttachPanel = () => {
-    setAttachMode(workflows.length > 0 ? 'saved' : 'custom');
-    setSelectedWorkflowId(workflows[0]?.id ?? '');
-    setCustomName('');
-    setCustomLead('');
-    setCustomMaxLoops('2');
-    setCustomMaxCost('');
-    setSaveAsTemplate(false);
-    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'builder')]);
-    setShowAttach(true);
   };
 
   const handleAddCustomStep = () => {
@@ -390,7 +342,7 @@ export function WorkflowStepper({
       }
 
       onWorkflowUpdated(wf);
-      setShowAttach(false);
+      onCloseAttachPanel?.();
       if (attachMode === 'custom' && saveAsTemplate) {
         onRefresh();
       }
@@ -401,7 +353,10 @@ export function WorkflowStepper({
     }
   };
 
-  const hasScope = Boolean((task.scope ?? '').trim());
+  if (!workflow && !showAttachPanel) {
+    return null;
+  }
+
   const missingTemplateName =
     attachMode === 'custom' && saveAsTemplate && customName.trim().length === 0;
   const canAttachSaved = attachMode === 'saved' && Boolean(selectedWorkflowId);
@@ -411,139 +366,99 @@ export function WorkflowStepper({
     !missingTemplateName;
   const canSubmitAttach = !attaching && (canAttachSaved || canAttachCustom);
 
-  const showAny = hasScope || workflow !== null || !isDone;
-  if (!showAny) return null;
+  const renderPrimaryAction = () => {
+    if (!workflow || isDone) return null;
+
+    if (workflow.status === 'idle') {
+      return (
+        <button
+          type="button"
+          className="btn btn-sm btn-primary wf-strip-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void runWorkflowAction('start', () => startTaskWorkflow(task.id))}
+        >
+          {busyAction === 'start' ? (
+            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+          ) : (
+            <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          )}
+          Start
+        </button>
+      );
+    }
+
+    if (workflow.status === 'running') {
+      return (
+        <button
+          type="button"
+          className="btn btn-sm wf-strip-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void runWorkflowAction('pause', () => pauseTaskWorkflow(task.id))}
+        >
+          {busyAction === 'pause' ? (
+            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+          ) : (
+            <Pause size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          )}
+          Pause
+        </button>
+      );
+    }
+
+    if (workflow.status === 'paused' || workflow.status === 'failed') {
+      return (
+        <button
+          type="button"
+          className="btn btn-sm btn-primary wf-strip-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void runWorkflowAction('resume', () => resumeTaskWorkflow(task.id))}
+        >
+          {busyAction === 'resume' ? (
+            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+          ) : (
+            <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          )}
+          Resume
+        </button>
+      );
+    }
+
+    if (workflow.status === 'waiting_approval' || workflow.status === 'waiting_lead') {
+      return (
+        <button
+          type="button"
+          className="btn btn-sm btn-primary wf-strip-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void runWorkflowAction('advance', () => advanceTaskWorkflow(task.id))}
+        >
+          {busyAction === 'advance' ? (
+            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+          ) : (
+            <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          )}
+          Advance
+        </button>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <div className="wf-room-bar">
-      {/* (a) Compact collapsible Task Scope row */}
-      {(hasScope || !isDone) && (
-        <div className="wf-scope-wrap">
-          {!scopeOpen ? (
-            hasScope ? (
-              <div className="wf-scope-row">
-                <button
-                  type="button"
-                  className="wf-scope-toggle"
-                  onClick={() => setScopeOpen(true)}
-                  aria-expanded={false}
-                >
-                  <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  <FileText size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  <span className="wf-scope-label">Scope</span>
-                  <span className="wf-scope-preview">{truncatePreview(task.scope)}</span>
-                </button>
-                {!isDone && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost wf-scope-edit-btn"
-                    onClick={() => {
-                      setScopeOpen(true);
-                      setScopeEditing(true);
-                    }}
-                  >
-                    <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    Edit
-                  </button>
-                )}
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="wf-inline-trigger"
-                onClick={() => {
-                  setScopeOpen(true);
-                  setScopeEditing(true);
-                }}
-              >
-                <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                Add scope
-              </button>
-            )
-          ) : (
-            <div className="wf-scope-panel">
-              <div className="wf-scope-panel-header">
-                <button
-                  type="button"
-                  className="wf-scope-toggle"
-                  onClick={() => {
-                    if (scopeEditing) {
-                      handleCancelScope();
-                    } else {
-                      setScopeOpen(false);
-                    }
-                  }}
-                  aria-expanded={true}
-                >
-                  <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  <FileText size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  <span className="wf-scope-label">Task Scope</span>
-                </button>
-                {!scopeEditing && !isDone && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setScopeEditing(true)}
-                  >
-                    <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    Edit
-                  </button>
-                )}
-              </div>
-
-              {scopeEditing ? (
-                <div className="wf-scope-editor">
-                  <textarea
-                    className="textarea textarea-mono wf-scope-textarea"
-                    placeholder="Goals, constraints, acceptance criteria (Markdown supported)..."
-                    value={scopeDraft}
-                    onChange={(e) => setScopeDraft(e.target.value)}
-                    autoFocus
-                  />
-                  <div className="form-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={handleCancelScope}
-                      disabled={savingScope}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void handleSaveScope()}
-                      disabled={savingScope}
-                    >
-                      {savingScope ? (
-                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                      ) : (
-                        <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      )}
-                      Save
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="wf-scope-content">
-                  <Markdown content={task.scope} knownAgentNames={knownAgentNames} />
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* (b) Attached Workflow Pipeline Stepper */}
       {workflow ? (
-        <div className="wf-stepper">
-          <div className="wf-stepper-top">
-            <div className="wf-stepper-meta">
+        <div className={`wf-stepper${detailsOpen ? ' is-expanded' : ''}`}>
+          {/* Slim single-line horizontal strip (~36px) */}
+          <div className="wf-stepper-strip">
+            <div className="wf-stepper-main">
               <span className="wf-stepper-name">
                 <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                {workflow.name}
+                <span>{workflow.name}</span>
               </span>
-              <span className={`badge badge-status ${statusBadgeClass(workflow.status)}`}>
+
+              <span
+                className={`badge badge-status wf-status-pill ${statusBadgeClass(workflow.status)}`}
+              >
                 {workflow.status === 'running' ? (
                   <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                 ) : workflow.status === 'waiting_approval' ||
@@ -554,539 +469,555 @@ export function WorkflowStepper({
                 )}
                 {statusLabel(workflow.status)}
               </span>
-              {workflow.lead_agent && (
-                <span className="wf-lead-badge">
-                  <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  Lead: @{workflow.lead_agent}
+
+              {workflow.loop_count > 0 && (
+                <span className="hop-badge wf-loop-pill">
+                  loops {workflow.loop_count}/{workflow.max_loops}
                 </span>
               )}
-              <span className="hop-badge">
-                loops {workflow.loop_count}/{workflow.max_loops}
-              </span>
-              {workflow.max_cost_usd !== null && (
-                <span className="hop-badge">cap ${workflow.max_cost_usd.toFixed(2)}</span>
-              )}
+
+              <span className="wf-stepper-divider" aria-hidden="true" />
+
+              <div className="wf-stepper-steps">
+                {workflow.steps.map((step, idx) => {
+                  const isCurrent =
+                    idx === workflow.current_step_index &&
+                    workflow.status !== 'completed' &&
+                    workflow.status !== 'cancelled';
+                  const showGateBadge =
+                    step.gate !== 'auto' &&
+                    step.status !== 'completed' &&
+                    step.status !== 'skipped';
+                  const tooltipParts: string[] = [];
+                  if (step.instruction) tooltipParts.push(`Instruction: ${step.instruction}`);
+                  if (step.summary) tooltipParts.push(`Summary: ${step.summary}`);
+                  if (step.attempts > 0) tooltipParts.push(`Attempts: ${step.attempts}`);
+
+                  return (
+                    <div key={`${workflow.id}-step-${idx}`} className="wf-stepper-segment">
+                      {idx > 0 && (
+                        <ArrowRight
+                          size={11}
+                          strokeWidth={ICON_STROKE}
+                          className="wf-chain-arrow"
+                        />
+                      )}
+                      <div
+                        className={`wf-step-chip status-${step.status}${isCurrent ? ' current' : ''}`}
+                        title={tooltipParts.length > 0 ? tooltipParts.join('\n') : undefined}
+                      >
+                        <span className="wf-step-chip-status">
+                          <StepStatusIcon status={step.status} />
+                        </span>
+                        <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
+                        <span className="wf-step-chip-agent">{step.agent}</span>
+                        {showGateBadge && (
+                          <span className={`wf-step-chip-gate gate-${step.gate}`}>
+                            <GateIcon gate={step.gate} />
+                            {gateLabel(step.gate)}
+                          </span>
+                        )}
+                        {step.attempts > 1 && (
+                          <span className="wf-step-chip-attempts">×{step.attempts}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
-            {!isDone && (
-              <div className="wf-stepper-actions">
-                {workflow.status === 'idle' && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('start', () => startTaskWorkflow(task.id))
-                    }
-                  >
-                    {busyAction === 'start' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Start
-                  </button>
+            <div className="wf-stepper-actions">
+              {renderPrimaryAction()}
+              <button
+                type="button"
+                className={`wf-expand-btn${attachedMissingAgents.length > 0 ? ' has-warning' : ''}`}
+                aria-expanded={detailsOpen}
+                aria-label={detailsOpen ? 'Hide workflow details' : 'Show workflow details'}
+                title={
+                  detailsOpen
+                    ? 'Hide workflow details'
+                    : attachedMissingAgents.length > 0
+                      ? 'Show workflow details (missing agents)'
+                      : 'Show workflow details'
+                }
+                onClick={() => setDetailsOpen((open) => !open)}
+              >
+                {detailsOpen ? (
+                  <ChevronUp size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                ) : (
+                  <ChevronDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 )}
-
-                {workflow.status === 'running' && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('pause', () => pauseTaskWorkflow(task.id))
-                    }
-                  >
-                    {busyAction === 'pause' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <Pause size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Pause
-                  </button>
-                )}
-
-                {(workflow.status === 'paused' || workflow.status === 'failed') && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('resume', () => resumeTaskWorkflow(task.id))
-                    }
-                  >
-                    {busyAction === 'resume' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Resume
-                  </button>
-                )}
-
-                {(workflow.status === 'waiting_approval' ||
-                  workflow.status === 'waiting_lead' ||
-                  workflow.status === 'paused') && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('advance', () => advanceTaskWorkflow(task.id))
-                    }
-                  >
-                    {busyAction === 'advance' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Advance
-                  </button>
-                )}
-
-                {(workflow.status === 'running' ||
-                  workflow.status === 'waiting_approval' ||
-                  workflow.status === 'waiting_lead' ||
-                  workflow.status === 'paused') && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('skip', () => skipTaskWorkflowStep(task.id))
-                    }
-                  >
-                    {busyAction === 'skip' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <SkipForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Skip
-                  </button>
-                )}
-
-                {workflow.status === 'waiting_lead' && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('complete', () => completeTaskWorkflow(task.id))
-                    }
-                  >
-                    {busyAction === 'complete' ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Complete
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost wf-detach-btn"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleDetach()}
-                  title="Detach workflow from task"
-                >
-                  {busyAction === 'detach' ? (
-                    <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                  ) : (
-                    <Unlink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  )}
-                  Detach
-                </button>
-              </div>
-            )}
+              </button>
+            </div>
           </div>
 
-          <div className="wf-stepper-steps">
-            {workflow.steps.map((step, idx) => {
-              const isCurrent =
-                idx === workflow.current_step_index &&
-                workflow.status !== 'completed' &&
-                workflow.status !== 'cancelled';
-              const tooltipParts: string[] = [];
-              if (step.instruction) tooltipParts.push(`Instruction: ${step.instruction}`);
-              if (step.summary) tooltipParts.push(`Summary: ${step.summary}`);
-              if (step.attempts > 0) tooltipParts.push(`Attempts: ${step.attempts}`);
+          {/* Compact error line kept visible right under the strip */}
+          {workflow.last_error && (
+            <div className="wf-error-inline" role="alert">
+              <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              <span>{workflow.last_error}</span>
+            </div>
+          )}
 
-              return (
-                <div key={`${workflow.id}-step-${idx}`} className="wf-stepper-segment">
-                  {idx > 0 && (
-                    <ArrowRight
-                      size={ICON_SIZE.xs}
-                      strokeWidth={ICON_STROKE}
-                      className="wf-chain-arrow"
-                    />
+          {/* Collapsible details drawer */}
+          {detailsOpen && (
+            <div className="wf-stepper-details">
+              <div className="wf-details-top">
+                <div className="wf-details-meta">
+                  {workflow.lead_agent && (
+                    <span className="wf-lead-badge">
+                      <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      Lead: @{workflow.lead_agent}
+                    </span>
                   )}
+                  <span className="hop-badge">
+                    loops {workflow.loop_count}/{workflow.max_loops}
+                  </span>
+                  {workflow.max_cost_usd !== null && (
+                    <span className="hop-badge">cap ${workflow.max_cost_usd.toFixed(2)}</span>
+                  )}
+                </div>
+
+                {!isDone && (
+                  <div className="wf-details-actions">
+                    {workflow.status === 'paused' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runWorkflowAction('advance', () => advanceTaskWorkflow(task.id))
+                        }
+                      >
+                        {busyAction === 'advance' ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        Advance
+                      </button>
+                    )}
+
+                    {(workflow.status === 'running' ||
+                      workflow.status === 'waiting_approval' ||
+                      workflow.status === 'waiting_lead' ||
+                      workflow.status === 'paused') && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runWorkflowAction('skip', () => skipTaskWorkflowStep(task.id))
+                        }
+                      >
+                        {busyAction === 'skip' ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <SkipForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        Skip
+                      </button>
+                    )}
+
+                    {workflow.status === 'waiting_lead' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runWorkflowAction('complete', () => completeTaskWorkflow(task.id))
+                        }
+                      >
+                        {busyAction === 'complete' ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        Complete
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost wf-detach-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleDetach()}
+                      title="Detach workflow from task"
+                    >
+                      {busyAction === 'detach' ? (
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      ) : (
+                        <Unlink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      )}
+                      Detach
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {attachedMissingAgents.length > 0 && (
+                <div className="wf-missing-inline">
+                  <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  <span>
+                    Missing project {attachedMissingAgents.length === 1 ? 'agent' : 'agents'}:{' '}
+                    {attachedMissingAgents.map((n) => `@${n}`).join(', ')}
+                  </span>
+                </div>
+              )}
+
+              <div className="wf-details-steps">
+                {workflow.steps.map((step, idx) => (
                   <div
-                    className={`wf-step-chip status-${step.status}${isCurrent ? ' current' : ''}`}
-                    title={tooltipParts.length > 0 ? tooltipParts.join('\n') : undefined}
+                    key={`${workflow.id}-detail-${idx}`}
+                    className={`wf-detail-step status-${step.status}`}
                   >
-                    <span className="wf-step-chip-status">
-                      <StepStatusIcon status={step.status} />
-                    </span>
-                    <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
-                    <span className="wf-step-chip-agent">{step.agent}</span>
-                    <span className={`wf-step-chip-gate gate-${step.gate}`}>
-                      <GateIcon gate={step.gate} />
-                      {gateLabel(step.gate)}
-                    </span>
-                    {step.attempts > 1 && (
-                      <span className="wf-step-chip-attempts">×{step.attempts}</span>
+                    <div className="wf-detail-step-head">
+                      <span className="wf-step-chip-status">
+                        <StepStatusIcon status={step.status} />
+                      </span>
+                      <span className="wf-detail-step-num">{idx + 1}.</span>
+                      <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
+                      <span className="wf-detail-step-agent">@{step.agent}</span>
+                      <span className={`wf-gate-badge gate-${step.gate}`}>
+                        <GateIcon gate={step.gate} />
+                        {gateLabel(step.gate)}
+                      </span>
+                      {step.attempts > 0 && (
+                        <span className="wf-detail-step-attempts">
+                          {step.attempts} {step.attempts === 1 ? 'attempt' : 'attempts'}
+                        </span>
+                      )}
+                    </div>
+                    {step.instruction && (
+                      <div className="wf-detail-step-text">
+                        <span className="wf-detail-step-label">Instruction:</span>{' '}
+                        {step.instruction}
+                      </div>
+                    )}
+                    {step.summary && (
+                      <div className="wf-detail-step-text">
+                        <span className="wf-detail-step-label">Summary:</span> {step.summary}
+                      </div>
                     )}
                   </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {workflow.last_error &&
-            (workflow.status === 'paused' || workflow.status === 'failed') && (
-              <div className="wf-error-banner">
-                <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                <span>{workflow.last_error}</span>
+                ))}
               </div>
-            )}
-
-          {attachedMissingAgents.length > 0 && (
-            <div className="wf-missing-inline">
-              <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              <span>
-                Missing project {attachedMissingAgents.length === 1 ? 'agent' : 'agents'}:{' '}
-                {attachedMissingAgents.map((n) => `@${n}`).join(', ')}
-              </span>
             </div>
           )}
         </div>
       ) : (
-        /* (c) No workflow attached & task is open */
-        !isDone && (
-          <div className="wf-attach-wrap">
-            {!showAttach ? (
+        <div className="wf-attach-wrap">
+          <div className="wf-attach-panel">
+            <div className="wf-attach-header">
+              <div className="wf-attach-tabs">
+                <button
+                  type="button"
+                  className={`filter-pill filter-pill-raw${
+                    attachMode === 'saved' ? ' active' : ''
+                  }`}
+                  onClick={() => setAttachMode('saved')}
+                  disabled={workflows.length === 0}
+                >
+                  Saved Workflow
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill filter-pill-raw${
+                    attachMode === 'custom' ? ' active' : ''
+                  }`}
+                  onClick={() => setAttachMode('custom')}
+                >
+                  Custom Row
+                </button>
+              </div>
               <button
                 type="button"
-                className="wf-inline-trigger"
-                onClick={openAttachPanel}
+                className="btn-icon"
+                aria-label="Close attach workflow panel"
+                onClick={() => onCloseAttachPanel?.()}
               >
-                <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                Attach Workflow
+                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               </button>
-            ) : (
-              <div className="wf-attach-panel">
-                <div className="wf-attach-header">
-                  <div className="wf-attach-tabs">
-                    <button
-                      type="button"
-                      className={`filter-pill filter-pill-raw${
-                        attachMode === 'saved' ? ' active' : ''
-                      }`}
-                      onClick={() => setAttachMode('saved')}
-                      disabled={workflows.length === 0}
-                    >
-                      Saved Workflow
-                    </button>
-                    <button
-                      type="button"
-                      className={`filter-pill filter-pill-raw${
-                        attachMode === 'custom' ? ' active' : ''
-                      }`}
-                      onClick={() => setAttachMode('custom')}
-                    >
-                      Custom Row
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    aria-label="Close attach workflow panel"
-                    onClick={() => setShowAttach(false)}
-                  >
-                    <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  </button>
-                </div>
+            </div>
 
-                {attachMode === 'saved' ? (
-                  <div className="wf-attach-body">
-                    <select
-                      className="select"
-                      aria-label="Select saved workflow"
-                      value={selectedWorkflowId}
-                      onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                    >
-                      {workflows.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name}
-                        </option>
-                      ))}
-                    </select>
+            {attachMode === 'saved' ? (
+              <div className="wf-attach-body">
+                <select
+                  className="select"
+                  aria-label="Select saved workflow"
+                  value={selectedWorkflowId}
+                  onChange={(e) => setSelectedWorkflowId(e.target.value)}
+                >
+                  {workflows.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
 
-                    {selectedWorkflow && (
-                      <div className="wf-attach-preview">
-                        <div className="wf-chain">
-                          {selectedWorkflow.steps.map((step, idx) => (
-                            <span key={`${selectedWorkflow.id}-${idx}`} className="wf-chain-segment">
-                              {idx > 0 && (
-                                <ArrowRight
-                                  size={ICON_SIZE.xs}
-                                  strokeWidth={ICON_STROKE}
-                                  className="wf-chain-arrow"
-                                />
-                              )}
-                              <span className="wf-step-pill">
-                                <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
-                                <span className="wf-step-pill-agent">{step.agent}</span>
-                                <span className={`wf-gate-badge gate-${step.gate}`}>
-                                  {gateLabel(step.gate)}
-                                </span>
-                              </span>
-                            </span>
-                          ))}
-                        </div>
-                        <div className="wf-card-badges">
-                          {selectedWorkflow.lead_agent && (
-                            <span className="wf-lead-badge">
-                              <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                              Lead: @{selectedWorkflow.lead_agent}
-                            </span>
+                {selectedWorkflow && (
+                  <div className="wf-attach-preview">
+                    <div className="wf-chain">
+                      {selectedWorkflow.steps.map((step, idx) => (
+                        <span key={`${selectedWorkflow.id}-${idx}`} className="wf-chain-segment">
+                          {idx > 0 && (
+                            <ArrowRight
+                              size={ICON_SIZE.xs}
+                              strokeWidth={ICON_STROKE}
+                              className="wf-chain-arrow"
+                            />
                           )}
-                          <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
-                          {selectedWorkflow.max_cost_usd !== null && (
-                            <span className="hop-badge">
-                              ${selectedWorkflow.max_cost_usd.toFixed(2)}
+                          <span className="wf-step-pill">
+                            <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
+                            <span className="wf-step-pill-agent">{step.agent}</span>
+                            <span className={`wf-gate-badge gate-${step.gate}`}>
+                              {gateLabel(step.gate)}
                             </span>
-                          )}
-                        </div>
-                        {selectedMissingAgents.length > 0 && (
-                          <div className="wf-missing-warning">
-                            <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                            <span>
-                              Missing project agents:{' '}
-                              {selectedMissingAgents.map((n) => `@${n}`).join(', ')}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="wf-attach-body">
-                    <div className="form-row-2">
-                      <input
-                        className="input"
-                        placeholder={
-                          saveAsTemplate
-                            ? 'Workflow name (required to save)'
-                            : 'Workflow name (e.g. Quick Bugfix)'
-                        }
-                        aria-invalid={missingTemplateName}
-                        value={customName}
-                        onChange={(e) => setCustomName(e.target.value)}
-                      />
-                      <select
-                        className="select"
-                        aria-label="Lead agent"
-                        value={customLead}
-                        onChange={(e) => setCustomLead(e.target.value)}
-                      >
-                        <option value="">No Lead agent</option>
-                        {agents.map((a) => (
-                          <option key={a.id} value={a.name}>
-                            Lead: @{a.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="wf-step-rows">
-                      {customSteps.map((step, idx) => (
-                        <div key={step.id} className="wf-step-row compact">
-                          <div className="wf-step-row-top">
-                            <span className="wf-step-index">{idx + 1}</span>
-                            {agents.length > 0 ? (
-                              <select
-                                className="select wf-step-agent-field"
-                                aria-label={`Custom step ${idx + 1} agent`}
-                                value={step.agent}
-                                onChange={(e) =>
-                                  handleUpdateCustomStep(step.id, { agent: e.target.value })
-                                }
-                              >
-                                {agents.map((a) => (
-                                  <option key={a.id} value={a.name}>
-                                    @{a.name}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                className="input input-mono wf-step-agent-field"
-                                aria-label={`Custom step ${idx + 1} agent name`}
-                                placeholder="Agent name"
-                                value={step.agent}
-                                onChange={(e) =>
-                                  handleUpdateCustomStep(step.id, { agent: e.target.value })
-                                }
-                              />
-                            )}
-                            <select
-                              className="select wf-step-gate-field"
-                              aria-label={`Custom step ${idx + 1} gate`}
-                              value={step.gate}
-                              onChange={(e) =>
-                                handleUpdateCustomStep(step.id, {
-                                  gate: e.target.value as WorkflowStepGate,
-                                })
-                              }
-                            >
-                              <option value="auto">Auto</option>
-                              <option value="approval">Needs You</option>
-                              <option value="lead">Lead</option>
-                            </select>
-                            <div className="wf-step-row-controls">
-                              <button
-                                type="button"
-                                className="btn-icon"
-                                disabled={idx === 0}
-                                aria-label={`Move step ${idx + 1} up`}
-                                onClick={() => handleMoveCustomStep(idx, -1)}
-                              >
-                                <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-icon"
-                                disabled={idx === customSteps.length - 1}
-                                aria-label={`Move step ${idx + 1} down`}
-                                onClick={() => handleMoveCustomStep(idx, 1)}
-                              >
-                                <ArrowDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-icon danger"
-                                disabled={customSteps.length <= 1}
-                                aria-label={`Remove step ${idx + 1}`}
-                                onClick={() => handleRemoveCustomStep(step.id)}
-                              >
-                                <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                              </button>
-                            </div>
-                          </div>
-                          <input
-                            className="input wf-step-instruction-input"
-                            placeholder="Optional instruction..."
-                            value={step.instruction ?? ''}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { instruction: e.target.value })
-                            }
-                          />
-                        </div>
+                          </span>
+                        </span>
                       ))}
                     </div>
-
-                    <div className="wf-custom-footer-row">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleAddCustomStep}
-                      >
-                        <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Add step
-                      </button>
-
-                      <div className="wf-custom-limits">
-                        <label className="wf-inline-num-label">
-                          <span>Max loops</span>
-                          <input
-                            type="number"
-                            min={0}
-                            step={1}
-                            className="input input-mono wf-num-input"
-                            value={customMaxLoops}
-                            onChange={(e) => setCustomMaxLoops(e.target.value)}
-                          />
-                        </label>
-                        <label className="wf-inline-num-label">
-                          <span>Max $</span>
-                          <input
-                            type="number"
-                            min={0.01}
-                            step="0.01"
-                            placeholder="—"
-                            className="input input-mono wf-num-input"
-                            value={customMaxCost}
-                            onChange={(e) => setCustomMaxCost(e.target.value)}
-                          />
-                        </label>
-                      </div>
+                    <div className="wf-card-badges">
+                      {selectedWorkflow.lead_agent && (
+                        <span className="wf-lead-badge">
+                          <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          Lead: @{selectedWorkflow.lead_agent}
+                        </span>
+                      )}
+                      <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
+                      {selectedWorkflow.max_cost_usd !== null && (
+                        <span className="hop-badge">
+                          ${selectedWorkflow.max_cost_usd.toFixed(2)}
+                        </span>
+                      )}
                     </div>
-
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={saveAsTemplate}
-                        onChange={(e) => setSaveAsTemplate(e.target.checked)}
-                      />
-                      <span>Save as shared project workflow</span>
-                    </label>
-
-                    {missingTemplateName && (
-                      <div className="wf-missing-inline">
-                        <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        <span>Workflow name is required to save as a shared workflow.</span>
-                      </div>
-                    )}
-
-                    {customMissingAgents.length > 0 && (
+                    {selectedMissingAgents.length > 0 && (
                       <div className="wf-missing-warning">
                         <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         <span>
                           Missing project agents:{' '}
-                          {customMissingAgents.map((n) => `@${n}`).join(', ')}
+                          {selectedMissingAgents.map((n) => `@${n}`).join(', ')}
                         </span>
                       </div>
                     )}
                   </div>
                 )}
-
-                <div className="form-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setShowAttach(false)}
-                    disabled={attaching}
+              </div>
+            ) : (
+              <div className="wf-attach-body">
+                <div className="form-row-2">
+                  <input
+                    className="input"
+                    placeholder={
+                      saveAsTemplate
+                        ? 'Workflow name (required to save)'
+                        : 'Workflow name (e.g. Quick Bugfix)'
+                    }
+                    aria-invalid={missingTemplateName}
+                    value={customName}
+                    onChange={(e) => setCustomName(e.target.value)}
+                  />
+                  <select
+                    className="select"
+                    aria-label="Lead agent"
+                    value={customLead}
+                    onChange={(e) => setCustomLead(e.target.value)}
                   >
-                    Cancel
-                  </button>
+                    <option value="">No Lead agent</option>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.name}>
+                        Lead: @{a.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="wf-step-rows">
+                  {customSteps.map((step, idx) => (
+                    <div key={step.id} className="wf-step-row compact">
+                      <div className="wf-step-row-top">
+                        <span className="wf-step-index">{idx + 1}</span>
+                        {agents.length > 0 ? (
+                          <select
+                            className="select wf-step-agent-field"
+                            aria-label={`Custom step ${idx + 1} agent`}
+                            value={step.agent}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            }
+                          >
+                            {agents.map((a) => (
+                              <option key={a.id} value={a.name}>
+                                @{a.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className="input input-mono wf-step-agent-field"
+                            aria-label={`Custom step ${idx + 1} agent name`}
+                            placeholder="Agent name"
+                            value={step.agent}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            }
+                          />
+                        )}
+                        <select
+                          className="select wf-step-gate-field"
+                          aria-label={`Custom step ${idx + 1} gate`}
+                          value={step.gate}
+                          onChange={(e) =>
+                            handleUpdateCustomStep(step.id, {
+                              gate: e.target.value as WorkflowStepGate,
+                            })
+                          }
+                        >
+                          <option value="auto">Auto</option>
+                          <option value="approval">Needs You</option>
+                          <option value="lead">Lead</option>
+                        </select>
+                        <div className="wf-step-row-controls">
+                          <button
+                            type="button"
+                            className="btn-icon"
+                            disabled={idx === 0}
+                            aria-label={`Move step ${idx + 1} up`}
+                            onClick={() => handleMoveCustomStep(idx, -1)}
+                          >
+                            <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-icon"
+                            disabled={idx === customSteps.length - 1}
+                            aria-label={`Move step ${idx + 1} down`}
+                            onClick={() => handleMoveCustomStep(idx, 1)}
+                          >
+                            <ArrowDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-icon danger"
+                            disabled={customSteps.length <= 1}
+                            aria-label={`Remove step ${idx + 1}`}
+                            onClick={() => handleRemoveCustomStep(step.id)}
+                          >
+                            <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        className="input wf-step-instruction-input"
+                        placeholder="Optional instruction..."
+                        value={step.instruction ?? ''}
+                        onChange={(e) =>
+                          handleUpdateCustomStep(step.id, { instruction: e.target.value })
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="wf-custom-footer-row">
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!canSubmitAttach}
-                    onClick={() => void handleAttach(false)}
+                    onClick={handleAddCustomStep}
                   >
-                    Attach Idle
+                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    Add step
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={!canSubmitAttach}
-                    onClick={() => void handleAttach(true)}
-                  >
-                    {attaching ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    )}
-                    Attach &amp; Start
-                  </button>
+
+                  <div className="wf-custom-limits">
+                    <label className="wf-inline-num-label">
+                      <span>Max loops</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        className="input input-mono wf-num-input"
+                        value={customMaxLoops}
+                        onChange={(e) => setCustomMaxLoops(e.target.value)}
+                      />
+                    </label>
+                    <label className="wf-inline-num-label">
+                      <span>Max $</span>
+                      <input
+                        type="number"
+                        min={0.01}
+                        step="0.01"
+                        placeholder="—"
+                        className="input input-mono wf-num-input"
+                        value={customMaxCost}
+                        onChange={(e) => setCustomMaxCost(e.target.value)}
+                      />
+                    </label>
+                  </div>
                 </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={saveAsTemplate}
+                    onChange={(e) => setSaveAsTemplate(e.target.checked)}
+                  />
+                  <span>Save as shared project workflow</span>
+                </label>
+
+                {missingTemplateName && (
+                  <div className="wf-missing-inline">
+                    <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    <span>Workflow name is required to save as a shared workflow.</span>
+                  </div>
+                )}
+
+                {customMissingAgents.length > 0 && (
+                  <div className="wf-missing-warning">
+                    <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>
+                      Missing project agents:{' '}
+                      {customMissingAgents.map((n) => `@${n}`).join(', ')}
+                    </span>
+                  </div>
+                )}
               </div>
             )}
+
+            <div className="form-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => onCloseAttachPanel?.()}
+                disabled={attaching}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!canSubmitAttach}
+                onClick={() => void handleAttach(false)}
+              >
+                Attach Idle
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={!canSubmitAttach}
+                onClick={() => void handleAttach(true)}
+              >
+                {attaching ? (
+                  <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                ) : (
+                  <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                )}
+                Attach &amp; Start
+              </button>
+            </div>
           </div>
-        )
+        </div>
       )}
     </div>
   );
