@@ -48,6 +48,7 @@ export interface Task {
   project_id: string;
   title: string;
   description: string;
+  scope: string;
   status: TaskStatus;
   branch_name: string | null;
   worktree_path: string | null;
@@ -55,19 +56,122 @@ export interface Task {
   created_at: string;
   closed_at: string | null;
   sessions?: TaskSession[];
+  workflow?: TaskWorkflow | null;
 }
 
 export interface CreateTaskInput {
   title: string;
   description?: string;
+  scope?: string;
   createWorktree?: boolean;
 }
 
 export interface UpdateTaskInput {
   title?: string;
   description?: string;
+  scope?: string;
   status?: TaskStatus;
   pr_url?: string | null;
+}
+
+export type WorkflowStepGate = 'auto' | 'approval' | 'lead';
+
+export interface WorkflowStepDef {
+  agent: string;
+  instruction?: string;
+  gate: WorkflowStepGate;
+}
+
+export interface Workflow {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  lead_agent: string | null;
+  max_loops: number;
+  max_cost_usd: number | null;
+  steps: WorkflowStepDef[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type TaskWorkflowStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'waiting_approval'
+  | 'waiting_lead'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type TaskWorkflowStepStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_lead'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export interface TaskWorkflowStepState {
+  agent: string;
+  instruction?: string;
+  gate: WorkflowStepGate;
+  status: TaskWorkflowStepStatus;
+  run_id?: string | null;
+  summary?: string | null;
+  attempts: number;
+}
+
+export interface TaskWorkflow {
+  id: string;
+  project_id: string;
+  task_id: string;
+  workflow_id: string | null;
+  name: string;
+  lead_agent: string | null;
+  status: TaskWorkflowStatus;
+  current_step_index: number;
+  loop_count: number;
+  max_loops: number;
+  max_cost_usd: number | null;
+  steps: TaskWorkflowStepState[];
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface CreateWorkflowInput {
+  name: string;
+  description?: string;
+  lead_agent?: string | null;
+  max_loops?: number;
+  max_cost_usd?: number | null;
+  steps: WorkflowStepDef[];
+}
+
+export interface UpdateWorkflowInput {
+  name?: string;
+  description?: string;
+  lead_agent?: string | null;
+  max_loops?: number;
+  max_cost_usd?: number | null;
+  steps?: WorkflowStepDef[];
+}
+
+export interface AttachTaskWorkflowInput {
+  workflow_id?: string;
+  name?: string;
+  description?: string;
+  lead_agent?: string | null;
+  max_loops?: number;
+  max_cost_usd?: number | null;
+  steps?: WorkflowStepDef[];
+  save_as_template?: boolean;
+  initial_prompt?: string;
+  auto_start?: boolean;
 }
 
 export interface CompleteTaskInput {
@@ -372,6 +476,103 @@ export function resetTaskSession(taskId: string, agentId: string): Promise<void>
 
 export function getTaskGitStatus(taskId: string): Promise<TaskGitStatus> {
   return apiFetch<TaskGitStatus>(`/api/tasks/${encodeURIComponent(taskId)}/git`);
+}
+
+export function listWorkflows(projectId: string): Promise<Workflow[]> {
+  return apiFetch<Workflow[]>(`/api/projects/${encodeURIComponent(projectId)}/workflows`);
+}
+
+export function createWorkflow(projectId: string, input: CreateWorkflowInput): Promise<Workflow> {
+  return apiFetch<Workflow>(`/api/projects/${encodeURIComponent(projectId)}/workflows`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateWorkflow(workflowId: string, input: UpdateWorkflowInput): Promise<Workflow> {
+  return apiFetch<Workflow>(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteWorkflow(workflowId: string): Promise<void> {
+  await apiFetch<unknown>(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getTaskWorkflow(taskId: string): Promise<TaskWorkflow | null> {
+  return apiFetch<TaskWorkflow | null>(`/api/tasks/${encodeURIComponent(taskId)}/workflow`);
+}
+
+export function attachTaskWorkflow(
+  taskId: string,
+  input: AttachTaskWorkflowInput
+): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function detachTaskWorkflow(taskId: string): Promise<void> {
+  await apiFetch<unknown>(`/api/tasks/${encodeURIComponent(taskId)}/workflow`, {
+    method: 'DELETE',
+  });
+}
+
+export function startTaskWorkflow(taskId: string, prompt?: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/start`, {
+    method: 'POST',
+    body: JSON.stringify(prompt ? { prompt } : {}),
+  });
+}
+
+export function pauseTaskWorkflow(taskId: string, reason?: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/pause`, {
+    method: 'POST',
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+}
+
+export function resumeTaskWorkflow(taskId: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/resume`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function advanceTaskWorkflow(taskId: string, note?: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/advance`, {
+    method: 'POST',
+    body: JSON.stringify(note ? { note } : {}),
+  });
+}
+
+export function skipTaskWorkflowStep(taskId: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/skip`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function sendBackTaskWorkflow(
+  taskId: string,
+  target: string | number,
+  feedback: string
+): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/send-back`, {
+    method: 'POST',
+    body: JSON.stringify({ target, feedback }),
+  });
+}
+
+export function completeTaskWorkflow(taskId: string, summary?: string): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(`/api/tasks/${encodeURIComponent(taskId)}/workflow/complete`, {
+    method: 'POST',
+    body: JSON.stringify(summary ? { summary } : {}),
+  });
 }
 
 export function listApprovals(projectId: string, status?: ApprovalStatus): Promise<Approval[]> {
