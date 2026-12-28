@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+import process from 'node:process'
+
+function fail(message) {
+  console.error(`owlery: ${message}`)
+  process.exit(1)
+}
+
+function parseArgs(argv) {
+  const positionals = []
+  const flags = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (
+      arg === '--event' ||
+      arg === '--thread' ||
+      arg === '--board' ||
+      arg === '--channel' ||
+      arg === '--task' ||
+      arg === '--next' ||
+      arg === '--next-prompt'
+    ) {
+      const next = argv[i + 1]
+      if (next === undefined) {
+        fail(`Missing value for ${arg}`)
+      }
+      const key =
+        arg === '--channel'
+          ? 'board'
+          : arg === '--next-prompt'
+            ? 'nextPrompt'
+            : arg.slice(2)
+      flags[key] = next
+      i += 1
+    } else if (arg === '--shared') {
+      flags.shared = true
+    } else if (arg.startsWith('--event=')) {
+      flags.event = arg.slice('--event='.length)
+    } else if (arg.startsWith('--thread=')) {
+      flags.thread = arg.slice('--thread='.length)
+    } else if (arg.startsWith('--board=')) {
+      flags.board = arg.slice('--board='.length)
+    } else if (arg.startsWith('--channel=')) {
+      flags.board = arg.slice('--channel='.length)
+    } else if (arg.startsWith('--task=')) {
+      flags.task = arg.slice('--task='.length)
+    } else if (arg.startsWith('--next=')) {
+      flags.next = arg.slice('--next='.length)
+    } else if (arg.startsWith('--next-prompt=')) {
+      flags.nextPrompt = arg.slice('--next-prompt='.length)
+    } else {
+      positionals.push(arg)
+    }
+  }
+  return { positionals, flags }
+}
+
+async function postJson(url, payload) {
+  let response
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  } catch (err) {
+    fail(`Request failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  const text = await response.text()
+  if (!response.ok) {
+    let detail = text
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed.error === 'string') {
+        detail = parsed.error
+      }
+    } catch {
+      // Use raw response text.
+    }
+    fail(`HTTP ${response.status}: ${detail || response.statusText}`)
+  }
+
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+async function main() {
+  const apiUrl = (process.env.OWLERY_API_URL || '').replace(/\/+$/, '')
+  const projectId = process.env.OWLERY_PROJECT_ID || ''
+  const agentId = process.env.OWLERY_AGENT_ID || ''
+  const agentName = process.env.OWLERY_AGENT_NAME || ''
+  const rawHop = Number(process.env.OWLERY_HOP_COUNT || 0)
+  const hopCount = Number.isFinite(rawHop) ? rawHop + 1 : 1
+
+  if (!apiUrl || !projectId) {
+    fail('Missing required OWLERY_API_URL or OWLERY_PROJECT_ID environment variables')
+  }
+
+  const [command, ...rest] = process.argv.slice(2)
+  const { positionals, flags } = parseArgs(rest)
+
+  if (command === 'post') {
+    const body = positionals.join(' ').trim()
+    if (!body) {
+      fail('Usage: owlery post "<message>" [--board user|agents] [--event <type>] [--thread <id>] [--task <id>]')
+    }
+    if (!agentName) {
+      fail('Missing OWLERY_AGENT_NAME environment variable')
+    }
+
+    let channel = flags.board ? String(flags.board).trim().toLowerCase() : ''
+    if (channel && channel !== 'user' && channel !== 'agents') {
+      fail(`Invalid --board value "${flags.board}" (expected "user" or "agents")`)
+    }
+    if (!channel) {
+      channel = /@[a-zA-Z0-9_-]+/.test(body) || flags.event ? 'agents' : 'user'
+    }
+    const taskId =
+      flags.task !== undefined
+        ? String(flags.task).trim() || null
+        : (process.env.OWLERY_TASK_ID || '').trim() || null
+
+    const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/messages`, {
+      author_type: 'agent',
+      author_name: agentName,
+      body,
+      channel,
+      task_id: taskId,
+      event_type: flags.event || null,
+      thread_id: flags.thread || null,
+      hop_count: hopCount,
+    })
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (command === 'remember') {
+    const [key, ...contentParts] = positionals
+    const content = contentParts.join(' ')
+    if (!key || !content) {
+      fail('Usage: owlery remember "<key>" "<content>" [--shared]')
+    }
+    const isShared = Boolean(flags.shared)
+    if (!isShared && !agentId) {
+      fail('Missing OWLERY_AGENT_ID environment variable (or pass --shared)')
+    }
+
+    const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/memories`, {
+      key,
+      content,
+      agent_id: isShared ? null : agentId,
+    })
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (command === 'ask') {
+    const [title, ...briefParts] = positionals
+    const brief = briefParts.join(' ').trim()
+    if (!title || !brief) {
+      fail('Usage: owlery ask "<title>" "<brief>" [--next <agent>] [--next-prompt "<msg>"] [--event <type>] [--task <id>]')
+    }
+    if (!agentName) {
+      fail('Missing OWLERY_AGENT_NAME environment variable')
+    }
+    const taskId =
+      flags.task !== undefined
+        ? String(flags.task).trim() || null
+        : (process.env.OWLERY_TASK_ID || '').trim() || null
+
+    const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/approvals`, {
+      title: title.trim(),
+      brief,
+      agent_id: agentId || null,
+      agent_name: agentName,
+      task_id: taskId,
+      next_agent: flags.next ? String(flags.next).trim() || null : null,
+      next_prompt: flags.nextPrompt ? String(flags.nextPrompt).trim() || null : null,
+      next_event: flags.event ? String(flags.event).trim() || null : null,
+    })
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  fail('Usage: owlery <post|remember|ask> ...')
+}
+
+main().catch((err) => {
+  fail(err instanceof Error ? err.message : String(err))
+})

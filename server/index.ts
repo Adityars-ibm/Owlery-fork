@@ -1,0 +1,1134 @@
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import process from 'node:process'
+import { pathToFileURL } from 'node:url'
+import { checkBobAvailable, createBobRunner } from './bob.ts'
+import type { SpawnFn } from './bob.ts'
+import { createDb } from './db.ts'
+import type {
+  AgentStatus,
+  ApprovalStatus,
+  MessageAuthorType,
+  MessageChannel,
+  Task,
+  TaskStatus,
+} from './db.ts'
+import { createEventBus, parseMentions } from './events.ts'
+import type { SseEvent } from './events.ts'
+import { createTaskWorktree, removeTaskWorktree, slugifyTaskTitle } from './worktree.ts'
+
+const MAX_BODY_BYTES = 1024 * 1024
+const SSE_HEARTBEAT_MS = 20_000
+
+export interface CreateAppOptions {
+  dbPath?: string
+  spawnFn?: SpawnFn
+  bobBin?: string
+  maxHops?: number
+  port?: number
+  host?: string
+  apiUrl?: string
+  pickFolderFn?: () => Promise<string | null>
+  worktreeRoot?: string
+}
+
+interface BrowseFolderEntry {
+  name: string
+  path: string
+  isGitRepo: boolean
+}
+
+function normalizePickedPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '/') return '/'
+  const stripped = trimmed.replace(/\/+$/, '')
+  return stripped || '/'
+}
+
+function expandHomeDir(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed === '~') {
+    return os.homedir()
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
+function defaultPickFolder(): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'osascript',
+      ['-e', 'POSIX path of (choose folder with prompt "Select project folder")'],
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = `${err.message ?? ''}\n${stderr ?? ''}`
+          if (detail.includes('-128') || /user canceled/i.test(detail)) {
+            resolve(null)
+            return
+          }
+          reject(err)
+          return
+        }
+        const trimmed = String(stdout ?? '').trim()
+        resolve(trimmed || null)
+      },
+    )
+  })
+}
+
+interface HttpError extends Error {
+  statusCode?: number
+}
+
+function getErrorStatus(err: unknown): number {
+  if (typeof err === 'object' && err !== null && 'statusCode' in err) {
+    const code = Number((err as HttpError).statusCode)
+    if (Number.isInteger(code) && code >= 400 && code < 600) {
+      return code
+    }
+  }
+  return 500
+}
+
+function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin
+  if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+}
+
+function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  const body = JSON.stringify(data)
+  res.statusCode = statusCode
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Content-Length', Buffer.byteLength(body))
+  res.end(body)
+}
+
+function sendError(res: ServerResponse, statusCode: number, message: string): void {
+  sendJson(res, statusCode, { error: message })
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > MAX_BODY_BYTES) {
+        const err = new Error('Request body too large') as HttpError
+        err.statusCode = 413
+        reject(err)
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({})
+        return
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) {
+        resolve({})
+        return
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          const err = new Error('JSON body must be an object') as HttpError
+          err.statusCode = 400
+          reject(err)
+          return
+        }
+        resolve(parsed as Record<string, unknown>)
+      } catch {
+        const err = new Error('Invalid JSON body') as HttpError
+        err.statusCode = 400
+        reject(err)
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function parseOptionalInt(value: unknown, label: string): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return null
+  const num = Number(value)
+  if (!Number.isInteger(num) || num <= 0) {
+    const err = new Error(`${label} must be a positive integer`) as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  return num
+}
+
+function parseOptionalNonNegFloat(value: unknown, label: string): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return null
+  const num = Number(value)
+  if (!Number.isFinite(num) || num < 0) {
+    const err = new Error(`${label} must be a non-negative number`) as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  return num
+}
+
+function parseSubscriptions(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === 'string')
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
+  const err = new Error('subscriptions must be an array of strings') as HttpError
+  err.statusCode = 400
+  throw err
+}
+
+function matchPath(pathname: string, pattern: string): Record<string, string> | null {
+  const actualParts = pathname.split('/').filter(Boolean)
+  const patternParts = pattern.split('/').filter(Boolean)
+  if (actualParts.length !== patternParts.length) return null
+
+  const params: Record<string, string> = {}
+  for (let i = 0; i < patternParts.length; i += 1) {
+    const pat = patternParts[i]
+    const act = actualParts[i]
+    if (pat.startsWith(':')) {
+      params[pat.slice(1)] = decodeURIComponent(act)
+    } else if (pat !== act) {
+      return null
+    }
+  }
+  return params
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const host = options.host ?? '127.0.0.1'
+  const port = options.port ?? Number(process.env.OWLERY_PORT || process.env.PORT || 8787)
+  const maxHops =
+    options.maxHops ??
+    (Number.isFinite(Number(process.env.OWLERY_MAX_HOPS)) && Number(process.env.OWLERY_MAX_HOPS) > 0
+      ? Number(process.env.OWLERY_MAX_HOPS)
+      : 5)
+
+  const db = createDb(options.dbPath)
+  const runner = createBobRunner({
+    spawnFn: options.spawnFn,
+    bobBin: options.bobBin,
+  })
+
+  const sseClients = new Set<ServerResponse>()
+  const emit = (event: SseEvent): void => {
+    const payload = `data: ${JSON.stringify(event)}\n\n`
+    for (const client of sseClients) {
+      try {
+        client.write(payload)
+      } catch {
+        sseClients.delete(client)
+      }
+    }
+  }
+
+  let server: http.Server
+
+  const resolveApiUrl = (): string => {
+    if (options.apiUrl) return options.apiUrl
+    const addr = server?.address() as AddressInfo | null
+    if (addr && typeof addr === 'object') {
+      const boundHost = addr.address === '::' ? '127.0.0.1' : addr.address
+      return `http://${boundHost}:${addr.port}`
+    }
+    return `http://${host}:${port}`
+  }
+
+  const enrichTask = (task: Task) => ({
+    ...task,
+    sessions: db.listTaskSessions(task.id),
+  })
+
+  const parseTaskIdQuery = (raw: string | null): string | null | undefined => {
+    if (raw === null || raw === '') return undefined
+    if (raw === 'none') return null
+    return raw
+  }
+
+  const bus = createEventBus({
+    db,
+    runner,
+    apiUrl: resolveApiUrl,
+    maxHops,
+    emit,
+    worktreeRoot: options.worktreeRoot,
+  })
+
+  const heartbeat = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(': keepalive\n\n')
+      } catch {
+        sseClients.delete(client)
+      }
+    }
+  }, SSE_HEARTBEAT_MS)
+  heartbeat.unref()
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    setCorsHeaders(req, res)
+    const method = req.method || 'GET'
+    if (method === 'OPTIONS') {
+      res.statusCode = 204
+      res.end()
+      return
+    }
+
+    const parsedUrl = new URL(req.url || '/', `http://${host}:${port}`)
+    const pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/'
+
+    // GET /api/health
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, {
+        ok: true,
+        bobAvailable: checkBobAvailable(options.bobBin),
+      })
+      return
+    }
+
+    // GET /api/events (SSE)
+    if (method === 'GET' && pathname === '/api/events') {
+      req.setTimeout(0)
+      res.setTimeout(0)
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-cache, no-transform')
+      res.setHeader('Connection', 'keep-alive')
+      res.setHeader('X-Accel-Buffering', 'no')
+      res.flushHeaders()
+      res.write('data: {"type":"connected","projectId":null}\n\n')
+
+      sseClients.add(res)
+      const cleanup = () => {
+        sseClients.delete(res)
+      }
+      req.on('close', cleanup)
+      res.on('close', cleanup)
+      res.on('error', cleanup)
+      return
+    }
+
+    // Local filesystem helpers
+    if (method === 'POST' && pathname === '/api/fs/pick-folder') {
+      if (!options.pickFolderFn && process.platform !== 'darwin') {
+        sendError(res, 501, 'Native folder picker is only supported on macOS')
+        return
+      }
+      const picked = options.pickFolderFn
+        ? await options.pickFolderFn()
+        : await defaultPickFolder()
+      if (picked === null || !picked.trim()) {
+        sendJson(res, 200, { path: null, cancelled: true })
+        return
+      }
+      sendJson(res, 200, { path: normalizePickedPath(picked), cancelled: false })
+      return
+    }
+
+    if (method === 'GET' && pathname === '/api/fs/browse') {
+      const rawPath = parsedUrl.searchParams.get('path') ?? ''
+      const rawQuery = (parsedUrl.searchParams.get('query') ?? '').trim()
+      const lowerQuery = rawQuery.toLowerCase()
+      const includeHidden = rawQuery.startsWith('.')
+      const resolvedDir = path.resolve(expandHomeDir(rawPath))
+
+      let stats: fs.Stats
+      try {
+        stats = fs.statSync(resolvedDir)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT') {
+          sendError(res, 404, `Directory not found: ${resolvedDir}`)
+          return
+        }
+        sendError(res, 400, `Cannot access directory: ${resolvedDir}`)
+        return
+      }
+
+      if (!stats.isDirectory()) {
+        sendError(res, 400, `Not a directory: ${resolvedDir}`)
+        return
+      }
+
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(resolvedDir, { withFileTypes: true })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to read directory'
+        sendError(res, 400, message)
+        return
+      }
+
+      const dirs: BrowseFolderEntry[] = []
+      for (const entry of entries) {
+        const name = entry.name
+        if (!includeHidden && name.startsWith('.')) continue
+        if (lowerQuery && !name.toLowerCase().includes(lowerQuery)) continue
+
+        const fullPath = path.join(resolvedDir, name)
+        let isDir = entry.isDirectory()
+        if (!isDir && entry.isSymbolicLink()) {
+          try {
+            isDir = fs.statSync(fullPath).isDirectory()
+          } catch {
+            isDir = false
+          }
+        }
+        if (!isDir) continue
+
+        dirs.push({
+          name,
+          path: fullPath,
+          isGitRepo: fs.existsSync(path.join(fullPath, '.git')),
+        })
+      }
+
+      dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+      const parentDir = path.dirname(resolvedDir)
+      sendJson(res, 200, {
+        path: resolvedDir,
+        parent: parentDir === resolvedDir ? null : parentDir,
+        dirs,
+      })
+      return
+    }
+
+    // Projects
+    if (method === 'GET' && pathname === '/api/projects') {
+      sendJson(res, 200, db.listProjects())
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/projects') {
+      const body = await readJsonBody(req)
+      if (typeof body.name !== 'string' || typeof body.path !== 'string') {
+        sendError(res, 400, 'name and path are required strings')
+        return
+      }
+      const project = db.createProject({
+        name: body.name,
+        path: body.path,
+        description: typeof body.description === 'string' ? body.description : '',
+      })
+      emit({ type: 'project.created', projectId: project.id, payload: project })
+      sendJson(res, 201, project)
+      return
+    }
+
+    let params = matchPath(pathname, '/api/projects/:id')
+    if (params && method === 'DELETE') {
+      const deleted = db.deleteProject(params.id)
+      if (!deleted) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      emit({ type: 'project.deleted', projectId: params.id })
+      sendJson(res, 200, { ok: true, id: params.id })
+      return
+    }
+
+    // Tasks
+    params = matchPath(pathname, '/api/projects/:id/tasks')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        const rawStatus = parsedUrl.searchParams.get('status')
+        let status: TaskStatus | undefined
+        if (rawStatus !== null && rawStatus !== '') {
+          if (rawStatus !== 'open' && rawStatus !== 'done') {
+            sendError(res, 400, 'status must be open or done')
+            return
+          }
+          status = rawStatus
+        }
+        sendJson(res, 200, db.listTasks(project.id, status).map(enrichTask))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.title !== 'string' || !body.title.trim()) {
+          sendError(res, 400, 'title is required')
+          return
+        }
+        let task = db.createTask({
+          project_id: project.id,
+          title: body.title,
+          description: typeof body.description === 'string' ? body.description : '',
+        })
+        if (body.createWorktree !== false) {
+          const { worktreePath, branchName } = createTaskWorktree(
+            project.path,
+            task.id,
+            task.title,
+            options.worktreeRoot,
+          )
+          if (worktreePath || branchName) {
+            task =
+              db.updateTask(task.id, {
+                worktree_path: worktreePath,
+                branch_name: branchName,
+              }) ?? task
+          }
+        }
+        const enriched = enrichTask(task)
+        emit({ type: 'task.created', projectId: project.id, payload: enriched })
+        sendJson(res, 201, enriched)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId')
+    if (params) {
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req)
+        let status: TaskStatus | undefined
+        if (body.status !== undefined) {
+          if (body.status !== 'open' && body.status !== 'done') {
+            sendError(res, 400, 'status must be open or done')
+            return
+          }
+          status = body.status
+        }
+        const updated = db.updateTask(params.taskId, {
+          title: typeof body.title === 'string' ? body.title : undefined,
+          description: typeof body.description === 'string' ? body.description : undefined,
+          status,
+          pr_url:
+            body.pr_url === null
+              ? null
+              : typeof body.pr_url === 'string'
+                ? body.pr_url.trim() || null
+                : undefined,
+        })
+        if (!updated) {
+          sendError(res, 404, 'Task not found')
+          return
+        }
+        const enriched = enrichTask(updated)
+        emit({ type: 'task.updated', projectId: updated.project_id, payload: enriched })
+        sendJson(res, 200, enriched)
+        return
+      }
+      if (method === 'DELETE') {
+        const existing = db.getTask(params.taskId)
+        if (!existing) {
+          sendError(res, 404, 'Task not found')
+          return
+        }
+        const project = db.getProject(existing.project_id)
+        if (project && existing.worktree_path) {
+          removeTaskWorktree(project.path, existing.worktree_path)
+        }
+        db.deleteTask(existing.id)
+        emit({ type: 'task.deleted', projectId: existing.project_id, payload: { id: existing.id } })
+        sendJson(res, 200, { ok: true, id: existing.id })
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/complete')
+    if (params && method === 'POST') {
+      const existing = db.getTask(params.taskId)
+      if (!existing) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const project = db.getProject(existing.project_id)
+      const body = await readJsonBody(req)
+      if (project && existing.worktree_path) {
+        removeTaskWorktree(project.path, existing.worktree_path)
+      }
+      db.deleteTaskSessionsForTask(existing.id)
+      const closed_at = new Date().toISOString()
+      const updated = db.updateTask(existing.id, {
+        status: 'done',
+        closed_at,
+        worktree_path: null,
+      })!
+
+      const summary = typeof body.summary === 'string' ? body.summary.trim() : ''
+      if (body.saveToMemory !== false && summary) {
+        const memKey = `task:${slugifyTaskTitle(existing.title)}`
+        const memory = db.upsertMemory(existing.project_id, null, memKey, summary)
+        emit({ type: 'memory.created', projectId: existing.project_id, payload: memory })
+      }
+
+      const enriched = enrichTask(updated)
+      emit({ type: 'task.updated', projectId: updated.project_id, payload: enriched })
+      sendJson(res, 200, enriched)
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/sessions/:agentId')
+    if (params && method === 'DELETE') {
+      const existing = db.getTask(params.taskId)
+      if (!existing) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const deleted = db.deleteTaskSession(params.taskId, params.agentId)
+      if (!deleted) {
+        sendError(res, 404, 'Task session not found')
+        return
+      }
+      const enriched = enrichTask(existing)
+      emit({ type: 'task.updated', projectId: existing.project_id, payload: enriched })
+      sendJson(res, 200, { ok: true, task: enriched })
+      return
+    }
+
+    // Agents
+    params = matchPath(pathname, '/api/projects/:id/agents')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.listAgents(project.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.name !== 'string' || typeof body.role_prompt !== 'string') {
+          sendError(res, 400, 'name and role_prompt are required strings')
+          return
+        }
+        const agent = db.createAgent({
+          project_id: project.id,
+          name: body.name,
+          role_prompt: body.role_prompt,
+          subscriptions: parseSubscriptions(body.subscriptions),
+          max_turns: parseOptionalInt(body.max_turns, 'max_turns'),
+          max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+        })
+        emit({ type: 'agent.created', projectId: project.id, payload: agent })
+        sendJson(res, 201, agent)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/agents/:agentId')
+    if (params) {
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req)
+        let status: AgentStatus | undefined
+        if (body.status !== undefined) {
+          if (body.status !== 'idle' && body.status !== 'running' && body.status !== 'paused') {
+            sendError(res, 400, 'status must be idle, running, or paused')
+            return
+          }
+          status = body.status
+        }
+        let bobSessionId: string | null | undefined
+        if (body.bob_session_id !== undefined) {
+          if (body.bob_session_id === null || body.bob_session_id === '') {
+            bobSessionId = null
+          } else if (typeof body.bob_session_id === 'string') {
+            bobSessionId = body.bob_session_id.trim() || null
+          } else {
+            sendError(res, 400, 'bob_session_id must be a string or null')
+            return
+          }
+        }
+        const updated = db.updateAgent(params.agentId, {
+          name: typeof body.name === 'string' ? body.name : undefined,
+          role_prompt: typeof body.role_prompt === 'string' ? body.role_prompt : undefined,
+          subscriptions: parseSubscriptions(body.subscriptions),
+          status,
+          max_turns: parseOptionalInt(body.max_turns, 'max_turns'),
+          max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+          bob_session_id: bobSessionId,
+        })
+        if (!updated) {
+          sendError(res, 404, 'Agent not found')
+          return
+        }
+        emit({ type: 'agent.updated', projectId: updated.project_id, payload: updated })
+        sendJson(res, 200, updated)
+        return
+      }
+      if (method === 'DELETE') {
+        const existing = db.getAgent(params.agentId)
+        if (!existing) {
+          sendError(res, 404, 'Agent not found')
+          return
+        }
+        db.deleteAgent(existing.id)
+        emit({ type: 'agent.deleted', projectId: existing.project_id, payload: { id: existing.id } })
+        sendJson(res, 200, { ok: true, id: existing.id })
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/agents/:agentId/wake')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const prompt = typeof body.prompt === 'string' ? body.prompt : null
+      const taskId =
+        typeof body.task_id === 'string' && body.task_id.trim() ? body.task_id.trim() : null
+      const run = bus.wakeAgent(params.agentId, prompt, taskId)
+      sendJson(res, 201, run)
+      return
+    }
+
+    // Messages
+    params = matchPath(pathname, '/api/projects/:id/messages')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        const limitParam = parsedUrl.searchParams.get('limit')
+        const limit = limitParam ? Number(limitParam) : undefined
+        const rawChannel = parsedUrl.searchParams.get('channel')
+        let channel: MessageChannel | undefined
+        if (rawChannel !== null && rawChannel !== '') {
+          if (rawChannel !== 'user' && rawChannel !== 'agents') {
+            sendError(res, 400, 'channel must be user or agents')
+            return
+          }
+          channel = rawChannel
+        }
+        const taskId = parseTaskIdQuery(parsedUrl.searchParams.get('taskId'))
+        sendJson(res, 200, db.listMessages(project.id, limit, channel, taskId))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.body !== 'string' || !body.body.trim()) {
+          sendError(res, 400, 'body is required')
+          return
+        }
+        let taskId =
+          typeof body.task_id === 'string' && body.task_id.trim() ? body.task_id.trim() : null
+        if (taskId) {
+          const task = db.getTask(taskId)
+          if (!task || task.project_id !== project.id) {
+            sendError(res, 404, 'Task not found in this project')
+            return
+          }
+        }
+        const rawAuthorType = body.author_type
+        const author_type: MessageAuthorType =
+          rawAuthorType === 'agent' || rawAuthorType === 'system' ? rawAuthorType : 'user'
+        const author_name =
+          typeof body.author_name === 'string' && body.author_name.trim()
+            ? body.author_name.trim()
+            : author_type === 'system'
+              ? 'owlery'
+              : 'user'
+        let channel: MessageChannel
+        if (body.channel === undefined || body.channel === null || body.channel === '') {
+          channel = author_type === 'agent' ? 'agents' : 'user'
+        } else if (body.channel === 'user' || body.channel === 'agents') {
+          channel = body.channel
+        } else {
+          sendError(res, 400, 'channel must be user or agents')
+          return
+        }
+        const event_type =
+          typeof body.event_type === 'string' && body.event_type.trim()
+            ? body.event_type.trim()
+            : null
+        const thread_id =
+          typeof body.thread_id === 'string' && body.thread_id.trim()
+            ? body.thread_id.trim()
+            : null
+        const hop_count =
+          body.hop_count !== undefined && Number.isFinite(Number(body.hop_count))
+            ? Math.max(0, Math.floor(Number(body.hop_count)))
+            : 0
+        const mentions = parseMentions(body.body)
+
+        const message = db.createMessage({
+          project_id: project.id,
+          task_id: taskId,
+          thread_id,
+          author_type,
+          author_name,
+          body: body.body,
+          channel,
+          event_type,
+          mentions,
+          hop_count,
+        })
+        emit({ type: 'message.created', projectId: project.id, payload: message })
+        bus.dispatchMessage(message)
+        sendJson(res, 201, message)
+        return
+      }
+    }
+
+    // Memories
+    params = matchPath(pathname, '/api/projects/:id/memories')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.listMemories(project.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.key !== 'string' || !body.key.trim()) {
+          sendError(res, 400, 'key is required')
+          return
+        }
+        if (typeof body.content !== 'string') {
+          sendError(res, 400, 'content is required')
+          return
+        }
+        const agentId =
+          typeof body.agent_id === 'string' && body.agent_id.trim() ? body.agent_id.trim() : null
+        if (agentId) {
+          const agent = db.getAgent(agentId)
+          if (!agent || agent.project_id !== project.id) {
+            sendError(res, 404, 'Agent not found in this project')
+            return
+          }
+        }
+        const memory = db.upsertMemory(project.id, agentId, body.key, body.content)
+        emit({ type: 'memory.updated', projectId: project.id, payload: memory })
+        sendJson(res, 201, memory)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/memories/:memId')
+    if (params) {
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req)
+        const updated = db.updateMemory(params.memId, {
+          key: typeof body.key === 'string' ? body.key : undefined,
+          content: typeof body.content === 'string' ? body.content : undefined,
+          agent_id:
+            body.agent_id === null
+              ? null
+              : typeof body.agent_id === 'string'
+                ? body.agent_id
+                : undefined,
+        })
+        if (!updated) {
+          sendError(res, 404, 'Memory not found')
+          return
+        }
+        emit({ type: 'memory.updated', projectId: updated.project_id, payload: updated })
+        sendJson(res, 200, updated)
+        return
+      }
+      if (method === 'DELETE') {
+        const existing = db.getMemory(params.memId)
+        if (!existing) {
+          sendError(res, 404, 'Memory not found')
+          return
+        }
+        db.deleteMemory(existing.id)
+        emit({ type: 'memory.deleted', projectId: existing.project_id, payload: { id: existing.id } })
+        sendJson(res, 200, { ok: true, id: existing.id })
+        return
+      }
+    }
+
+    // Approvals (Needs You inbox)
+    params = matchPath(pathname, '/api/projects/:id/approvals')
+    if (params) {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (method === 'GET') {
+        const rawStatus = parsedUrl.searchParams.get('status')
+        let status: ApprovalStatus | undefined
+        if (rawStatus !== null && rawStatus !== '') {
+          if (rawStatus !== 'pending' && rawStatus !== 'approved' && rawStatus !== 'rejected') {
+            sendError(res, 400, 'status must be pending, approved, or rejected')
+            return
+          }
+          status = rawStatus
+        }
+        sendJson(res, 200, db.listApprovals(project.id, status))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.title !== 'string' || !body.title.trim()) {
+          sendError(res, 400, 'title is required')
+          return
+        }
+        if (typeof body.brief !== 'string' || !body.brief.trim()) {
+          sendError(res, 400, 'brief is required')
+          return
+        }
+        const taskId =
+          typeof body.task_id === 'string' && body.task_id.trim() ? body.task_id.trim() : null
+        if (taskId) {
+          const task = db.getTask(taskId)
+          if (!task || task.project_id !== project.id) {
+            sendError(res, 404, 'Task not found in this project')
+            return
+          }
+        }
+        const agentId =
+          typeof body.agent_id === 'string' && body.agent_id.trim() ? body.agent_id.trim() : null
+        const resolvedAgent = agentId ? db.getAgent(agentId) : null
+        const agentName =
+          typeof body.agent_name === 'string' && body.agent_name.trim()
+            ? body.agent_name.trim()
+            : resolvedAgent?.name ?? 'agent'
+
+        const approval = db.createApproval({
+          project_id: project.id,
+          task_id: taskId,
+          agent_id: resolvedAgent ? resolvedAgent.id : null,
+          agent_name: agentName,
+          title: body.title,
+          brief: body.brief,
+          next_agent: typeof body.next_agent === 'string' ? body.next_agent : null,
+          next_prompt: typeof body.next_prompt === 'string' ? body.next_prompt : null,
+          next_event: typeof body.next_event === 'string' ? body.next_event : null,
+        })
+        emit({ type: 'approval.created', projectId: project.id, payload: approval })
+
+        const notice = db.createMessage({
+          project_id: project.id,
+          task_id: approval.task_id,
+          author_type: 'system',
+          author_name: 'owlery',
+          body: `Needs your approval: **${approval.title}** (from ${approval.agent_name}). Review in the Needs You inbox.`,
+          channel: 'user',
+          event_type: null,
+          mentions: [],
+          hop_count: 0,
+        })
+        emit({ type: 'message.created', projectId: project.id, payload: notice })
+
+        sendJson(res, 201, approval)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/approvals/:approvalId/decide')
+    if (params && method === 'POST') {
+      const existing = db.getApproval(params.approvalId)
+      if (!existing) {
+        sendError(res, 404, 'Approval not found')
+        return
+      }
+      if (existing.status !== 'pending') {
+        sendError(res, 409, `Approval is already ${existing.status}`)
+        return
+      }
+      const body = await readJsonBody(req)
+      if (body.decision !== 'approved' && body.decision !== 'rejected') {
+        sendError(res, 400, 'decision must be approved or rejected')
+        return
+      }
+      const trimmedNote = typeof body.note === 'string' ? body.note.trim() : ''
+      const updated = db.decideApproval(existing.id, {
+        status: body.decision,
+        decision_note: trimmedNote || null,
+      })!
+      emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
+
+      let message
+      if (body.decision === 'approved') {
+        const target = existing.next_agent?.replace(/^@+/, '').trim() || existing.agent_name
+        const noteBlock = trimmedNote ? `\n\nUser note: ${trimmedNote}` : ''
+        const msgBody = existing.next_agent
+          ? `Approved "${existing.title}" — @${target} ${existing.next_prompt || 'Please proceed based on the approved brief.'}${noteBlock}\n\n### Approved Brief (from ${existing.agent_name})\n${existing.brief}`
+          : `Approved "${existing.title}" — @${target} Please proceed.${noteBlock}`
+
+        message = db.createMessage({
+          project_id: existing.project_id,
+          task_id: existing.task_id,
+          author_type: 'user',
+          author_name: 'user',
+          body: msgBody,
+          channel: 'user',
+          event_type: existing.next_event ?? null,
+          mentions: parseMentions(msgBody),
+          hop_count: 0,
+        })
+        emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+        bus.dispatchMessage(message)
+      } else if (trimmedNote) {
+        const msgBody = `Changes requested on "${existing.title}" — @${existing.agent_name} ${trimmedNote}`
+        message = db.createMessage({
+          project_id: existing.project_id,
+          task_id: existing.task_id,
+          author_type: 'user',
+          author_name: 'user',
+          body: msgBody,
+          channel: 'user',
+          event_type: null,
+          mentions: parseMentions(msgBody),
+          hop_count: 0,
+        })
+        emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+        bus.dispatchMessage(message)
+      } else {
+        message = db.createMessage({
+          project_id: existing.project_id,
+          task_id: existing.task_id,
+          author_type: 'system',
+          author_name: 'owlery',
+          body: `Rejected "${existing.title}".`,
+          channel: 'user',
+          event_type: null,
+          mentions: [],
+          hop_count: 0,
+        })
+        emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+      }
+
+      sendJson(res, 200, { approval: updated, message })
+      return
+    }
+
+    // Runs
+    params = matchPath(pathname, '/api/projects/:id/runs')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const taskId = parseTaskIdQuery(parsedUrl.searchParams.get('taskId'))
+      sendJson(res, 200, db.listRuns(project.id, taskId))
+      return
+    }
+
+    params = matchPath(pathname, '/api/runs/:runId/cancel')
+    if (params && method === 'POST') {
+      const updated = bus.cancelRun(params.runId)
+      if (!updated) {
+        sendError(res, 404, 'Run not found')
+        return
+      }
+      sendJson(res, 200, updated)
+      return
+    }
+
+    sendError(res, 404, `Route not found: ${method} ${pathname}`)
+  }
+
+  server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err: unknown) => {
+      const status = getErrorStatus(err)
+      const message = err instanceof Error ? err.message : 'Internal server error'
+      if (status >= 500) {
+        console.error('[owlery] Unhandled error:', err)
+      }
+      if (!res.headersSent) {
+        sendError(res, status, message)
+      } else {
+        res.end()
+      }
+    })
+  })
+
+  const close = async (): Promise<void> => {
+    clearInterval(heartbeat)
+    for (const client of sseClients) {
+      try {
+        client.end()
+      } catch {
+        // Ignore already-closed SSE sockets.
+      }
+    }
+    sseClients.clear()
+
+    if (server.listening) {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()))
+      })
+    }
+    db.close()
+  }
+
+  return {
+    server,
+    db,
+    bus,
+    emit,
+    close,
+  }
+}
+
+export async function startServer(options: CreateAppOptions = {}) {
+  const host = options.host ?? '127.0.0.1'
+  const port = options.port ?? Number(process.env.OWLERY_PORT || process.env.PORT || 8787)
+  const app = createApp({ ...options, host, port })
+
+  await new Promise<void>((resolve, reject) => {
+    app.server.once('error', reject)
+    app.server.listen(port, host, () => {
+      app.server.off('error', reject)
+      resolve()
+    })
+  })
+
+  const address = app.server.address() as AddressInfo | null
+  const boundPort = address ? address.port : port
+  console.log(`Owlery API listening on http://${host}:${boundPort}`)
+  return app
+}
+
+const isMain =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+
+if (isMain) {
+  startServer()
+    .then((app) => {
+      const shutdown = async () => {
+        await app.close()
+        process.exit(0)
+      }
+      process.on('SIGINT', shutdown)
+      process.on('SIGTERM', shutdown)
+    })
+    .catch((err) => {
+      console.error('[owlery] Failed to start server:', err)
+      process.exit(1)
+    })
+}

@@ -1,0 +1,93 @@
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+export function isGitRepo(repoPath: string): boolean {
+  try {
+    execFileSync('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree'], {
+      stdio: 'ignore',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function hasHeadCommit(repoPath: string): boolean {
+  try {
+    execFileSync('git', ['-C', repoPath, 'rev-parse', '--verify', 'HEAD'], {
+      stdio: 'ignore',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function slugifyTaskTitle(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/g, '')
+  return slug || 'task'
+}
+
+export function createTaskWorktree(
+  repoPath: string,
+  taskId: string,
+  title: string,
+  worktreeRoot?: string,
+): { worktreePath: string | null; branchName: string | null } {
+  if (!isGitRepo(repoPath) || !hasHeadCommit(repoPath)) {
+    return { worktreePath: null, branchName: null }
+  }
+
+  const slug = slugifyTaskTitle(title)
+  const branchName = `owlery/${slug}-${taskId.slice(0, 6)}`
+  const root =
+    worktreeRoot ||
+    process.env.OWLERY_WORKTREE_ROOT ||
+    path.join(os.homedir(), '.owlery', 'worktrees')
+  const worktreePath = path.join(root, path.basename(repoPath), `${slug}-${taskId.slice(0, 8)}`)
+
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true })
+  execFileSync(
+    'git',
+    ['-C', repoPath, 'worktree', 'add', '-b', branchName, worktreePath, 'HEAD'],
+    { stdio: 'pipe' },
+  )
+
+  return { worktreePath, branchName }
+}
+
+export function removeTaskWorktree(repoPath: string, worktreePath: string | null): void {
+  if (!worktreePath) return
+
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'remove', '--force', worktreePath], {
+      stdio: 'ignore',
+    })
+    return
+  } catch {
+    // Fall back to prune + direct removal below.
+  }
+
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'prune'], {
+      stdio: 'ignore',
+    })
+  } catch {
+    // Ignore prune errors if repo was already moved/deleted.
+  }
+
+  try {
+    if (fs.existsSync(worktreePath)) {
+      fs.rmSync(worktreePath, { recursive: true, force: true })
+    }
+  } catch {
+    // Ignore best-effort cleanup errors.
+  }
+}

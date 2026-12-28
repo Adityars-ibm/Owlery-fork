@@ -1,0 +1,485 @@
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  description: string;
+  created_at: string;
+}
+
+export type AgentStatus = 'idle' | 'running' | 'paused';
+
+export interface Agent {
+  id: string;
+  project_id: string;
+  name: string;
+  role_prompt: string;
+  subscriptions: string[];
+  status: AgentStatus;
+  max_turns: number | null;
+  max_cost_usd: number | null;
+  bob_session_id: string | null;
+  created_at: string;
+}
+
+export interface Memory {
+  id: string;
+  project_id: string;
+  agent_id: string | null;
+  key: string;
+  content: string;
+  updated_at: string;
+}
+
+export type AuthorType = 'user' | 'agent' | 'system';
+
+export type MessageChannel = 'user' | 'agents';
+
+export type TaskStatus = 'open' | 'done';
+
+export interface TaskSession {
+  task_id: string;
+  agent_id: string;
+  bob_session_id: string;
+  updated_at: string;
+}
+
+export interface Task {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  branch_name: string | null;
+  worktree_path: string | null;
+  pr_url: string | null;
+  created_at: string;
+  closed_at: string | null;
+  sessions?: TaskSession[];
+}
+
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  createWorktree?: boolean;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  status?: TaskStatus;
+  pr_url?: string | null;
+}
+
+export interface CompleteTaskInput {
+  summary?: string;
+  saveToMemory?: boolean;
+}
+
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface Approval {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  agent_id: string | null;
+  agent_name: string;
+  title: string;
+  brief: string;
+  next_agent: string | null;
+  next_prompt: string | null;
+  next_event: string | null;
+  status: ApprovalStatus;
+  decision_note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface DecideApprovalInput {
+  decision: 'approved' | 'rejected';
+  note?: string;
+}
+
+export interface Message {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  thread_id: string | null;
+  channel: MessageChannel;
+  author_type: AuthorType;
+  author_name: string;
+  body: string;
+  event_type: string | null;
+  mentions: string[];
+  hop_count: number;
+  created_at: string;
+}
+
+export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface Run {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  agent_id: string;
+  trigger_message_id: string | null;
+  status: RunStatus;
+  prompt: string;
+  output: string;
+  error: string | null;
+  cost_usd: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface Health {
+  ok: boolean;
+  bobAvailable: boolean;
+}
+
+export interface BrowseFolderEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface BrowseFolderResult {
+  path: string;
+  parent: string | null;
+  dirs: BrowseFolderEntry[];
+}
+
+export interface PickFolderResult {
+  path: string | null;
+  cancelled: boolean;
+}
+
+export interface SseEvent {
+  type: string;
+  projectId: string | null;
+  payload?: unknown;
+}
+
+export interface CreateProjectInput {
+  name: string;
+  path: string;
+  description?: string;
+}
+
+export interface CreateAgentInput {
+  name: string;
+  role_prompt: string;
+  subscriptions?: string[];
+  max_turns?: number | null;
+  max_cost_usd?: number | null;
+}
+
+export interface UpdateAgentInput {
+  name?: string;
+  role_prompt?: string;
+  subscriptions?: string[];
+  status?: AgentStatus;
+  max_turns?: number | null;
+  max_cost_usd?: number | null;
+  bob_session_id?: string | null;
+}
+
+export interface PostMessageInput {
+  body: string;
+  task_id?: string | null;
+  channel?: MessageChannel;
+  author_type?: AuthorType;
+  author_name?: string;
+  event_type?: string | null;
+  thread_id?: string | null;
+  hop_count?: number;
+}
+
+export interface CreateMemoryInput {
+  key: string;
+  content: string;
+  agent_id?: string | null;
+}
+
+export interface UpdateMemoryInput {
+  key?: string;
+  content?: string;
+  agent_id?: string | null;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+  });
+
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string; message?: string };
+      if (data.error) {
+        message = data.error;
+      } else if (data.message) {
+        message = data.message;
+      }
+    } catch {
+      const text = await res.text().catch(() => '');
+      if (text.trim()) {
+        message = text.trim();
+      }
+    }
+    throw new ApiError(res.status, message);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
+}
+
+export function getHealth(): Promise<Health> {
+  return apiFetch<Health>('/api/health');
+}
+
+export function pickFolder(): Promise<PickFolderResult> {
+  return apiFetch<PickFolderResult>('/api/fs/pick-folder', {
+    method: 'POST',
+  });
+}
+
+export function browseFolders(path?: string, query?: string): Promise<BrowseFolderResult> {
+  const params = new URLSearchParams();
+  if (path && path.trim()) {
+    params.set('path', path.trim());
+  }
+  if (query && query.trim()) {
+    params.set('query', query.trim());
+  }
+  const qs = params.toString();
+  return apiFetch<BrowseFolderResult>(qs ? `/api/fs/browse?${qs}` : '/api/fs/browse');
+}
+
+export function listProjects(): Promise<Project[]> {
+  return apiFetch<Project[]>('/api/projects');
+}
+
+export function createProject(input: CreateProjectInput): Promise<Project> {
+  return apiFetch<Project>('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteProject(id: string): Promise<void> {
+  return apiFetch<void>(`/api/projects/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listAgents(projectId: string): Promise<Agent[]> {
+  return apiFetch<Agent[]>(`/api/projects/${encodeURIComponent(projectId)}/agents`);
+}
+
+export function createAgent(projectId: string, input: CreateAgentInput): Promise<Agent> {
+  return apiFetch<Agent>(`/api/projects/${encodeURIComponent(projectId)}/agents`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAgent(agentId: string, input: UpdateAgentInput): Promise<Agent> {
+  return apiFetch<Agent>(`/api/agents/${encodeURIComponent(agentId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteAgent(agentId: string): Promise<void> {
+  return apiFetch<void>(`/api/agents/${encodeURIComponent(agentId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listTasks(projectId: string): Promise<Task[]> {
+  return apiFetch<Task[]>(`/api/projects/${encodeURIComponent(projectId)}/tasks`);
+}
+
+export function createTask(projectId: string, input: CreateTaskInput): Promise<Task> {
+  return apiFetch<Task>(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateTask(taskId: string, input: UpdateTaskInput): Promise<Task> {
+  return apiFetch<Task>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function completeTask(taskId: string, input?: CompleteTaskInput): Promise<Task> {
+  return apiFetch<Task>(`/api/tasks/${encodeURIComponent(taskId)}/complete`, {
+    method: 'POST',
+    body: JSON.stringify(input ?? {}),
+  });
+}
+
+export function deleteTask(taskId: string): Promise<void> {
+  return apiFetch<void>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function resetTaskSession(taskId: string, agentId: string): Promise<void> {
+  return apiFetch<void>(
+    `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(agentId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function listApprovals(projectId: string, status?: ApprovalStatus): Promise<Approval[]> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  return apiFetch<Approval[]>(`/api/projects/${encodeURIComponent(projectId)}/approvals${qs}`);
+}
+
+export function decideApproval(
+  approvalId: string,
+  input: DecideApprovalInput
+): Promise<{ approval: Approval; message: Message }> {
+  return apiFetch<{ approval: Approval; message: Message }>(
+    `/api/approvals/${encodeURIComponent(approvalId)}/decide`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function wakeAgent(agentId: string, prompt?: string, taskId?: string | null): Promise<Run> {
+  const payload: { prompt?: string; task_id?: string } = {};
+  if (prompt && prompt.trim()) {
+    payload.prompt = prompt.trim();
+  }
+  if (taskId) {
+    payload.task_id = taskId;
+  }
+  return apiFetch<Run>(`/api/agents/${encodeURIComponent(agentId)}/wake`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listMessages(
+  projectId: string,
+  channel?: MessageChannel,
+  taskId?: string | 'none'
+): Promise<Message[]> {
+  const params = new URLSearchParams();
+  if (channel) {
+    params.set('channel', channel);
+  }
+  if (taskId) {
+    params.set('taskId', taskId);
+  }
+  const qs = params.toString();
+  return apiFetch<Message[]>(
+    `/api/projects/${encodeURIComponent(projectId)}/messages${qs ? `?${qs}` : ''}`
+  );
+}
+
+export function postMessage(projectId: string, input: PostMessageInput): Promise<Message> {
+  return apiFetch<Message>(`/api/projects/${encodeURIComponent(projectId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function listMemories(projectId: string): Promise<Memory[]> {
+  return apiFetch<Memory[]>(`/api/projects/${encodeURIComponent(projectId)}/memories`);
+}
+
+export function createMemory(projectId: string, input: CreateMemoryInput): Promise<Memory> {
+  return apiFetch<Memory>(`/api/projects/${encodeURIComponent(projectId)}/memories`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateMemory(memId: string, input: UpdateMemoryInput): Promise<Memory> {
+  return apiFetch<Memory>(`/api/memories/${encodeURIComponent(memId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteMemory(memId: string): Promise<void> {
+  return apiFetch<void>(`/api/memories/${encodeURIComponent(memId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listRuns(projectId: string): Promise<Run[]> {
+  return apiFetch<Run[]>(`/api/projects/${encodeURIComponent(projectId)}/runs`);
+}
+
+export function cancelRun(runId: string): Promise<Run> {
+  return apiFetch<Run>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export function subscribeEvents(
+  onEvent: (ev: SseEvent) => void,
+  onStatusChange?: (connected: boolean) => void
+): () => void {
+  const source = new EventSource('/api/events');
+
+  source.onopen = () => {
+    onStatusChange?.(true);
+  };
+
+  source.onerror = () => {
+    onStatusChange?.(false);
+  };
+
+  source.onmessage = (event) => {
+    onStatusChange?.(true);
+    try {
+      const parsed = JSON.parse(event.data) as SseEvent;
+      if (!parsed || typeof parsed.type !== 'string') {
+        return;
+      }
+      if (parsed.type === 'connected') {
+        return;
+      }
+      onEvent(parsed);
+    } catch {
+      // Ignore malformed SSE frames.
+    }
+  };
+
+  return () => {
+    onStatusChange?.(false);
+    source.close();
+  };
+}

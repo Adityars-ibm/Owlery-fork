@@ -1,0 +1,260 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Ban,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  DollarSign,
+  Loader2,
+  Square,
+  XCircle,
+} from 'lucide-react';
+import { cancelRun, type Agent, type Run, type RunStatus } from './api';
+
+interface RunsProps {
+  runs: Run[];
+  agents: Agent[];
+  onRefresh: () => void;
+  onError: (err: unknown) => void;
+}
+
+const STATUS_FILTERS: Array<'all' | RunStatus> = [
+  'all',
+  'running',
+  'queued',
+  'completed',
+  'failed',
+  'cancelled',
+];
+
+function formatDuration(startedAt: string, finishedAt: string | null, nowMs: number): string {
+  const start = new Date(startedAt).getTime();
+  if (Number.isNaN(start)) return '—';
+  const end = finishedAt ? new Date(finishedAt).getTime() : nowMs;
+  const elapsedSec = Math.max(0, (end - start) / 1000);
+  if (elapsedSec < 60) {
+    return `${elapsedSec.toFixed(1)}s`;
+  }
+  const mins = Math.floor(elapsedSec / 60);
+  const secs = Math.floor(elapsedSec % 60);
+  return `${mins}m ${secs}s`;
+}
+
+function formatTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function StatusIcon({ status }: { status: RunStatus }) {
+  switch (status) {
+    case 'running':
+      return <Loader2 size={11} className="spin" />;
+    case 'queued':
+      return <Clock size={11} />;
+    case 'completed':
+      return <CheckCircle2 size={11} />;
+    case 'failed':
+      return <XCircle size={11} />;
+    case 'cancelled':
+      return <Ban size={11} />;
+  }
+}
+
+export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [filter, setFilter] = useState<'all' | RunStatus>('all');
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasActiveRun = useMemo(
+    () => runs.some((r) => r.status === 'running' || r.status === 'queued'),
+    [runs]
+  );
+
+  useEffect(() => {
+    if (!hasActiveRun) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [hasActiveRun]);
+
+  const agentMap = useMemo(() => {
+    const map = new Map<string, Agent>();
+    for (const agent of agents) {
+      map.set(agent.id, agent);
+    }
+    return map;
+  }, [agents]);
+
+  const sortedRuns = useMemo(() => {
+    const copy = [...runs].sort((a, b) => {
+      const ta = new Date(a.started_at).getTime();
+      const tb = new Date(b.started_at).getTime();
+      return tb - ta;
+    });
+    if (filter === 'all') return copy;
+    return copy.filter((r) => r.status === filter);
+  }, [runs, filter]);
+
+  const toggleExpand = (runId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(runId)) {
+        next.delete(runId);
+      } else {
+        next.add(runId);
+      }
+      return next;
+    });
+  };
+
+  const handleCancel = async (runId: string) => {
+    setCancellingId(runId);
+    try {
+      await cancelRun(runId);
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
+  return (
+    <div className="view-scroll">
+      <div className="view-toolbar">
+        <div>
+          <h2 className="view-heading">
+            <Activity size={16} />
+            Agent Runs
+          </h2>
+          <div className="view-subheading">
+            Live and historical Bob CLI executions, sorted newest first.
+          </div>
+        </div>
+
+        <div className="filter-pills">
+          {STATUS_FILTERS.map((status) => (
+            <button
+              key={status}
+              type="button"
+              className={`filter-pill${filter === status ? ' active' : ''}`}
+              onClick={() => setFilter(status)}
+            >
+              {status}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {sortedRuns.length === 0 ? (
+        <div className="empty-state" style={{ height: 'auto', paddingTop: 48 }}>
+          <div className="empty-state-icon">
+            <Activity size={22} />
+          </div>
+          <h3>No runs {filter !== 'all' ? `with status "${filter}"` : 'yet'}</h3>
+          <p>Runs appear here whenever an agent is woken manually or triggered via the board.</p>
+        </div>
+      ) : (
+        <div className="runs-list">
+          {sortedRuns.map((run) => {
+            const expanded = expandedIds.has(run.id);
+            const agent = agentMap.get(run.agent_id);
+            const canCancel = run.status === 'queued' || run.status === 'running';
+            const isCancelling = cancellingId === run.id;
+
+            return (
+              <div key={run.id} className="card run-card">
+                <div className="run-row-top">
+                  <button
+                    type="button"
+                    className="run-summary"
+                    onClick={() => toggleExpand(run.id)}
+                    aria-expanded={expanded}
+                  >
+                    <span className="run-chevron">
+                      {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                    </span>
+
+                    <span className="run-agent">
+                      @{agent?.name ?? run.agent_id.slice(0, 8)}
+                    </span>
+
+                    <span className={`badge badge-${run.status}`}>
+                      <StatusIcon status={run.status} />
+                      {run.status}
+                    </span>
+
+                    <div className="run-stats">
+                      <span className="run-stat" title="Estimated cost">
+                        <DollarSign size={11} />
+                        {run.cost_usd.toFixed(4)}
+                      </span>
+                      <span className="run-stat" title="Duration">
+                        <Clock size={11} />
+                        {formatDuration(run.started_at, run.finished_at, nowMs)}
+                      </span>
+                      <span title="Started at">{formatTime(run.started_at)}</span>
+                    </div>
+                  </button>
+
+                  {canCancel && (
+                    <div className="run-cancel-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void handleCancel(run.id)}
+                        disabled={isCancelling}
+                      >
+                        {isCancelling ? <Loader2 size={11} className="spin" /> : <Square size={11} />}
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {expanded && (
+                  <div className="run-details">
+                    <div className="agent-limits">
+                      <span>run id: {run.id}</span>
+                      <span>started: {formatTime(run.started_at)}</span>
+                      {run.finished_at && <span>finished: {formatTime(run.finished_at)}</span>}
+                      {run.trigger_message_id && <span>trigger msg: {run.trigger_message_id}</span>}
+                    </div>
+
+                    <div>
+                      <div className="run-detail-label">Prompt</div>
+                      <pre className="run-pre">{run.prompt || '(empty)'}</pre>
+                    </div>
+
+                    {run.output && (
+                      <div>
+                        <div className="run-detail-label">Output</div>
+                        <pre className="run-pre">{run.output}</pre>
+                      </div>
+                    )}
+
+                    {run.error && (
+                      <div>
+                        <div className="run-detail-label">Error</div>
+                        <pre className="run-pre error">{run.error}</pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
