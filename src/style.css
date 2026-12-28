@@ -688,9 +688,21 @@ input[type='checkbox']:focus-visible {
   flex-shrink: 0;
 }
 
-.project-header.has-tabs,
-.task-room-header {
+.project-header.has-tabs {
   padding: var(--space-5) var(--page-gutter) 0;
+}
+
+.task-room-header {
+  padding: var(--space-3) var(--page-gutter) 0;
+}
+
+.task-room-header .tabs-bar {
+  margin-top: var(--space-2);
+}
+
+.task-room-header .project-desc {
+  margin-top: 2px;
+  font-size: var(--text-sm);
 }
 
 .project-header-top {
@@ -2720,6 +2732,57 @@ input[type='checkbox']:focus-visible {
   font-size: var(--text-xs);
   font-weight: 500;
   color: var(--text-muted);
+}
+
+.sessions-popover {
+  width: 300px;
+}
+
+.sessions-popover-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scope-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.scope-popover {
+  width: 380px;
+}
+
+.scope-popover-textarea {
+  width: 100%;
+  min-height: 110px;
+  resize: vertical;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+.scope-popover-readonly {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scope-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
 }
 
 .task-session-pill {

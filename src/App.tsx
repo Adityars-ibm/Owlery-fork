@@ -16,6 +16,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  FileText,
   Folder,
   FolderGit2,
   FolderOpen,
@@ -342,6 +343,11 @@ export function App() {
   const [gitStatus, setGitStatus] = useState<TaskGitStatus | null>(null);
   const [gitStatusLoading, setGitStatusLoading] = useState(false);
   const [gitStatusError, setGitStatusError] = useState<string | null>(null);
+  const [showSessionsPopover, setShowSessionsPopover] = useState(false);
+  const [showScopePopover, setShowScopePopover] = useState(false);
+  const [draftScope, setDraftScope] = useState('');
+  const [savingScope, setSavingScope] = useState(false);
+  const [showAttachWorkflowPanel, setShowAttachWorkflowPanel] = useState(false);
 
   // Quick Switcher modal state
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
@@ -360,6 +366,8 @@ export function App() {
   const gitStatusReqIdRef = useRef(0);
   const copiedWorktreeTimerRef = useRef<number | null>(null);
   const gitChangesRef = useRef<HTMLDivElement | null>(null);
+  const sessionsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const scopePopoverRef = useRef<HTMLDivElement | null>(null);
   const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
   const taskTitleInputRef = useRef<HTMLInputElement | null>(null);
   const taskInitialPromptRef = useRef<HTMLTextAreaElement | null>(null);
@@ -582,6 +590,11 @@ export function App() {
     setGitStatus(null);
     setGitStatusError(null);
     setCopiedWorktreePath(false);
+    setShowSessionsPopover(false);
+    setShowScopePopover(false);
+    setDraftScope('');
+    setSavingScope(false);
+    setShowAttachWorkflowPanel(false);
     setMainMode('task');
     setTaskTab('chat');
 
@@ -602,6 +615,11 @@ export function App() {
     setGitStatusLoading(false);
     setGitStatusError(null);
     setCopiedWorktreePath(false);
+    setShowSessionsPopover(false);
+    setShowScopePopover(false);
+    setDraftScope('');
+    setSavingScope(false);
+    setShowAttachWorkflowPanel(false);
   }, [activeTaskId]);
 
   useEffect(() => {
@@ -622,6 +640,28 @@ export function App() {
     document.addEventListener('mousedown', handlePointerDown);
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [showGitChanges]);
+
+  useEffect(() => {
+    if (!showSessionsPopover) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (sessionsPopoverRef.current && !sessionsPopoverRef.current.contains(e.target as Node)) {
+        setShowSessionsPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [showSessionsPopover]);
+
+  useEffect(() => {
+    if (!showScopePopover) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (scopePopoverRef.current && !scopePopoverRef.current.contains(e.target as Node)) {
+        setShowScopePopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [showScopePopover]);
 
   // Subscribe to SSE updates, patch state directly from payloads, and coalesce fallback refetches.
   useEffect(() => {
@@ -1558,6 +1598,7 @@ export function App() {
     setShowTaskScope(false);
     setTaskScope('');
     setTaskWorkflowMode('none');
+    setTaskAutoStartWorkflow(false);
     setSelectedWorkflowId('');
     setCustomWfSteps([]);
     setCustomWfLeadAgent('');
@@ -1905,8 +1946,46 @@ export function App() {
       setShowGitChanges(false);
       return;
     }
+    setShowSessionsPopover(false);
+    setShowScopePopover(false);
     setShowGitChanges(true);
     void loadGitStatus(activeTask.id);
+  };
+
+  const handleToggleSessionsPopover = () => {
+    if (showSessionsPopover) {
+      setShowSessionsPopover(false);
+      return;
+    }
+    setShowGitChanges(false);
+    setShowScopePopover(false);
+    setShowSessionsPopover(true);
+  };
+
+  const handleToggleScopePopover = () => {
+    if (!activeTask) return;
+    if (showScopePopover) {
+      setShowScopePopover(false);
+      return;
+    }
+    setShowGitChanges(false);
+    setShowSessionsPopover(false);
+    setDraftScope(activeTask.scope ?? '');
+    setShowScopePopover(true);
+  };
+
+  const handleSaveScope = async () => {
+    if (!activeTask || activeTask.status === 'done' || savingScope) return;
+    setSavingScope(true);
+    try {
+      const updated = await updateTask(activeTask.id, { scope: draftScope.trim() });
+      handleTaskUpdated(updated);
+      setShowScopePopover(false);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingScope(false);
+    }
   };
 
   // Quick Switcher items (all projects + current project's task rooms)
@@ -2011,6 +2090,12 @@ export function App() {
         } else if (showAddProject && !creatingProject) {
           e.preventDefault();
           closeAddProjectModal();
+        } else if (showScopePopover && !savingScope) {
+          e.preventDefault();
+          setShowScopePopover(false);
+        } else if (showSessionsPopover) {
+          e.preventDefault();
+          setShowSessionsPopover(false);
         } else if (showGitChanges) {
           e.preventDefault();
           setShowGitChanges(false);
@@ -2026,6 +2111,9 @@ export function App() {
     creatingTask,
     showAddProject,
     creatingProject,
+    showScopePopover,
+    savingScope,
+    showSessionsPopover,
     showGitChanges,
     openQuickSwitcher,
     closeQuickSwitcher,
@@ -2081,6 +2169,9 @@ export function App() {
     setResettingSessionKey(key);
     try {
       await resetTaskSession(taskId, agentId);
+      if (activeTask && activeTask.id === taskId && (activeTask.sessions?.length ?? 0) <= 1) {
+        setShowSessionsPopover(false);
+      }
       void refreshTasks(activeProject.id);
     } catch (err) {
       reportError(err);
@@ -2780,6 +2871,194 @@ export function App() {
                         </div>
                       )}
                     </div>
+                    {activeTaskSessions.length > 0 && (
+                      <div className="git-changes-wrap" ref={sessionsPopoverRef}>
+                        <button
+                          type="button"
+                          className={`task-pill git-changes-btn${showSessionsPopover ? ' active' : ''}`}
+                          aria-expanded={showSessionsPopover}
+                          title="View or reset attached Bob sessions"
+                          onClick={handleToggleSessionsPopover}
+                        >
+                          <Radio size={11} />
+                          Sessions ({activeTaskSessions.length})
+                          <ChevronDown size={11} />
+                        </button>
+                        {showSessionsPopover && (
+                          <div
+                            className="git-changes-popover sessions-popover"
+                            role="dialog"
+                            aria-label="Attached sessions"
+                          >
+                            <div className="git-changes-header">
+                              <span className="git-changes-title">
+                                <Radio size={12} />
+                                Attached Sessions ({activeTaskSessions.length})
+                              </span>
+                              <button
+                                type="button"
+                                className="btn-icon"
+                                title="Close"
+                                aria-label="Close attached sessions"
+                                onClick={() => setShowSessionsPopover(false)}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                            <div className="git-changes-body">
+                              <div className="sessions-popover-list">
+                                {activeTaskSessions.map((session) => {
+                                  const agent = agentMap.get(session.agent_id);
+                                  const sKey = `${activeTask.id}:${session.agent_id}`;
+                                  const resetting = resettingSessionKey === sKey;
+                                  return (
+                                    <span
+                                      key={sKey}
+                                      className="task-session-pill"
+                                      title={session.bob_session_id}
+                                    >
+                                      @{agent?.name ?? session.agent_id.slice(0, 8)}
+                                      <button
+                                        type="button"
+                                        className="task-session-reset"
+                                        title="Reset this agent's Bob session on this task"
+                                        aria-label={`Reset session for @${agent?.name ?? session.agent_id}`}
+                                        disabled={resetting}
+                                        onClick={() =>
+                                          void handleResetTaskSession(activeTask.id, session.agent_id)
+                                        }
+                                      >
+                                        {resetting ? (
+                                          <Loader2
+                                            size={ICON_SIZE.xs}
+                                            strokeWidth={ICON_STROKE}
+                                            className="spin"
+                                          />
+                                        ) : (
+                                          <RotateCcw
+                                            size={ICON_SIZE.xs}
+                                            strokeWidth={ICON_STROKE}
+                                          />
+                                        )}
+                                      </button>
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="git-changes-wrap" ref={scopePopoverRef}>
+                      <button
+                        type="button"
+                        className={`task-pill git-changes-btn${showScopePopover ? ' active' : ''}`}
+                        aria-expanded={showScopePopover}
+                        title={
+                          activeTask.scope?.trim()
+                            ? 'View or edit task scope'
+                            : 'Add task scope'
+                        }
+                        onClick={handleToggleScopePopover}
+                      >
+                        <FileText size={11} />
+                        Scope
+                        {activeTask.scope?.trim() && (
+                          <span className="scope-dot" aria-label="Scope defined" />
+                        )}
+                      </button>
+                      {showScopePopover && (
+                        <div
+                          className="git-changes-popover scope-popover"
+                          role="dialog"
+                          aria-label="Task scope"
+                        >
+                          <div className="git-changes-header">
+                            <span className="git-changes-title">
+                              <FileText size={12} />
+                              Task Scope
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              title="Close"
+                              aria-label="Close task scope"
+                              disabled={savingScope}
+                              onClick={() => setShowScopePopover(false)}
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                          <div className="git-changes-body">
+                            {activeTask.status === 'done' ? (
+                              activeTask.scope?.trim() ? (
+                                <pre className="scope-popover-readonly">{activeTask.scope}</pre>
+                              ) : (
+                                <div className="git-changes-empty">No scope set for this task.</div>
+                              )
+                            ) : (
+                              <>
+                                <textarea
+                                  className="textarea scope-popover-textarea"
+                                  aria-label="Task scope"
+                                  placeholder="Goals, constraints, files in scope, or acceptance criteria (Markdown)..."
+                                  value={draftScope}
+                                  disabled={savingScope}
+                                  onChange={(e) => setDraftScope(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleSaveScope();
+                                    }
+                                  }}
+                                  autoFocus
+                                />
+                                <div className="scope-popover-footer">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost"
+                                    disabled={savingScope}
+                                    onClick={() => setShowScopePopover(false)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={savingScope}
+                                    onClick={() => void handleSaveScope()}
+                                  >
+                                    {savingScope ? (
+                                      <Loader2
+                                        size={ICON_SIZE.xs}
+                                        strokeWidth={ICON_STROKE}
+                                        className="spin"
+                                      />
+                                    ) : (
+                                      <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                                    )}
+                                    {savingScope ? 'Saving...' : 'Save'}
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    {activeTask.status === 'open' && !activeTask.workflow && (
+                      <button
+                        type="button"
+                        className={`task-pill git-changes-btn${showAttachWorkflowPanel ? ' active' : ''}`}
+                        aria-expanded={showAttachWorkflowPanel}
+                        title="Attach a workflow to this task"
+                        onClick={() => setShowAttachWorkflowPanel((prev) => !prev)}
+                      >
+                        <Plus size={11} />
+                        Workflow
+                      </button>
+                    )}
                     {activeTaskPrUrl && (
                       <a
                         className="task-pill pr-link"
@@ -2846,40 +3125,6 @@ export function App() {
                 </div>
               </div>
 
-              {activeTaskSessions.length > 0 && (
-                <div className="task-sessions">
-                  <span className="task-sessions-label">Attached Sessions:</span>
-                  {activeTaskSessions.map((session) => {
-                    const agent = agentMap.get(session.agent_id);
-                    const sKey = `${activeTask.id}:${session.agent_id}`;
-                    const resetting = resettingSessionKey === sKey;
-                    return (
-                      <span
-                        key={sKey}
-                        className="task-session-pill"
-                        title={session.bob_session_id}
-                      >
-                        @{agent?.name ?? session.agent_id.slice(0, 8)}
-                        <button
-                          type="button"
-                          className="task-session-reset"
-                          title="Reset this agent's Bob session on this task"
-                          aria-label={`Reset session for @${agent?.name ?? session.agent_id}`}
-                          disabled={resetting}
-                          onClick={() => void handleResetTaskSession(activeTask.id, session.agent_id)}
-                        >
-                          {resetting ? (
-                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                          ) : (
-                            <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          )}
-                        </button>
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
-
               {showOffboardPanel && activeTask.status === 'open' && (
                 <div className="offboard-panel header-offboard">
                   <div className="offboard-note">
@@ -2937,6 +3182,8 @@ export function App() {
                 task={activeTask}
                 agents={agents}
                 workflows={workflows}
+                showAttachPanel={showAttachWorkflowPanel}
+                onCloseAttachPanel={() => setShowAttachWorkflowPanel(false)}
                 onTaskUpdated={handleTaskUpdated}
                 onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
                 onRefresh={() => {

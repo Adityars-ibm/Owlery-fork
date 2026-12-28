@@ -682,14 +682,6 @@ export function Board({
 
   return (
     <div className={`board-layout board-channel-${channel}`}>
-      <div className="board-subheader">
-        <span className="board-subheader-desc">
-          {isAgentBoard
-            ? 'Internal agent-to-agent handoffs, events, and technical chatter for this task.'
-            : 'Summaries, answers, and decisions from your team for this task.'}
-        </span>
-      </div>
-
       {activeRuns.length > 0 && !isTaskDone && (
         <div className="working-bar" role="status" aria-live="polite">
           <span className="working-bar-label">Currently working:</span>
