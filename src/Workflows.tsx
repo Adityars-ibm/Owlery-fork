@@ -39,13 +39,18 @@ interface WorkflowsProps {
   onError: (err: unknown) => void;
 }
 
+interface WorkflowStepDraft extends WorkflowStepDef {
+  id: string;
+  isCustom?: boolean;
+}
+
 interface WorkflowFormState {
   name: string;
   description: string;
   lead_agent: string;
   max_loops: string;
   max_cost_usd: string;
-  steps: WorkflowStepDef[];
+  steps: WorkflowStepDraft[];
 }
 
 const DEFAULT_STEP: WorkflowStepDef = {
@@ -53,6 +58,19 @@ const DEFAULT_STEP: WorkflowStepDef = {
   instruction: '',
   gate: 'auto',
 };
+
+let stepDraftSeq = 0;
+
+function makeStepDraft(step: WorkflowStepDef, isCustom = false): WorkflowStepDraft {
+  stepDraftSeq += 1;
+  return {
+    id: `wf-step-${stepDraftSeq}`,
+    agent: step.agent,
+    instruction: step.instruction ?? '',
+    gate: step.gate,
+    isCustom,
+  };
+}
 
 function makeEmptyForm(agents: Agent[]): WorkflowFormState {
   const defaultAgent = agents[0]?.name ?? DEFAULT_STEP.agent;
@@ -62,7 +80,7 @@ function makeEmptyForm(agents: Agent[]): WorkflowFormState {
     lead_agent: '',
     max_loops: '2',
     max_cost_usd: '',
-    steps: [{ agent: defaultAgent, instruction: '', gate: 'auto' }],
+    steps: [makeStepDraft({ agent: defaultAgent, instruction: '', gate: 'auto' })],
   };
 }
 
@@ -113,7 +131,6 @@ export function Workflows({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [form, setForm] = useState<WorkflowFormState>(() => makeEmptyForm(agents));
-  const [customStepRows, setCustomStepRows] = useState<Record<number, boolean>>({});
   const [customLead, setCustomLead] = useState(false);
   const [saving, setSaving] = useState(false);
   const [addingStarters, setAddingStarters] = useState(false);
@@ -136,7 +153,6 @@ export function Workflows({
 
   const applyTemplate = (tpl: WorkflowTemplate) => {
     setSelectedTemplateId(tpl.id);
-    setCustomStepRows({});
     setCustomLead(
       Boolean(tpl.lead_agent && !agentNameSet.has(tpl.lead_agent.toLowerCase()))
     );
@@ -146,11 +162,7 @@ export function Workflows({
       lead_agent: tpl.lead_agent ?? '',
       max_loops: String(tpl.max_loops),
       max_cost_usd: tpl.max_cost_usd !== null ? String(tpl.max_cost_usd) : '',
-      steps: tpl.steps.map((s) => ({
-        agent: s.agent,
-        instruction: s.instruction ?? '',
-        gate: s.gate,
-      })),
+      steps: tpl.steps.map((s) => makeStepDraft(s)),
     });
   };
 
@@ -160,7 +172,6 @@ export function Workflows({
       applyTemplate(template);
     } else {
       setSelectedTemplateId(null);
-      setCustomStepRows({});
       setCustomLead(false);
       setForm(makeEmptyForm(agents));
     }
@@ -170,7 +181,6 @@ export function Workflows({
   const openEditForm = (wf: Workflow) => {
     setEditingId(wf.id);
     setSelectedTemplateId(null);
-    setCustomStepRows({});
     setCustomLead(
       Boolean(wf.lead_agent && !agentNameSet.has(wf.lead_agent.toLowerCase()))
     );
@@ -182,12 +192,8 @@ export function Workflows({
       max_cost_usd: wf.max_cost_usd !== null ? String(wf.max_cost_usd) : '',
       steps:
         wf.steps.length > 0
-          ? wf.steps.map((s) => ({
-              agent: s.agent,
-              instruction: s.instruction ?? '',
-              gate: s.gate,
-            }))
-          : [{ ...DEFAULT_STEP, agent: agents[0]?.name ?? DEFAULT_STEP.agent }],
+          ? wf.steps.map((s) => makeStepDraft(s))
+          : [makeStepDraft({ ...DEFAULT_STEP, agent: agents[0]?.name ?? DEFAULT_STEP.agent })],
     });
     setShowForm(true);
   };
@@ -196,7 +202,6 @@ export function Workflows({
     setShowForm(false);
     setEditingId(null);
     setSelectedTemplateId(null);
-    setCustomStepRows({});
     setCustomLead(false);
     setForm(makeEmptyForm(agents));
   };
@@ -237,14 +242,14 @@ export function Workflows({
     const nextAgent = agents[0]?.name ?? DEFAULT_STEP.agent;
     setForm((prev) => ({
       ...prev,
-      steps: [...prev.steps, { agent: nextAgent, instruction: '', gate: 'auto' }],
+      steps: [...prev.steps, makeStepDraft({ agent: nextAgent, instruction: '', gate: 'auto' })],
     }));
   };
 
-  const handleUpdateStep = (index: number, patch: Partial<WorkflowStepDef>) => {
+  const handleUpdateStep = (stepId: string, patch: Partial<WorkflowStepDraft>) => {
     setForm((prev) => ({
       ...prev,
-      steps: prev.steps.map((s, i) => (i === index ? { ...s, ...patch } : s)),
+      steps: prev.steps.map((s) => (s.id === stepId ? { ...s, ...patch } : s)),
     }));
   };
 
@@ -257,31 +262,12 @@ export function Workflows({
       next.splice(target, 0, moved);
       return { ...prev, steps: next };
     });
-    setCustomStepRows((prev) => {
-      const next: Record<number, boolean> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        const idx = Number(k);
-        if (idx === index) next[target] = v;
-        else if (idx === target) next[index] = v;
-        else next[idx] = v;
-      }
-      return next;
-    });
   };
 
-  const handleRemoveStep = (index: number) => {
+  const handleRemoveStep = (stepId: string) => {
     setForm((prev) => {
       if (prev.steps.length <= 1) return prev;
-      return { ...prev, steps: prev.steps.filter((_, i) => i !== index) };
-    });
-    setCustomStepRows((prev) => {
-      const next: Record<number, boolean> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        const idx = Number(k);
-        if (idx < index) next[idx] = v;
-        else if (idx > index) next[idx - 1] = v;
-      }
-      return next;
+      return { ...prev, steps: prev.steps.filter((s) => s.id !== stepId) };
     });
   };
 
@@ -552,14 +538,14 @@ export function Workflows({
             <div className="wf-step-rows">
               {form.steps.map((step, index) => {
                 const isCustom =
-                  customStepRows[index] ||
+                  Boolean(step.isCustom) ||
                   (step.agent.trim().length > 0 &&
                     !agentNameSet.has(step.agent.trim().toLowerCase()) &&
                     agents.length > 0);
                 const useInput = isCustom || agents.length === 0;
 
                 return (
-                  <div key={index} className="wf-step-row">
+                  <div key={step.id} className="wf-step-row">
                     <div className="wf-step-row-top">
                       <span className="wf-step-index">{index + 1}</span>
 
@@ -571,7 +557,7 @@ export function Workflows({
                             placeholder="Agent name"
                             value={step.agent}
                             onChange={(e) =>
-                              handleUpdateStep(index, { agent: e.target.value })
+                              handleUpdateStep(step.id, { agent: e.target.value })
                             }
                             required
                           />
@@ -579,10 +565,12 @@ export function Workflows({
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
-                              onClick={() => {
-                                setCustomStepRows((prev) => ({ ...prev, [index]: false }));
-                                handleUpdateStep(index, { agent: agents[0].name });
-                              }}
+                              onClick={() =>
+                                handleUpdateStep(step.id, {
+                                  isCustom: false,
+                                  agent: agents[0].name,
+                                })
+                              }
                             >
                               List
                             </button>
@@ -595,10 +583,10 @@ export function Workflows({
                           value={step.agent}
                           onChange={(e) => {
                             if (e.target.value === '__custom__') {
-                              setCustomStepRows((prev) => ({ ...prev, [index]: true }));
+                              handleUpdateStep(step.id, { isCustom: true });
                               return;
                             }
-                            handleUpdateStep(index, { agent: e.target.value });
+                            handleUpdateStep(step.id, { agent: e.target.value });
                           }}
                         >
                           {agents.map((a) => (
@@ -615,7 +603,7 @@ export function Workflows({
                         aria-label={`Step ${index + 1} gate`}
                         value={step.gate}
                         onChange={(e) =>
-                          handleUpdateStep(index, {
+                          handleUpdateStep(step.id, {
                             gate: e.target.value as WorkflowStepGate,
                           })
                         }
@@ -652,7 +640,7 @@ export function Workflows({
                           aria-label={`Remove step ${index + 1}`}
                           title="Remove step"
                           disabled={form.steps.length <= 1}
-                          onClick={() => handleRemoveStep(index)}
+                          onClick={() => handleRemoveStep(step.id)}
                         >
                           <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         </button>
@@ -665,7 +653,7 @@ export function Workflows({
                       placeholder="Optional step instruction for this agent..."
                       value={step.instruction ?? ''}
                       onChange={(e) =>
-                        handleUpdateStep(index, { instruction: e.target.value })
+                        handleUpdateStep(step.id, { instruction: e.target.value })
                       }
                     />
                   </div>
