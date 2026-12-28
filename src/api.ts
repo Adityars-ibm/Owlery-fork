@@ -131,6 +131,19 @@ export interface Run {
   finished_at: string | null;
 }
 
+export interface TaskGitFile {
+  status: string;
+  path: string;
+}
+
+export interface TaskGitStatus {
+  isGitRepo: boolean;
+  branch: string | null;
+  worktreePath: string | null;
+  changedFiles: TaskGitFile[];
+  diffStat: string;
+}
+
 export interface Health {
   ok: boolean;
   bobAvailable: boolean;
@@ -357,6 +370,10 @@ export function resetTaskSession(taskId: string, agentId: string): Promise<void>
   );
 }
 
+export function getTaskGitStatus(taskId: string): Promise<TaskGitStatus> {
+  return apiFetch<TaskGitStatus>(`/api/tasks/${encodeURIComponent(taskId)}/git`);
+}
+
 export function listApprovals(projectId: string, status?: ApprovalStatus): Promise<Approval[]> {
   const qs = status ? `?status=${encodeURIComponent(status)}` : '';
   return apiFetch<Approval[]>(`/api/projects/${encodeURIComponent(projectId)}/approvals${qs}`);
@@ -444,6 +461,12 @@ export function listRuns(projectId: string): Promise<Run[]> {
 
 export function cancelRun(runId: string): Promise<Run> {
   return apiFetch<Run>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export function retryRun(runId: string): Promise<Run> {
+  return apiFetch<Run>(`/api/runs/${encodeURIComponent(runId)}/retry`, {
     method: 'POST',
   });
 }

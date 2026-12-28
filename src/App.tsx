@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   DollarSign,
   ExternalLink,
   Folder,
@@ -20,14 +21,17 @@ import {
   FolderPlus,
   FolderSearch,
   GitBranch,
+  GitCompare,
   GitPullRequest,
   Inbox,
   ListTodo,
   Loader2,
   MessageSquare,
   MessagesSquare,
+  Pencil,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   Search,
   Terminal,
@@ -41,9 +45,11 @@ import {
   createAgent,
   createProject,
   createTask,
+  decideApproval,
   deleteProject,
   deleteTask,
   getHealth,
+  getTaskGitStatus,
   listAgents,
   listApprovals,
   listMemories,
@@ -52,8 +58,11 @@ import {
   listRuns,
   listTasks,
   pickFolder,
+  postMessage,
   resetTaskSession,
+  retryRun,
   subscribeEvents,
+  updateTask,
   type Agent,
   type Approval,
   type BrowseFolderEntry,
@@ -64,6 +73,7 @@ import {
   type Run,
   type SseEvent,
   type Task,
+  type TaskGitStatus,
 } from './api';
 import { Agents } from './Agents';
 import { AGENT_TEMPLATES } from './agentTemplates';
@@ -77,6 +87,86 @@ type TaskTabKey = 'chat' | 'agent-chat' | 'inbox' | 'runs';
 
 const ACTIVE_PROJECT_STORAGE_KEY = 'owlery.activeProjectId';
 const NOTIFICATIONS_STORAGE_KEY = 'owlery.notificationsEnabled';
+const ACTIVITY_LOG_LIMIT = 30;
+const OFFBOARD_SUMMARY_MAX_LEN = 500;
+
+function truncateCleanly(text: string, maxLen: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const sliced = trimmed.slice(0, maxLen - 1);
+  const lastSpace = sliced.search(/\s+\S*$/);
+  const cut = lastSpace > maxLen * 0.6 ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.trimEnd()}…`;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function upsertById<T extends { id: string }>(list: T[], item: T, prepend = false): T[] {
+  const idx = list.findIndex((entry) => entry.id === item.id);
+  if (idx >= 0) {
+    const next = list.slice();
+    next[idx] = item;
+    return next;
+  }
+  return prepend ? [item, ...list] : [...list, item];
+}
+
+function sortMessagesByCreatedAt(list: Message[]): Message[] {
+  return [...list].sort((a, b) => {
+    const ta = new Date(a.created_at).getTime();
+    const tb = new Date(b.created_at).getTime();
+    if (Number.isNaN(ta) || Number.isNaN(tb)) return a.created_at.localeCompare(b.created_at);
+    return ta - tb;
+  });
+}
+
+function sortRunsByStartedAtDesc(list: Run[]): Run[] {
+  return [...list].sort((a, b) => {
+    const ta = new Date(a.started_at).getTime();
+    const tb = new Date(b.started_at).getTime();
+    if (Number.isNaN(ta) || Number.isNaN(tb)) return b.started_at.localeCompare(a.started_at);
+    return tb - ta;
+  });
+}
+
+function extractDeletedId(payload: unknown, altKey?: string): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const p = payload as Record<string, unknown>;
+  if (typeof p.id === 'string' && p.id) return p.id;
+  if (altKey && typeof p[altKey] === 'string' && p[altKey]) return p[altKey] as string;
+  return null;
+}
+
+function gitStatusClass(status: string): string {
+  const s = status.trim();
+  if (s === '??' || s.includes('A')) return 'added';
+  if (s.includes('D')) return 'deleted';
+  if (s.includes('M') || s.includes('R') || s.includes('C')) return 'modified';
+  return 'other';
+}
 
 function readInitialNotificationsEnabled(): boolean {
   try {
@@ -128,6 +218,8 @@ export function App() {
   const [memories, setMemories] = useState<Memory[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
+  const [activityLogByRunId, setActivityLogByRunId] = useState<Record<string, string[]>>({});
+  const [streamingTextByRunId, setStreamingTextByRunId] = useState<Record<string, string>>({});
 
   const [health, setHealth] = useState<Health | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
@@ -158,8 +250,25 @@ export function App() {
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
+  const [taskInitialPrompt, setTaskInitialPrompt] = useState('');
   const [taskCreateWorktree, setTaskCreateWorktree] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
+
+  // Task header rename / reopen / worktree / git changes state
+  const [editingTaskTitle, setEditingTaskTitle] = useState(false);
+  const [draftTaskTitle, setDraftTaskTitle] = useState('');
+  const [savingTaskTitle, setSavingTaskTitle] = useState(false);
+  const [reopeningTask, setReopeningTask] = useState(false);
+  const [copiedWorktreePath, setCopiedWorktreePath] = useState(false);
+  const [showGitChanges, setShowGitChanges] = useState(false);
+  const [gitStatus, setGitStatus] = useState<TaskGitStatus | null>(null);
+  const [gitStatusLoading, setGitStatusLoading] = useState(false);
+  const [gitStatusError, setGitStatusError] = useState<string | null>(null);
+
+  // Quick Switcher modal state
+  const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
+  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState('');
+  const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
 
   // Inline Task Offboard panel state
   const [showOffboardPanel, setShowOffboardPanel] = useState(false);
@@ -170,6 +279,12 @@ export function App() {
   const [resettingSessionKey, setResettingSessionKey] = useState<string | null>(null);
 
   const browseReqIdRef = useRef(0);
+  const gitStatusReqIdRef = useRef(0);
+  const copiedWorktreeTimerRef = useRef<number | null>(null);
+  const gitChangesRef = useRef<HTMLDivElement | null>(null);
+  const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
+  const taskTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const taskInitialPromptRef = useRef<HTMLTextAreaElement | null>(null);
   const finderQueryDirtyRef = useRef(false);
   const prevSseConnectedRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
@@ -178,6 +293,8 @@ export function App() {
   notificationsEnabledRef.current = notificationsEnabled;
   const agentsRef = useRef(agents);
   agentsRef.current = agents;
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
 
   const reportError = useCallback((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -353,8 +470,16 @@ export function App() {
     setMemories([]);
     setRuns([]);
     setRunActivityByRunId({});
+    setActivityLogByRunId({});
+    setStreamingTextByRunId({});
     setShowOffboardPanel(false);
     setOffboardSummary('');
+    setEditingTaskTitle(false);
+    setDraftTaskTitle('');
+    setShowGitChanges(false);
+    setGitStatus(null);
+    setGitStatusError(null);
+    setCopiedWorktreePath(false);
     setMainMode('task');
     setTaskTab('chat');
 
@@ -363,13 +488,40 @@ export function App() {
     }
   }, [activeProjectId, refreshActiveProjectData]);
 
-  // Clear offboard panel when switching task rooms.
+  // Clear task-local UI state when switching task rooms.
   useEffect(() => {
+    gitStatusReqIdRef.current += 1;
     setShowOffboardPanel(false);
     setOffboardSummary('');
+    setEditingTaskTitle(false);
+    setDraftTaskTitle('');
+    setShowGitChanges(false);
+    setGitStatus(null);
+    setGitStatusLoading(false);
+    setGitStatusError(null);
+    setCopiedWorktreePath(false);
   }, [activeTaskId]);
 
-  // Subscribe to SSE updates and coalesce rapid bursts.
+  useEffect(() => {
+    return () => {
+      if (copiedWorktreeTimerRef.current !== null) {
+        window.clearTimeout(copiedWorktreeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showGitChanges) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (gitChangesRef.current && !gitChangesRef.current.contains(e.target as Node)) {
+        setShowGitChanges(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [showGitChanges]);
+
+  // Subscribe to SSE updates, patch state directly from payloads, and coalesce fallback refetches.
   useEffect(() => {
     const pending = new Set<
       'projects' | 'agents' | 'tasks' | 'approvals' | 'messages' | 'memories' | 'runs' | 'health'
@@ -416,12 +568,96 @@ export function App() {
       );
     };
 
+    const isRunForProject = (payload: unknown, projectId: string): payload is Run => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<Run>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.project_id === 'string' &&
+        candidate.project_id === projectId &&
+        typeof candidate.agent_id === 'string' &&
+        typeof candidate.status === 'string' &&
+        typeof candidate.started_at === 'string'
+      );
+    };
+
+    const isTaskForProject = (payload: unknown, projectId: string): payload is Task => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<Task>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.project_id === 'string' &&
+        candidate.project_id === projectId &&
+        typeof candidate.title === 'string' &&
+        typeof candidate.status === 'string'
+      );
+    };
+
+    const isAgentForProject = (payload: unknown, projectId: string): payload is Agent => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<Agent>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.project_id === 'string' &&
+        candidate.project_id === projectId &&
+        typeof candidate.name === 'string' &&
+        typeof candidate.status === 'string'
+      );
+    };
+
+    const isApprovalForProject = (payload: unknown, projectId: string): payload is Approval => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<Approval>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.project_id === 'string' &&
+        candidate.project_id === projectId &&
+        typeof candidate.title === 'string' &&
+        typeof candidate.status === 'string'
+      );
+    };
+
+    const clearRunStreamingState = (runId: string) => {
+      setRunActivityByRunId((prev) => {
+        if (!(runId in prev)) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+      setActivityLogByRunId((prev) => {
+        if (!(runId in prev)) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+      setStreamingTextByRunId((prev) => {
+        if (!(runId in prev)) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    };
+
     const unsubscribe = subscribeEvents(
       (ev: SseEvent) => {
         const type = ev.type.toLowerCase();
         const pid = activeProjectIdRef.current;
 
-        // Live tool/turn activity stream: update in place without HTTP refetch.
+        // Live assistant text stream: update in place without HTTP refetch.
+        if (type === 'run.delta') {
+          if (pid && ev.projectId === pid && ev.payload && typeof ev.payload === 'object') {
+            const p = ev.payload as { runId?: unknown; text?: unknown };
+            if (typeof p.runId === 'string' && typeof p.text === 'string') {
+              const { runId, text } = p;
+              setStreamingTextByRunId((prev) =>
+                prev[runId] === text ? prev : { ...prev, [runId]: text }
+              );
+            }
+          }
+          return;
+        }
+
+        // Live tool/turn activity stream: update in place and append to bounded log.
         if (type === 'run.activity') {
           if (pid && ev.projectId === pid && ev.payload && typeof ev.payload === 'object') {
             const p = ev.payload as { runId?: unknown; activity?: unknown };
@@ -430,12 +666,24 @@ export function App() {
               setRunActivityByRunId((prev) =>
                 prev[runId] === activity ? prev : { ...prev, [runId]: activity }
               );
+              setActivityLogByRunId((prev) => {
+                const existing = prev[runId];
+                if (existing && existing[existing.length - 1] === activity) {
+                  return prev;
+                }
+                const nextEntries = existing ? [...existing, activity] : [activity];
+                const capped =
+                  nextEntries.length > ACTIVITY_LOG_LIMIT
+                    ? nextEntries.slice(-ACTIVITY_LOG_LIMIT)
+                    : nextEntries;
+                return { ...prev, [runId]: capped };
+              });
             }
           }
           return;
         }
 
-        // Clear live activity entry when a run finishes.
+        // Clear live activity & streaming text when a run finishes + OS notification.
         if (type === 'run.updated' && ev.payload && typeof ev.payload === 'object') {
           const p = ev.payload as {
             id?: unknown;
@@ -449,13 +697,7 @@ export function App() {
             typeof p.id === 'string' &&
             (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled')
           ) {
-            const finishedId = p.id;
-            setRunActivityByRunId((prev) => {
-              if (!(finishedId in prev)) return prev;
-              const next = { ...prev };
-              delete next[finishedId];
-              return next;
-            });
+            clearRunStreamingState(p.id);
           }
 
           if (
@@ -528,73 +770,154 @@ export function App() {
           }
         }
 
-        if (
-          type === 'message.created' &&
-          pid &&
-          ev.projectId === pid &&
-          isMessageForProject(ev.payload, pid)
-        ) {
-          const incoming = ev.payload;
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === incoming.id)) {
-              return prev;
-            }
-            const next = [...prev, incoming];
-            next.sort((a, b) => {
-              const ta = new Date(a.created_at).getTime();
-              const tb = new Date(b.created_at).getTime();
-              if (Number.isNaN(ta) || Number.isNaN(tb)) return a.created_at.localeCompare(b.created_at);
-              return ta - tb;
-            });
-            return next;
-          });
-        }
-
         if (type.includes('project')) {
           pending.add('projects');
+          schedule();
+          return;
         }
         if (type.includes('health')) {
           pending.add('health');
+          schedule();
+          return;
         }
 
         const matchesProject = !ev.projectId || ev.projectId === pid;
-        if (matchesProject && pid) {
-          let matched = false;
-          if (type.includes('agent')) {
-            pending.add('agents');
-            pending.add('tasks');
-            matched = true;
+        if (!matchesProject || !pid) {
+          return;
+        }
+
+        // Direct in-memory patches for known events to avoid refetching all 6 endpoints.
+        if (type === 'message.created') {
+          if (ev.projectId === pid && isMessageForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === incoming.id)) {
+                return prev;
+              }
+              return sortMessagesByCreatedAt([...prev, incoming]);
+            });
+            return;
           }
-          if (type.includes('task')) {
-            pending.add('tasks');
-            matched = true;
+          pending.add('messages');
+          schedule();
+          return;
+        }
+
+        if (type === 'run.created' || type === 'run.updated') {
+          if (ev.projectId === pid && isRunForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setRuns((prev) => sortRunsByStartedAtDesc(upsertById(prev, incoming, true)));
+            return;
           }
-          if (type.includes('approval')) {
-            pending.add('approvals');
-            matched = true;
+          pending.add('runs');
+          schedule();
+          return;
+        }
+
+        if (type === 'task.created' || type === 'task.updated') {
+          if (ev.projectId === pid && isTaskForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setTasks((prev) => {
+              const existing = prev.find((t) => t.id === incoming.id);
+              const merged =
+                existing && existing.sessions !== undefined && incoming.sessions === undefined
+                  ? { ...incoming, sessions: existing.sessions }
+                  : incoming;
+              return upsertById(prev, merged, type === 'task.created');
+            });
+            if (type === 'task.created') {
+              setActiveTaskId((prev) => prev ?? incoming.id);
+            }
+            return;
           }
-          if (type.includes('message') || type.includes('board')) {
-            pending.add('messages');
-            matched = true;
+          pending.add('tasks');
+          schedule();
+          return;
+        }
+
+        if (type === 'task.deleted') {
+          const deletedId = extractDeletedId(ev.payload, 'taskId');
+          if (deletedId) {
+            const nextTasks = tasksRef.current.filter((t) => t.id !== deletedId);
+            setTasks((prev) => prev.filter((t) => t.id !== deletedId));
+            setActiveTaskId((current) => {
+              if (current !== deletedId) return current;
+              const firstOpen = nextTasks.find((t) => t.status === 'open');
+              return firstOpen?.id ?? nextTasks[0]?.id ?? null;
+            });
+            return;
           }
-          if (type.includes('memor')) {
-            pending.add('memories');
-            matched = true;
+          pending.add('tasks');
+          schedule();
+          return;
+        }
+
+        if (type === 'agent.created' || type === 'agent.updated') {
+          if (ev.projectId === pid && isAgentForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setAgents((prev) => upsertById(prev, incoming));
+            return;
           }
-          if (type.includes('run')) {
-            pending.add('runs');
-            pending.add('agents');
-            pending.add('tasks');
-            matched = true;
+          pending.add('agents');
+          schedule();
+          return;
+        }
+
+        if (type === 'agent.deleted') {
+          const deletedId = extractDeletedId(ev.payload, 'agentId');
+          if (deletedId) {
+            setAgents((prev) => prev.filter((a) => a.id !== deletedId));
+            return;
           }
-          if (!matched && !type.includes('project') && !type.includes('health')) {
-            pending.add('agents');
-            pending.add('tasks');
-            pending.add('approvals');
-            pending.add('messages');
-            pending.add('memories');
-            pending.add('runs');
+          pending.add('agents');
+          schedule();
+          return;
+        }
+
+        if (type === 'approval.created' || type === 'approval.updated') {
+          if (ev.projectId === pid && isApprovalForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setApprovals((prev) => upsertById(prev, incoming, type === 'approval.created'));
+            return;
           }
+          pending.add('approvals');
+          schedule();
+          return;
+        }
+
+        // Fallback coalesced refetch for other events (e.g. memory.* or unknown types).
+        let matched = false;
+        if (type.includes('agent')) {
+          pending.add('agents');
+          matched = true;
+        }
+        if (type.includes('task')) {
+          pending.add('tasks');
+          matched = true;
+        }
+        if (type.includes('approval')) {
+          pending.add('approvals');
+          matched = true;
+        }
+        if (type.includes('message') || type.includes('board')) {
+          pending.add('messages');
+          matched = true;
+        }
+        if (type.includes('memor')) {
+          pending.add('memories');
+          matched = true;
+        }
+        if (type.includes('run')) {
+          pending.add('runs');
+          matched = true;
+        }
+        if (!matched) {
+          pending.add('agents');
+          pending.add('tasks');
+          pending.add('approvals');
+          pending.add('messages');
+          pending.add('memories');
+          pending.add('runs');
         }
 
         if (pending.size > 0) {
@@ -749,14 +1072,61 @@ export function App() {
     [refreshRuns, refreshAgents, reportError]
   );
 
+  // Prepared handlers & streaming state for post-merge integration with Board/Runs/Agents:
+  // - streamingTextByRunId, activityLogByRunId
+  // - handleRetryRun, handleDecideApprovalInline
+  const handleRetryRun = useCallback(
+    async (runId: string) => {
+      const pid = activeProjectIdRef.current;
+      try {
+        const retried = await retryRun(runId);
+        if (pid && activeProjectIdRef.current === pid) {
+          setRuns((prev) => sortRunsByStartedAtDesc(upsertById(prev, retried, true)));
+        }
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleDecideApprovalInline = useCallback(
+    async (approvalId: string, decision: 'approved' | 'rejected', note?: string) => {
+      const pid = activeProjectIdRef.current;
+      try {
+        const result = await decideApproval(approvalId, {
+          decision,
+          note: note?.trim() || undefined,
+        });
+        if (pid && activeProjectIdRef.current === pid) {
+          setApprovals((prev) => upsertById(prev, result.approval));
+          setMessages((prev) =>
+            prev.some((m) => m.id === result.message.id)
+              ? prev
+              : sortMessagesByCreatedAt([...prev, result.message])
+          );
+          void refreshAgents(pid);
+          void refreshRuns(pid);
+        }
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [refreshAgents, refreshRuns, reportError]
+  );
+  void streamingTextByRunId;
+  void activityLogByRunId;
+  void handleRetryRun;
+  void handleDecideApprovalInline;
+
   const runningAgentsCount = useMemo(
     () => agents.filter((a) => a.status === 'running').length,
     [agents]
   );
 
-  // Lightweight fallback polling while agents are running or SSE is disconnected.
+  // Fallback polling strictly when SSE is disconnected.
   useEffect(() => {
-    if (!activeProjectId || (runningAgentsCount === 0 && sseConnected)) {
+    if (!activeProjectId || sseConnected) {
       return;
     }
     const intervalId = window.setInterval(() => {
@@ -770,7 +1140,6 @@ export function App() {
     return () => window.clearInterval(intervalId);
   }, [
     activeProjectId,
-    runningAgentsCount,
     sseConnected,
     refreshMessages,
     refreshRuns,
@@ -980,15 +1349,29 @@ export function App() {
   const openNewTaskModal = () => {
     setTaskTitle('');
     setTaskDesc('');
+    setTaskInitialPrompt('');
     setTaskCreateWorktree(false);
     setShowNewTaskModal(true);
   };
 
-  const closeNewTaskModal = () => {
+  const closeNewTaskModal = useCallback(() => {
     setShowNewTaskModal(false);
     setTaskTitle('');
     setTaskDesc('');
+    setTaskInitialPrompt('');
     setTaskCreateWorktree(false);
+  }, []);
+
+  const handleInsertTaskPromptMention = (agentName: string) => {
+    const tag = `@${agentName}`;
+    const escaped = agentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    setTaskInitialPrompt((prev) => {
+      const trimmedEnd = prev.trimEnd();
+      if (!trimmedEnd) return `${tag} `;
+      if (new RegExp(`(^|\\s)@${escaped}\\b`, 'i').test(trimmedEnd)) return prev;
+      return `${tag} ${prev.trimStart()}`;
+    });
+    window.setTimeout(() => taskInitialPromptRef.current?.focus(), 0);
   };
 
   const handleCreateTask = async (e: FormEvent) => {
@@ -997,9 +1380,12 @@ export function App() {
     const title = taskTitle.trim();
     if (!title || creatingTask) return;
 
+    const initialPrompt = taskInitialPrompt.trim();
+    const projectId = activeProject.id;
+
     setCreatingTask(true);
     try {
-      const created = await createTask(activeProject.id, {
+      const created = await createTask(projectId, {
         title,
         description: taskDesc.trim() || undefined,
         createWorktree: taskCreateWorktree,
@@ -1009,12 +1395,277 @@ export function App() {
       setMainMode('task');
       setTaskTab('chat');
       closeNewTaskModal();
+
+      if (initialPrompt) {
+        try {
+          const posted = await postMessage(projectId, {
+            task_id: created.id,
+            channel: 'user',
+            body: initialPrompt,
+          });
+          if (activeProjectIdRef.current === projectId) {
+            setMessages((prev) =>
+              prev.some((m) => m.id === posted.id)
+                ? prev
+                : sortMessagesByCreatedAt([...prev, posted])
+            );
+          }
+        } catch (promptErr) {
+          reportError(promptErr);
+        }
+      }
     } catch (err) {
       reportError(err);
     } finally {
       setCreatingTask(false);
     }
   };
+
+  const handleStartRenameTask = () => {
+    if (!activeTask) return;
+    setDraftTaskTitle(activeTask.title);
+    setEditingTaskTitle(true);
+    window.setTimeout(() => {
+      taskTitleInputRef.current?.focus();
+      taskTitleInputRef.current?.select();
+    }, 0);
+  };
+
+  const handleCancelRenameTask = () => {
+    setEditingTaskTitle(false);
+    setDraftTaskTitle('');
+  };
+
+  const handleSaveRenameTask = async () => {
+    if (!activeTask || savingTaskTitle) return;
+    const nextTitle = draftTaskTitle.trim();
+    if (!nextTitle || nextTitle === activeTask.title) {
+      handleCancelRenameTask();
+      return;
+    }
+
+    setSavingTaskTitle(true);
+    try {
+      const updated = await updateTask(activeTask.id, { title: nextTitle });
+      setTasks((prev) => {
+        const existing = prev.find((t) => t.id === updated.id);
+        const merged =
+          existing && existing.sessions !== undefined && updated.sessions === undefined
+            ? { ...updated, sessions: existing.sessions }
+            : updated;
+        return upsertById(prev, merged);
+      });
+      setEditingTaskTitle(false);
+      setDraftTaskTitle('');
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingTaskTitle(false);
+    }
+  };
+
+  const handleReopenActiveTask = async () => {
+    if (!activeTask || activeTask.status !== 'done' || reopeningTask) return;
+    setReopeningTask(true);
+    try {
+      const updated = await updateTask(activeTask.id, { status: 'open' });
+      setTasks((prev) => {
+        const existing = prev.find((t) => t.id === updated.id);
+        const merged =
+          existing && existing.sessions !== undefined && updated.sessions === undefined
+            ? { ...updated, sessions: existing.sessions }
+            : updated;
+        return upsertById(prev, merged);
+      });
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setReopeningTask(false);
+    }
+  };
+
+  const handleToggleOffboardPanel = () => {
+    if (showOffboardPanel) {
+      setShowOffboardPanel(false);
+      setOffboardSummary('');
+      return;
+    }
+    const latestAgentMsg = [...taskMessages]
+      .reverse()
+      .find((m) => m.author_type === 'agent' && m.body.trim().length > 0);
+    setOffboardSummary(
+      latestAgentMsg ? truncateCleanly(latestAgentMsg.body, OFFBOARD_SUMMARY_MAX_LEN) : ''
+    );
+    setShowOffboardPanel(true);
+  };
+
+  const handleCopyWorktreePath = async (worktreePath: string) => {
+    const ok = await copyTextToClipboard(worktreePath);
+    if (!ok) {
+      reportError('Could not copy worktree path to clipboard.');
+      return;
+    }
+    setCopiedWorktreePath(true);
+    if (copiedWorktreeTimerRef.current !== null) {
+      window.clearTimeout(copiedWorktreeTimerRef.current);
+    }
+    copiedWorktreeTimerRef.current = window.setTimeout(() => {
+      setCopiedWorktreePath(false);
+      copiedWorktreeTimerRef.current = null;
+    }, 1500);
+  };
+
+  const loadGitStatus = useCallback(async (taskId: string) => {
+    const reqId = ++gitStatusReqIdRef.current;
+    setGitStatusLoading(true);
+    setGitStatusError(null);
+    try {
+      const status = await getTaskGitStatus(taskId);
+      if (gitStatusReqIdRef.current !== reqId) return;
+      setGitStatus(status);
+    } catch (err) {
+      if (gitStatusReqIdRef.current !== reqId) return;
+      setGitStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (gitStatusReqIdRef.current === reqId) {
+        setGitStatusLoading(false);
+      }
+    }
+  }, []);
+
+  const handleToggleGitChanges = () => {
+    if (!activeTask) return;
+    if (showGitChanges) {
+      setShowGitChanges(false);
+      return;
+    }
+    setShowGitChanges(true);
+    void loadGitStatus(activeTask.id);
+  };
+
+  // Quick Switcher items (all projects + current project's task rooms)
+  const quickSwitcherItems = useMemo(() => {
+    const q = quickSwitcherQuery.trim().toLowerCase();
+    const items: Array<
+      | { kind: 'project'; id: string; label: string; subtitle: string; active: boolean }
+      | {
+          kind: 'task';
+          id: string;
+          label: string;
+          subtitle: string;
+          status: Task['status'];
+          active: boolean;
+        }
+    > = [];
+
+    for (const p of projects) {
+      if (!q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) {
+        items.push({
+          kind: 'project',
+          id: p.id,
+          label: p.name,
+          subtitle: p.path,
+          active: p.id === activeProjectId,
+        });
+      }
+    }
+
+    if (activeProject) {
+      for (const t of tasks) {
+        if (
+          !q ||
+          t.title.toLowerCase().includes(q) ||
+          (t.branch_name && t.branch_name.toLowerCase().includes(q))
+        ) {
+          items.push({
+            kind: 'task',
+            id: t.id,
+            label: t.title,
+            subtitle: `${activeProject.name} · ${t.branch_name ?? t.status}`,
+            status: t.status,
+            active: mainMode === 'task' && t.id === activeTaskId,
+          });
+        }
+      }
+    }
+
+    return items;
+  }, [quickSwitcherQuery, projects, activeProject, activeProjectId, tasks, mainMode, activeTaskId]);
+
+  useEffect(() => {
+    setQuickSwitcherIndex(0);
+  }, [quickSwitcherQuery, showQuickSwitcher]);
+
+  const openQuickSwitcher = useCallback(() => {
+    setQuickSwitcherQuery('');
+    setQuickSwitcherIndex(0);
+    setShowQuickSwitcher(true);
+    window.setTimeout(() => quickSwitcherInputRef.current?.focus(), 0);
+  }, []);
+
+  const closeQuickSwitcher = useCallback(() => {
+    setShowQuickSwitcher(false);
+    setQuickSwitcherQuery('');
+    setQuickSwitcherIndex(0);
+  }, []);
+
+  const selectQuickSwitcherItem = useCallback(
+    (item: (typeof quickSwitcherItems)[number]) => {
+      if (item.kind === 'project') {
+        setActiveProjectId(item.id);
+      } else {
+        setActiveTaskId(item.id);
+        setMainMode('task');
+      }
+      closeQuickSwitcher();
+    },
+    [closeQuickSwitcher]
+  );
+
+  // Global keyboard shortcuts: Cmd/Ctrl+K opens Quick Switcher, Escape closes modals/popovers.
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (showQuickSwitcher) {
+          closeQuickSwitcher();
+        } else {
+          openQuickSwitcher();
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (showQuickSwitcher) {
+          e.preventDefault();
+          closeQuickSwitcher();
+        } else if (showNewTaskModal && !creatingTask) {
+          e.preventDefault();
+          closeNewTaskModal();
+        } else if (showAddProject && !creatingProject) {
+          e.preventDefault();
+          closeAddProjectModal();
+        } else if (showGitChanges) {
+          e.preventDefault();
+          setShowGitChanges(false);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    showQuickSwitcher,
+    showNewTaskModal,
+    creatingTask,
+    showAddProject,
+    creatingProject,
+    showGitChanges,
+    openQuickSwitcher,
+    closeQuickSwitcher,
+    closeNewTaskModal,
+    closeAddProjectModal,
+  ]);
 
   const handleCompleteActiveTask = async () => {
     if (!activeProject || !activeTask || completingTask) return;
@@ -1094,6 +1745,16 @@ export function App() {
               <div className="brand-subtitle">Multi-agent control room</div>
             </div>
           </div>
+          <button
+            type="button"
+            className="sidebar-quick-open-btn"
+            onClick={openQuickSwitcher}
+            title="Quick switcher (Cmd/Ctrl+K)"
+            aria-label="Open quick switcher"
+          >
+            <Search size={12} />
+            <span>⌘K</span>
+          </button>
         </div>
 
         <div className="sidebar-scroll">
@@ -1456,7 +2117,74 @@ export function App() {
               <div className="task-room-header-top">
                 <div className="task-room-heading">
                   <div className="project-title-row">
-                    <h1 className="project-title">{activeTask.title}</h1>
+                    {editingTaskTitle ? (
+                      <form
+                        className="task-title-edit-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveRenameTask();
+                        }}
+                      >
+                        <input
+                          ref={taskTitleInputRef}
+                          type="text"
+                          className="input task-title-input"
+                          aria-label="Rename task"
+                          value={draftTaskTitle}
+                          disabled={savingTaskTitle}
+                          onChange={(e) => setDraftTaskTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleCancelRenameTask();
+                            }
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          className="btn-icon"
+                          title="Save title"
+                          aria-label="Save title"
+                          disabled={savingTaskTitle || !draftTaskTitle.trim()}
+                        >
+                          {savingTaskTitle ? (
+                            <Loader2 size={14} className="spin" />
+                          ) : (
+                            <Check size={14} />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-icon"
+                          title="Cancel rename"
+                          aria-label="Cancel rename"
+                          disabled={savingTaskTitle}
+                          onClick={handleCancelRenameTask}
+                        >
+                          <X size={14} />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="task-title-display">
+                        <h1
+                          className="project-title task-title-clickable"
+                          title="Click to rename task"
+                          onClick={handleStartRenameTask}
+                        >
+                          {activeTask.title}
+                        </h1>
+                        <button
+                          type="button"
+                          className="btn-icon task-title-edit-btn"
+                          title="Rename task"
+                          aria-label="Rename task"
+                          onClick={handleStartRenameTask}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                      </div>
+                    )}
                     <span
                       className={`badge ${
                         activeTask.status === 'done' ? 'badge-completed' : 'badge-info'
@@ -1472,11 +2200,111 @@ export function App() {
                       </span>
                     )}
                     {activeTask.worktree_path && (
-                      <span className="task-pill worktree" title={activeTask.worktree_path}>
+                      <button
+                        type="button"
+                        className={`task-pill worktree copyable${copiedWorktreePath ? ' copied' : ''}`}
+                        title={
+                          copiedWorktreePath
+                            ? 'Copied worktree path!'
+                            : `Click to copy worktree path: ${activeTask.worktree_path}`
+                        }
+                        onClick={() => void handleCopyWorktreePath(activeTask.worktree_path!)}
+                      >
                         <FolderGit2 size={11} />
-                        <span className="task-pill-truncate">{activeTask.worktree_path}</span>
-                      </span>
+                        <span className="task-pill-truncate">
+                          {copiedWorktreePath ? 'Copied path' : activeTask.worktree_path}
+                        </span>
+                        {copiedWorktreePath ? <Check size={10} /> : <Copy size={10} />}
+                      </button>
                     )}
+                    <div className="git-changes-wrap" ref={gitChangesRef}>
+                      <button
+                        type="button"
+                        className={`task-pill git-changes-btn${showGitChanges ? ' active' : ''}`}
+                        aria-expanded={showGitChanges}
+                        title="View git changes for this task"
+                        onClick={handleToggleGitChanges}
+                      >
+                        <GitCompare size={11} />
+                        Changes
+                      </button>
+                      {showGitChanges && (
+                        <div className="git-changes-popover" role="dialog" aria-label="Git changes">
+                          <div className="git-changes-header">
+                            <span className="git-changes-title">
+                              <GitBranch size={12} />
+                              {gitStatus?.branch ?? activeTask.branch_name ?? 'Git changes'}
+                            </span>
+                            <div className="git-changes-header-actions">
+                              <button
+                                type="button"
+                                className="btn-icon"
+                                title="Refresh git status"
+                                aria-label="Refresh git status"
+                                disabled={gitStatusLoading}
+                                onClick={() => void loadGitStatus(activeTask.id)}
+                              >
+                                <RefreshCw size={12} className={gitStatusLoading ? 'spin' : ''} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-icon"
+                                title="Close"
+                                aria-label="Close git changes"
+                                onClick={() => setShowGitChanges(false)}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="git-changes-body">
+                            {gitStatusLoading && !gitStatus ? (
+                              <div className="git-changes-empty">
+                                <Loader2 size={13} className="spin" />
+                                Loading git status...
+                              </div>
+                            ) : gitStatusError ? (
+                              <div className="git-changes-error" role="alert">
+                                <AlertCircle size={13} />
+                                <span>{gitStatusError}</span>
+                              </div>
+                            ) : !gitStatus || !gitStatus.isGitRepo ? (
+                              <div className="git-changes-empty">Not a git repository.</div>
+                            ) : gitStatus.changedFiles.length === 0 &&
+                              !gitStatus.diffStat.trim() ? (
+                              <div className="git-changes-empty">
+                                Working tree clean — no uncommitted changes.
+                              </div>
+                            ) : (
+                              <>
+                                {gitStatus.changedFiles.length > 0 && (
+                                  <ul className="git-changes-list">
+                                    {gitStatus.changedFiles.map((file, idx) => (
+                                      <li
+                                        key={`${file.status}:${file.path}:${idx}`}
+                                        className="git-changes-file"
+                                      >
+                                        <span
+                                          className={`git-file-status ${gitStatusClass(file.status)}`}
+                                        >
+                                          {file.status}
+                                        </span>
+                                        <span className="git-file-path" title={file.path}>
+                                          {file.path}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {gitStatus.diffStat.trim() && (
+                                  <pre className="git-changes-stat">{gitStatus.diffStat}</pre>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     {activeTaskPrUrl && (
                       <a
                         className="task-pill pr-link"
@@ -1506,15 +2334,29 @@ export function App() {
                 </div>
 
                 <div className="task-room-actions">
-                  {activeTask.status === 'open' && (
+                  {activeTask.status === 'open' ? (
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => setShowOffboardPanel((v) => !v)}
+                      onClick={handleToggleOffboardPanel}
                       disabled={completingTask || deletingTask}
                     >
                       <CheckCircle2 size={13} />
                       Complete & Offboard
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleReopenActiveTask()}
+                      disabled={reopeningTask || deletingTask}
+                    >
+                      {reopeningTask ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <RotateCcw size={13} />
+                      )}
+                      {reopeningTask ? 'Reopening...' : 'Reopen'}
                     </button>
                   )}
                   <button
@@ -2011,6 +2853,42 @@ export function App() {
                 />
               </div>
               <div className="field">
+                <label className="field-label" htmlFor="new-task-prompt">
+                  Initial prompt <span className="field-hint">(optional)</span>
+                </label>
+                {agents.length > 0 && (
+                  <div className="new-task-agent-chips">
+                    {agents.map((agent) => (
+                      <button
+                        key={agent.id}
+                        type="button"
+                        className="mention-chip-btn"
+                        disabled={agent.status === 'paused'}
+                        title={
+                          agent.status === 'paused'
+                            ? `@${agent.name} is paused`
+                            : `Tag @${agent.name} in initial prompt`
+                        }
+                        onClick={() => handleInsertTaskPromptMention(agent.name)}
+                      >
+                        @{agent.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <textarea
+                  ref={taskInitialPromptRef}
+                  id="new-task-prompt"
+                  className="textarea new-task-prompt-textarea"
+                  placeholder="e.g. @builder Implement retry backoff with tests..."
+                  value={taskInitialPrompt}
+                  onChange={(e) => setTaskInitialPrompt(e.target.value)}
+                />
+                <span className="field-hint">
+                  Posted straight to the new task&apos;s Chat after creation.
+                </span>
+              </div>
+              <div className="field">
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
@@ -2043,6 +2921,106 @@ export function App() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Quick Switcher Modal (Cmd/Ctrl+K) */}
+      {showQuickSwitcher && (
+        <div
+          className="modal-backdrop quick-switcher-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick switcher"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              closeQuickSwitcher();
+            }
+          }}
+        >
+          <div className="modal-card quick-switcher-card">
+            <div className="quick-switcher-input-wrap">
+              <Search size={15} className="quick-switcher-search-icon" />
+              <input
+                ref={quickSwitcherInputRef}
+                type="text"
+                className="quick-switcher-input"
+                placeholder="Jump to a project or task room..."
+                aria-label="Search projects and task rooms"
+                value={quickSwitcherQuery}
+                onChange={(e) => setQuickSwitcherQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((idx) =>
+                      quickSwitcherItems.length === 0 ? 0 : (idx + 1) % quickSwitcherItems.length
+                    );
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((idx) =>
+                      quickSwitcherItems.length === 0
+                        ? 0
+                        : (idx - 1 + quickSwitcherItems.length) % quickSwitcherItems.length
+                    );
+                  } else if (e.key === 'Enter') {
+                    const target = quickSwitcherItems[quickSwitcherIndex];
+                    if (target) {
+                      e.preventDefault();
+                      selectQuickSwitcherItem(target);
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Close quick switcher"
+                onClick={closeQuickSwitcher}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="quick-switcher-list" role="listbox">
+              {quickSwitcherItems.length === 0 ? (
+                <div className="quick-switcher-empty">No matching projects or task rooms.</div>
+              ) : (
+                quickSwitcherItems.map((item, idx) => (
+                  <button
+                    key={`${item.kind}:${item.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === quickSwitcherIndex}
+                    className={`quick-switcher-item${idx === quickSwitcherIndex ? ' highlighted' : ''}${
+                      item.active ? ' current' : ''
+                    }`}
+                    onMouseEnter={() => setQuickSwitcherIndex(idx)}
+                    onClick={() => selectQuickSwitcherItem(item)}
+                  >
+                    <span className="quick-switcher-item-icon">
+                      {item.kind === 'project' ? (
+                        <Folder size={14} />
+                      ) : item.status === 'done' ? (
+                        <CheckCircle2 size={14} />
+                      ) : (
+                        <ListTodo size={14} />
+                      )}
+                    </span>
+                    <span className="quick-switcher-item-text">
+                      <span className="quick-switcher-item-label">{item.label}</span>
+                      <span className="quick-switcher-item-subtitle">{item.subtitle}</span>
+                    </span>
+                    <span className="quick-switcher-item-kind">
+                      {item.kind === 'project' ? 'Project' : item.status === 'done' ? 'Done' : 'Task'}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="quick-switcher-footer">
+              <span>↑↓ Navigate</span>
+              <span>↵ Open</span>
+              <span>Esc Close</span>
+            </div>
+          </div>
         </div>
       )}
     </div>
