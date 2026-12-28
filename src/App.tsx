@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
   ArrowUp,
   Bell,
   BellOff,
@@ -34,15 +37,18 @@ import {
   Search,
   Terminal,
   Trash2,
+  Workflow as WorkflowIcon,
   X,
 } from 'lucide-react';
 import {
+  attachTaskWorkflow,
   browseFolders,
   cancelRun,
   completeTask,
   createAgent,
   createProject,
   createTask,
+  createWorkflow,
   decideApproval,
   deleteProject,
   deleteTask,
@@ -55,6 +61,7 @@ import {
   listProjects,
   listRuns,
   listTasks,
+  listWorkflows,
   pickFolder,
   postMessage,
   resetTaskSession,
@@ -72,6 +79,10 @@ import {
   type SseEvent,
   type Task,
   type TaskGitStatus,
+  type TaskWorkflow,
+  type TaskWorkflowStatus,
+  type Workflow,
+  type WorkflowStepGate,
 } from './api';
 import { Agents } from './Agents';
 import { AGENT_TEMPLATES } from './agentTemplates';
@@ -80,14 +91,71 @@ import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { MemoryView } from './Memory';
 import { Runs } from './Runs';
+import { Workflows } from './Workflows';
+import { WorkflowStepper } from './WorkflowStepper';
+import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
 
-type MainMode = 'task' | 'agents' | 'memory';
+type MainMode = 'task' | 'agents' | 'memory' | 'workflows';
 type TaskTabKey = 'chat' | 'agent-chat' | 'inbox' | 'runs';
+type NewTaskWorkflowMode = 'none' | 'saved' | 'custom';
+
+interface DraftWorkflowStep {
+  id: string;
+  agent: string;
+  instruction: string;
+  gate: WorkflowStepGate;
+}
 
 const ACTIVE_PROJECT_STORAGE_KEY = 'owlery.activeProjectId';
 const NOTIFICATIONS_STORAGE_KEY = 'owlery.notificationsEnabled';
 const ACTIVITY_LOG_LIMIT = 30;
 const OFFBOARD_SUMMARY_MAX_LEN = 500;
+
+let draftStepCounter = 0;
+function makeDraftStep(
+  agent = '',
+  gate: WorkflowStepGate = 'auto',
+  instruction = ''
+): DraftWorkflowStep {
+  draftStepCounter += 1;
+  return { id: `draft-step-${draftStepCounter}`, agent, gate, instruction };
+}
+
+function mergeTaskUpdate(existing: Task | undefined, incoming: Task): Task {
+  if (!existing) return incoming;
+  let merged = incoming;
+  if (existing.sessions !== undefined && merged.sessions === undefined) {
+    merged = { ...merged, sessions: existing.sessions };
+  }
+  if (existing.workflow !== undefined && merged.workflow === undefined) {
+    merged = { ...merged, workflow: existing.workflow };
+  }
+  return merged;
+}
+
+function workflowDotColor(status: TaskWorkflowStatus): string | null {
+  switch (status) {
+    case 'running':
+      return 'var(--info)';
+    case 'waiting_approval':
+    case 'waiting_lead':
+      return 'var(--accent)';
+    case 'paused':
+      return 'var(--warning)';
+    case 'failed':
+      return 'var(--danger)';
+    case 'idle':
+      return 'var(--text-muted)';
+    case 'completed':
+    case 'cancelled':
+    default:
+      return null;
+  }
+}
+
+function workflowStatusLabel(status: TaskWorkflowStatus): string {
+  return status.replace(/_/g, ' ');
+}
 
 function truncateCleanly(text: string, maxLen: number): string {
   const trimmed = text.trim();
@@ -212,6 +280,7 @@ export function App() {
 
   const [agents, setAgents] = useState<Agent[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
@@ -249,8 +318,18 @@ export function App() {
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
+  const [showTaskScope, setShowTaskScope] = useState(false);
+  const [taskScope, setTaskScope] = useState('');
   const [taskInitialPrompt, setTaskInitialPrompt] = useState('');
   const [taskCreateWorktree, setTaskCreateWorktree] = useState(false);
+  const [taskWorkflowMode, setTaskWorkflowMode] = useState<NewTaskWorkflowMode>('none');
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
+  const [customWfSteps, setCustomWfSteps] = useState<DraftWorkflowStep[]>([]);
+  const [customWfLeadAgent, setCustomWfLeadAgent] = useState('');
+  const [customWfMaxLoops, setCustomWfMaxLoops] = useState('2');
+  const [customWfMaxCost, setCustomWfMaxCost] = useState('');
+  const [customWfSaveAsTemplate, setCustomWfSaveAsTemplate] = useState(false);
+  const [customWfName, setCustomWfName] = useState('');
   const [creatingTask, setCreatingTask] = useState(false);
 
   // Task header rename / reopen / worktree / git changes state
@@ -288,6 +367,8 @@ export function App() {
   const prevSseConnectedRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeTaskIdRef = useRef<string | null>(activeTaskId);
+  activeTaskIdRef.current = activeTaskId;
   const notificationsEnabledRef = useRef(notificationsEnabled);
   notificationsEnabledRef.current = notificationsEnabled;
   const agentsRef = useRef(agents);
@@ -430,18 +511,41 @@ export function App() {
     [reportError]
   );
 
+  const refreshWorkflows = useCallback(
+    async (projectId: string) => {
+      try {
+        const list = await listWorkflows(projectId);
+        if (activeProjectIdRef.current === projectId) {
+          setWorkflows(list);
+        }
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
   const refreshActiveProjectData = useCallback(
     async (projectId: string) => {
       await Promise.all([
         refreshAgents(projectId),
         refreshTasks(projectId),
+        refreshWorkflows(projectId),
         refreshApprovals(projectId),
         refreshMessages(projectId),
         refreshMemories(projectId),
         refreshRuns(projectId),
       ]);
     },
-    [refreshAgents, refreshTasks, refreshApprovals, refreshMessages, refreshMemories, refreshRuns]
+    [
+      refreshAgents,
+      refreshTasks,
+      refreshWorkflows,
+      refreshApprovals,
+      refreshMessages,
+      refreshMemories,
+      refreshRuns,
+    ]
   );
 
   useEffect(() => {
@@ -463,6 +567,7 @@ export function App() {
 
     setAgents([]);
     setTasks([]);
+    setWorkflows([]);
     setActiveTaskId(null);
     setApprovals([]);
     setMessages([]);
@@ -523,7 +628,15 @@ export function App() {
   // Subscribe to SSE updates, patch state directly from payloads, and coalesce fallback refetches.
   useEffect(() => {
     const pending = new Set<
-      'projects' | 'agents' | 'tasks' | 'approvals' | 'messages' | 'memories' | 'runs' | 'health'
+      | 'projects'
+      | 'agents'
+      | 'tasks'
+      | 'workflows'
+      | 'approvals'
+      | 'messages'
+      | 'memories'
+      | 'runs'
+      | 'health'
     >();
     let timer: number | null = null;
 
@@ -542,6 +655,7 @@ export function App() {
       if (pid) {
         if (items.has('agents')) void refreshAgents(pid);
         if (items.has('tasks')) void refreshTasks(pid);
+        if (items.has('workflows')) void refreshWorkflows(pid);
         if (items.has('approvals')) void refreshApprovals(pid);
         if (items.has('messages')) void refreshMessages(pid);
         if (items.has('memories')) void refreshMemories(pid);
@@ -612,6 +726,30 @@ export function App() {
         typeof candidate.project_id === 'string' &&
         candidate.project_id === projectId &&
         typeof candidate.title === 'string' &&
+        typeof candidate.status === 'string'
+      );
+    };
+
+    const isWorkflowForProject = (payload: unknown, projectId: string): payload is Workflow => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<Workflow>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.project_id === 'string' &&
+        candidate.project_id === projectId &&
+        typeof candidate.name === 'string' &&
+        Array.isArray(candidate.steps)
+      );
+    };
+
+    const isTaskWorkflowObject = (payload: unknown, projectId: string): payload is TaskWorkflow => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<TaskWorkflow>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.task_id === 'string' &&
+        (candidate.project_id === undefined || candidate.project_id === projectId) &&
+        Array.isArray(candidate.steps) &&
         typeof candidate.status === 'string'
       );
     };
@@ -818,11 +956,7 @@ export function App() {
             const incoming = ev.payload;
             setTasks((prev) => {
               const existing = prev.find((t) => t.id === incoming.id);
-              const merged =
-                existing && existing.sessions !== undefined && incoming.sessions === undefined
-                  ? { ...incoming, sessions: existing.sessions }
-                  : incoming;
-              return upsertById(prev, merged, type === 'task.created');
+              return upsertById(prev, mergeTaskUpdate(existing, incoming), type === 'task.created');
             });
             if (type === 'task.created') {
               setActiveTaskId((prev) => prev ?? incoming.id);
@@ -830,6 +964,61 @@ export function App() {
             return;
           }
           pending.add('tasks');
+          schedule();
+          return;
+        }
+
+        if (type === 'task_workflow.updated') {
+          if (ev.payload && typeof ev.payload === 'object') {
+            if (isTaskWorkflowObject(ev.payload, pid)) {
+              const incomingWf = ev.payload;
+              setTasks((prev) =>
+                prev.map((t) => (t.id === incomingWf.task_id ? { ...t, workflow: incomingWf } : t))
+              );
+              return;
+            }
+            const candidate = ev.payload as { task_id?: unknown; workflow?: unknown };
+            if (typeof candidate.task_id === 'string') {
+              if (candidate.workflow === null) {
+                const targetTaskId = candidate.task_id;
+                setTasks((prev) =>
+                  prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: null } : t))
+                );
+                return;
+              }
+              if (isTaskWorkflowObject(candidate.workflow, pid)) {
+                const incomingWf = candidate.workflow;
+                const targetTaskId = candidate.task_id;
+                setTasks((prev) =>
+                  prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: incomingWf } : t))
+                );
+                return;
+              }
+            }
+          }
+          pending.add('tasks');
+          schedule();
+          return;
+        }
+
+        if (type === 'workflow.created' || type === 'workflow.updated') {
+          if (ev.projectId === pid && isWorkflowForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            setWorkflows((prev) => upsertById(prev, incoming));
+            return;
+          }
+          pending.add('workflows');
+          schedule();
+          return;
+        }
+
+        if (type === 'workflow.deleted') {
+          const deletedId = extractDeletedId(ev.payload, 'workflowId');
+          if (deletedId) {
+            setWorkflows((prev) => prev.filter((w) => w.id !== deletedId));
+            return;
+          }
+          pending.add('workflows');
           schedule();
           return;
         }
@@ -890,6 +1079,13 @@ export function App() {
           pending.add('agents');
           matched = true;
         }
+        if (type.includes('workflow')) {
+          pending.add('workflows');
+          if (type.includes('task_workflow')) {
+            pending.add('tasks');
+          }
+          matched = true;
+        }
         if (type.includes('task')) {
           pending.add('tasks');
           matched = true;
@@ -913,6 +1109,7 @@ export function App() {
         if (!matched) {
           pending.add('agents');
           pending.add('tasks');
+          pending.add('workflows');
           pending.add('approvals');
           pending.add('messages');
           pending.add('memories');
@@ -943,6 +1140,7 @@ export function App() {
     refreshActiveProjectData,
     refreshAgents,
     refreshTasks,
+    refreshWorkflows,
     refreshApprovals,
     refreshHealth,
     refreshMemories,
@@ -1129,6 +1327,7 @@ export function App() {
       void refreshRuns(activeProjectId);
       void refreshAgents(activeProjectId);
       void refreshTasks(activeProjectId);
+      void refreshWorkflows(activeProjectId);
       void refreshApprovals(activeProjectId);
     }, 2500);
     return () => window.clearInterval(intervalId);
@@ -1139,6 +1338,7 @@ export function App() {
     refreshRuns,
     refreshAgents,
     refreshTasks,
+    refreshWorkflows,
     refreshApprovals,
   ]);
 
@@ -1317,6 +1517,22 @@ export function App() {
           void refreshAgents(created.id);
           reportError(starterErr);
         }
+        try {
+          for (const wfTpl of WORKFLOW_TEMPLATES) {
+            await createWorkflow(created.id, {
+              name: wfTpl.name,
+              description: wfTpl.description,
+              lead_agent: wfTpl.lead_agent,
+              max_loops: wfTpl.max_loops,
+              max_cost_usd: wfTpl.max_cost_usd,
+              steps: wfTpl.steps.map((s) => ({ ...s })),
+            });
+          }
+          void refreshWorkflows(created.id);
+        } catch (wfStarterErr) {
+          void refreshWorkflows(created.id);
+          reportError(wfStarterErr);
+        }
       }
     } catch (err) {
       reportError(err);
@@ -1340,11 +1556,25 @@ export function App() {
   };
 
   // Task actions
+  const resetNewTaskWorkflowFields = useCallback(() => {
+    setShowTaskScope(false);
+    setTaskScope('');
+    setTaskWorkflowMode('none');
+    setSelectedWorkflowId('');
+    setCustomWfSteps([]);
+    setCustomWfLeadAgent('');
+    setCustomWfMaxLoops('2');
+    setCustomWfMaxCost('');
+    setCustomWfSaveAsTemplate(false);
+    setCustomWfName('');
+  }, []);
+
   const openNewTaskModal = () => {
     setTaskTitle('');
     setTaskDesc('');
     setTaskInitialPrompt('');
     setTaskCreateWorktree(false);
+    resetNewTaskWorkflowFields();
     setShowNewTaskModal(true);
   };
 
@@ -1354,6 +1584,67 @@ export function App() {
     setTaskDesc('');
     setTaskInitialPrompt('');
     setTaskCreateWorktree(false);
+    resetNewTaskWorkflowFields();
+  }, [resetNewTaskWorkflowFields]);
+
+  const handleTaskWorkflowModeChange = (mode: NewTaskWorkflowMode) => {
+    setTaskWorkflowMode(mode);
+    if (mode === 'saved' && !selectedWorkflowId && workflows.length > 0) {
+      setSelectedWorkflowId(workflows[0].id);
+    }
+    if (mode === 'custom' && customWfSteps.length === 0) {
+      const defaultAgent = agents[0]?.name ?? '';
+      setCustomWfSteps([makeDraftStep(defaultAgent, 'auto', '')]);
+    }
+  };
+
+  const handleAddCustomStep = () => {
+    const defaultAgent = agents[0]?.name ?? '';
+    setCustomWfSteps((prev) => [...prev, makeDraftStep(defaultAgent, 'auto', '')]);
+  };
+
+  const handleRemoveCustomStep = (stepId: string) => {
+    setCustomWfSteps((prev) => prev.filter((s) => s.id !== stepId));
+  };
+
+  const handleMoveCustomStep = (idx: number, dir: -1 | 1) => {
+    setCustomWfSteps((prev) => {
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = prev.slice();
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
+
+  const handleUpdateCustomStep = (
+    stepId: string,
+    patch: Partial<Pick<DraftWorkflowStep, 'agent' | 'gate' | 'instruction'>>
+  ) => {
+    setCustomWfSteps((prev) =>
+      prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
+    );
+  };
+
+  const handleTaskUpdated = useCallback((updated: Task) => {
+    setTasks((prev) => {
+      const existing = prev.find((t) => t.id === updated.id);
+      return upsertById(prev, mergeTaskUpdate(existing, updated));
+    });
+  }, []);
+
+  const handleWorkflowUpdated = useCallback((wf: TaskWorkflow | null) => {
+    if (wf) {
+      setTasks((prev) =>
+        prev.map((t) => (t.id === wf.task_id ? { ...t, workflow: wf } : t))
+      );
+      return;
+    }
+    const tid = activeTaskIdRef.current;
+    if (tid) {
+      setTasks((prev) => prev.map((t) => (t.id === tid ? { ...t, workflow: null } : t)));
+    }
   }, []);
 
   const handleInsertTaskPromptMention = (agentName: string) => {
@@ -1395,7 +1686,44 @@ export function App() {
     const title = taskTitle.trim();
     if (!title || creatingTask) return;
 
-    const initialPrompt = taskInitialPrompt.trim();
+    const wfMode = taskWorkflowMode;
+    const chosenWorkflowId = selectedWorkflowId;
+    const trimmedPrompt = taskInitialPrompt.trim();
+    const trimmedScope = taskScope.trim();
+    const validCustomSteps = customWfSteps
+      .map((s) => ({
+        agent: s.agent.trim(),
+        gate: s.gate,
+        instruction: s.instruction.trim() || undefined,
+      }))
+      .filter((s) => s.agent.length > 0);
+    const parsedMaxLoops = Number.parseInt(customWfMaxLoops, 10);
+    const maxLoops = Number.isFinite(parsedMaxLoops) && parsedMaxLoops >= 0 ? parsedMaxLoops : 2;
+    const trimmedMaxCost = customWfMaxCost.trim();
+    const parsedMaxCost = trimmedMaxCost ? Number.parseFloat(trimmedMaxCost) : NaN;
+    const maxCostUsd =
+      trimmedMaxCost && Number.isFinite(parsedMaxCost) && parsedMaxCost >= 0
+        ? parsedMaxCost
+        : null;
+    const saveAsTemplate = customWfSaveAsTemplate;
+    const wfName = customWfName.trim() || `${title} workflow`;
+    const wfLeadAgent = customWfLeadAgent.trim() || null;
+
+    if (wfMode === 'saved' && !chosenWorkflowId) {
+      reportError('Please select a saved workflow or switch to None / Custom.');
+      return;
+    }
+    if (wfMode === 'custom') {
+      if (validCustomSteps.length === 0) {
+        reportError('Add at least one workflow step with an agent.');
+        return;
+      }
+      if (saveAsTemplate && !customWfName.trim()) {
+        reportError('Enter a name to save this workflow as a shared project workflow.');
+        return;
+      }
+    }
+
     const projectId = activeProject.id;
 
     setCreatingTask(true);
@@ -1403,6 +1731,7 @@ export function App() {
       const created = await createTask(projectId, {
         title,
         description: taskDesc.trim() || undefined,
+        scope: trimmedScope,
         createWorktree: taskCreateWorktree,
       });
       setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
@@ -1411,12 +1740,50 @@ export function App() {
       setTaskTab('chat');
       closeNewTaskModal();
 
-      if (initialPrompt) {
+      if (wfMode === 'saved') {
+        try {
+          const wf = await attachTaskWorkflow(created.id, {
+            workflow_id: chosenWorkflowId,
+            auto_start: true,
+            initial_prompt: trimmedPrompt || undefined,
+          });
+          if (activeProjectIdRef.current === projectId) {
+            setTasks((prev) =>
+              prev.map((t) => (t.id === created.id ? { ...t, workflow: wf } : t))
+            );
+          }
+        } catch (wfErr) {
+          reportError(wfErr);
+        }
+      } else if (wfMode === 'custom') {
+        try {
+          const wf = await attachTaskWorkflow(created.id, {
+            name: wfName,
+            lead_agent: wfLeadAgent,
+            max_loops: maxLoops,
+            max_cost_usd: maxCostUsd,
+            steps: validCustomSteps,
+            save_as_template: saveAsTemplate,
+            auto_start: true,
+            initial_prompt: trimmedPrompt || undefined,
+          });
+          if (activeProjectIdRef.current === projectId) {
+            setTasks((prev) =>
+              prev.map((t) => (t.id === created.id ? { ...t, workflow: wf } : t))
+            );
+            if (saveAsTemplate) {
+              void refreshWorkflows(projectId);
+            }
+          }
+        } catch (wfErr) {
+          reportError(wfErr);
+        }
+      } else if (trimmedPrompt) {
         try {
           const posted = await postMessage(projectId, {
             task_id: created.id,
             channel: 'user',
-            body: initialPrompt,
+            body: trimmedPrompt,
           });
           if (activeProjectIdRef.current === projectId) {
             setMessages((prev) =>
@@ -1464,11 +1831,7 @@ export function App() {
       const updated = await updateTask(activeTask.id, { title: nextTitle });
       setTasks((prev) => {
         const existing = prev.find((t) => t.id === updated.id);
-        const merged =
-          existing && existing.sessions !== undefined && updated.sessions === undefined
-            ? { ...updated, sessions: existing.sessions }
-            : updated;
-        return upsertById(prev, merged);
+        return upsertById(prev, mergeTaskUpdate(existing, updated));
       });
       setEditingTaskTitle(false);
       setDraftTaskTitle('');
@@ -1486,11 +1849,7 @@ export function App() {
       const updated = await updateTask(activeTask.id, { status: 'open' });
       setTasks((prev) => {
         const existing = prev.find((t) => t.id === updated.id);
-        const merged =
-          existing && existing.sessions !== undefined && updated.sessions === undefined
-            ? { ...updated, sessions: existing.sessions }
-            : updated;
-        return upsertById(prev, merged);
+        return upsertById(prev, mergeTaskUpdate(existing, updated));
       });
     } catch (err) {
       reportError(err);
@@ -1747,6 +2106,34 @@ export function App() {
     activeTask?.pr_url && isSafeHttpUrl(activeTask.pr_url) ? activeTask.pr_url : null;
   const activeTaskSessions = activeTask?.sessions ?? [];
 
+  const selectedSavedWorkflow = useMemo(
+    () => workflows.find((w) => w.id === selectedWorkflowId) ?? null,
+    [workflows, selectedWorkflowId]
+  );
+
+  const selectedSavedWorkflowMissingAgents = useMemo(() => {
+    if (!selectedSavedWorkflow) return [];
+    return findMissingWorkflowAgents(
+      selectedSavedWorkflow.steps,
+      selectedSavedWorkflow.lead_agent,
+      agents
+    );
+  }, [selectedSavedWorkflow, agents]);
+
+  const customWorkflowValidStepCount = useMemo(
+    () => customWfSteps.filter((s) => s.agent.trim().length > 0).length,
+    [customWfSteps]
+  );
+
+  const canSubmitNewTask =
+    Boolean(taskTitle.trim()) &&
+    !creatingTask &&
+    (taskWorkflowMode === 'none' ||
+      (taskWorkflowMode === 'saved' && Boolean(selectedSavedWorkflow)) ||
+      (taskWorkflowMode === 'custom' &&
+        customWorkflowValidStepCount > 0 &&
+        (!customWfSaveAsTemplate || Boolean(customWfName.trim()))));
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1857,6 +2244,7 @@ export function App() {
                       const isSelected = mainMode === 'task' && activeTaskId === task.id;
                       const isRunning = activeRunsByTaskId.has(task.id);
                       const pendingCount = pendingApprovalsByTaskId.get(task.id) ?? 0;
+                      const wfDot = task.workflow ? workflowDotColor(task.workflow.status) : null;
                       return (
                         <button
                           key={task.id}
@@ -1879,6 +2267,21 @@ export function App() {
                             />
                           )}
                           <span className="sidebar-task-title">{task.title}</span>
+                          {wfDot && task.workflow && (
+                            <span
+                              title={`Workflow: ${task.workflow.name} (${workflowStatusLabel(
+                                task.workflow.status
+                              )})`}
+                              aria-label={`Workflow ${workflowStatusLabel(task.workflow.status)}`}
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: '9999px',
+                                background: wfDot,
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           {pendingCount > 0 && (
                             <span
                               className="tab-count alert sidebar-task-badge"
@@ -1950,6 +2353,15 @@ export function App() {
                     <span>Agents</span>
                     <span className="tab-count push-right">{agents.length}</span>
                     {runningAgentsCount > 0 && <span className="tab-live-dot" title="Agent running" />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'workflows' ? ' active' : ''}`}
+                    onClick={() => setMainMode('workflows')}
+                  >
+                    <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Workflows</span>
+                    <span className="tab-count push-right">{workflows.length}</span>
                   </button>
                   <button
                     type="button"
@@ -2103,6 +2515,34 @@ export function App() {
                   void refreshAgents(activeProject.id);
                   void refreshRuns(activeProject.id);
                 }}
+                onError={reportError}
+              />
+            </div>
+          </>
+        ) : mainMode === 'workflows' ? (
+          <>
+            <header className="project-header">
+              <div className="project-header-top">
+                <div>
+                  <div className="header-breadcrumb">{activeProject.name}</div>
+                  <div className="project-title-row">
+                    <h1 className="project-title">Workflows</h1>
+                    <span className="project-path" title={activeProject.path}>
+                      {activeProject.path}
+                    </span>
+                  </div>
+                  <p className="project-desc">
+                    Reusable multi-agent pipelines shared across task rooms in this project.
+                  </p>
+                </div>
+              </div>
+            </header>
+            <div className="view-container">
+              <Workflows
+                projectId={activeProject.id}
+                workflows={workflows}
+                agents={agents}
+                onRefresh={() => void refreshWorkflows(activeProject.id)}
                 onError={reportError}
               />
             </div>
@@ -2501,6 +2941,21 @@ export function App() {
                 </div>
               )}
 
+              <WorkflowStepper
+                task={activeTask}
+                agents={agents}
+                workflows={workflows}
+                onTaskUpdated={handleTaskUpdated}
+                onWorkflowUpdated={handleWorkflowUpdated}
+                onRefresh={() => {
+                  void refreshTasks(activeProject.id);
+                  void refreshWorkflows(activeProject.id);
+                  void refreshApprovals(activeProject.id);
+                  void refreshRuns(activeProject.id);
+                }}
+                onError={reportError}
+              />
+
               <nav className="tabs-bar" aria-label="Task room sections">
                 <button
                   type="button"
@@ -2876,7 +3331,10 @@ export function App() {
             }
           }}
         >
-          <form className="modal-card" onSubmit={(e) => void handleCreateTask(e)}>
+          <form
+            className={`modal-card${taskWorkflowMode === 'custom' ? ' wide' : ''}`}
+            onSubmit={(e) => void handleCreateTask(e)}
+          >
             <div className="modal-header">
               <h2 className="modal-title" id="new-task-title">
                 New Task Room
@@ -2917,11 +3375,362 @@ export function App() {
                   onChange={(e) => setTaskDesc(e.target.value)}
                 />
               </div>
+
+              {/* Collapsible Task Scope */}
+              <div className="field">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ alignSelf: 'flex-start', paddingLeft: 4 }}
+                  aria-expanded={showTaskScope}
+                  onClick={() => setShowTaskScope((v) => !v)}
+                >
+                  {showTaskScope ? (
+                    <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  ) : (
+                    <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  )}
+                  Task Scope (optional)
+                  {taskScope.trim() && !showTaskScope && (
+                    <span className="badge badge-info" style={{ marginLeft: 6 }}>
+                      Set
+                    </span>
+                  )}
+                </button>
+                {showTaskScope && (
+                  <>
+                    <textarea
+                      id="new-task-scope"
+                      className="textarea"
+                      placeholder="Boundaries, target files, non-goals, or acceptance constraints injected into every agent prompt..."
+                      value={taskScope}
+                      onChange={(e) => setTaskScope(e.target.value)}
+                    />
+                    <span className="field-hint">
+                      Injected into agent prompts under &ldquo;Task Scope&rdquo; for this room.
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Workflow Selector */}
+              <div className="field">
+                <span className="field-label">
+                  Workflow <span className="field-hint">(optional)</span>
+                </span>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {(
+                    [
+                      ['none', 'None (Free-form)'],
+                      ['saved', 'Saved Workflow'],
+                      ['custom', 'Custom Row'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`btn btn-sm${taskWorkflowMode === mode ? ' btn-active-toggle' : ''}`}
+                      onClick={() => handleTaskWorkflowModeChange(mode)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {taskWorkflowMode === 'saved' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
+                    {workflows.length === 0 ? (
+                      <div className="field-hint">
+                        No saved workflows yet. Create one in the Workflows view or pick Custom Row.
+                      </div>
+                    ) : (
+                      <>
+                        <select
+                          aria-label="Select saved workflow"
+                          className="select"
+                          value={selectedWorkflowId}
+                          onChange={(e) => setSelectedWorkflowId(e.target.value)}
+                        >
+                          {workflows.map((wf) => (
+                            <option key={wf.id} value={wf.id}>
+                              {wf.name} ({wf.steps.length} step{wf.steps.length === 1 ? '' : 's'})
+                            </option>
+                          ))}
+                        </select>
+                        {selectedSavedWorkflow && (
+                          <div
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 'var(--radius-sm)',
+                              border: '1px solid var(--border)',
+                              background: 'var(--bg-surface-elevated)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                                gap: 6,
+                                fontSize: 'var(--text-sm)',
+                              }}
+                            >
+                              {selectedSavedWorkflow.steps.map((step, idx) => (
+                                <span
+                                  key={`${step.agent}-${idx}`}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                                >
+                                  <span className="mention-chip">
+                                    @{step.agent}
+                                    {step.gate !== 'auto' ? ` · ${step.gate}` : ''}
+                                  </span>
+                                  {idx < selectedSavedWorkflow.steps.length - 1 && (
+                                    <ArrowRight size={12} style={{ color: 'var(--text-muted)' }} />
+                                  )}
+                                </span>
+                              ))}
+                            </div>
+                            <div className="field-hint">
+                              {selectedSavedWorkflow.lead_agent
+                                ? `Lead: @${selectedSavedWorkflow.lead_agent}`
+                                : 'No lead agent'}
+                              {` · Max loops: ${selectedSavedWorkflow.max_loops}`}
+                              {selectedSavedWorkflow.max_cost_usd !== null
+                                ? ` · Budget: $${selectedSavedWorkflow.max_cost_usd.toFixed(2)}`
+                                : ''}
+                            </div>
+                            {selectedSavedWorkflowMissingAgents.length > 0 && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  fontSize: 'var(--text-sm)',
+                                  color: 'var(--warning)',
+                                }}
+                              >
+                                <AlertTriangle size={13} />
+                                <span>
+                                  Missing agents:{' '}
+                                  {selectedSavedWorkflowMissingAgents.map((n) => `@${n}`).join(', ')}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {taskWorkflowMode === 'custom' && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                      marginTop: 6,
+                      padding: 10,
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border)',
+                      background: 'var(--bg-surface-elevated)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {customWfSteps.map((step, idx) => (
+                        <div
+                          key={step.id}
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: 'auto minmax(120px, 1fr) minmax(110px, 130px) auto',
+                            gap: 6,
+                            alignItems: 'center',
+                            padding: 8,
+                            borderRadius: 'var(--radius-xs)',
+                            border: '1px solid var(--border-subtle)',
+                            background: 'var(--bg-surface)',
+                          }}
+                        >
+                          <span
+                            className="badge badge-mono"
+                            style={{ justifyContent: 'center', minWidth: 26 }}
+                          >
+                            {idx + 1}
+                          </span>
+                          <select
+                            aria-label={`Step ${idx + 1} agent`}
+                            className="select"
+                            value={step.agent}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            }
+                          >
+                            <option value="">Select agent…</option>
+                            {agents.map((a) => (
+                              <option key={a.id} value={a.name}>
+                                @{a.name}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`Step ${idx + 1} gate`}
+                            className="select"
+                            value={step.gate}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, {
+                                gate: e.target.value as WorkflowStepGate,
+                              })
+                            }
+                          >
+                            <option value="auto">auto</option>
+                            <option value="approval">approval</option>
+                            <option value="lead">lead</option>
+                          </select>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              title="Move step up"
+                              aria-label={`Move step ${idx + 1} up`}
+                              disabled={idx === 0}
+                              onClick={() => handleMoveCustomStep(idx, -1)}
+                            >
+                              <ArrowUp size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              title="Move step down"
+                              aria-label={`Move step ${idx + 1} down`}
+                              disabled={idx === customWfSteps.length - 1}
+                              onClick={() => handleMoveCustomStep(idx, 1)}
+                            >
+                              <ArrowDown size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon danger"
+                              title="Remove step"
+                              aria-label={`Remove step ${idx + 1}`}
+                              disabled={customWfSteps.length <= 1}
+                              onClick={() => handleRemoveCustomStep(step.id)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            className="input"
+                            style={{ gridColumn: '2 / 5' }}
+                            placeholder="Optional step instruction..."
+                            aria-label={`Step ${idx + 1} instruction`}
+                            value={step.instruction}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { instruction: e.target.value })
+                            }
+                          />
+                        </div>
+                      ))}
+                    </div>
+
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={handleAddCustomStep}
+                      >
+                        <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        Add step
+                      </button>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(140px, 1fr) 110px 120px',
+                        gap: 8,
+                      }}
+                    >
+                      <div className="field" style={{ gap: 4 }}>
+                        <label className="field-label" htmlFor="custom-wf-lead">
+                          Lead agent
+                        </label>
+                        <select
+                          id="custom-wf-lead"
+                          className="select"
+                          value={customWfLeadAgent}
+                          onChange={(e) => setCustomWfLeadAgent(e.target.value)}
+                        >
+                          <option value="">None</option>
+                          {agents.map((a) => (
+                            <option key={a.id} value={a.name}>
+                              @{a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field" style={{ gap: 4 }}>
+                        <label className="field-label" htmlFor="custom-wf-loops">
+                          Max loops
+                        </label>
+                        <input
+                          id="custom-wf-loops"
+                          type="number"
+                          min={0}
+                          step={1}
+                          className="input"
+                          value={customWfMaxLoops}
+                          onChange={(e) => setCustomWfMaxLoops(e.target.value)}
+                        />
+                      </div>
+                      <div className="field" style={{ gap: 4 }}>
+                        <label className="field-label" htmlFor="custom-wf-cost">
+                          Max cost ($)
+                        </label>
+                        <input
+                          id="custom-wf-cost"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          placeholder="None"
+                          className="input"
+                          value={customWfMaxCost}
+                          onChange={(e) => setCustomWfMaxCost(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={customWfSaveAsTemplate}
+                        onChange={(e) => setCustomWfSaveAsTemplate(e.target.checked)}
+                      />
+                      <span>Save as shared project workflow</span>
+                    </label>
+                    {customWfSaveAsTemplate && (
+                      <input
+                        type="text"
+                        className="input"
+                        placeholder="Shared workflow name (e.g. Docs Review Pipeline)"
+                        aria-label="Shared workflow name"
+                        value={customWfName}
+                        onChange={(e) => setCustomWfName(e.target.value)}
+                        required
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="field">
                 <label className="field-label" htmlFor="new-task-prompt">
                   Initial prompt <span className="field-hint">(optional)</span>
                 </label>
-                {agents.length > 0 && (
+                {taskWorkflowMode === 'none' && agents.length > 0 && (
                   <div className="new-task-agent-chips">
                     {agents.map((agent) => (
                       <button
@@ -2945,12 +3754,18 @@ export function App() {
                   ref={taskInitialPromptRef}
                   id="new-task-prompt"
                   className="textarea new-task-prompt-textarea"
-                  placeholder="e.g. @builder Implement retry backoff with tests..."
+                  placeholder={
+                    taskWorkflowMode === 'none'
+                      ? 'e.g. @builder Implement retry backoff with tests...'
+                      : 'Optional kickoff prompt passed directly to the workflow start...'
+                  }
                   value={taskInitialPrompt}
                   onChange={(e) => setTaskInitialPrompt(e.target.value)}
                 />
                 <span className="field-hint">
-                  Posted straight to the new task&apos;s Chat after creation.
+                  {taskWorkflowMode === 'none'
+                    ? "Posted straight to the new task's Chat after creation."
+                    : 'Passed directly into the workflow start (no duplicate chat wakeup).'}
                 </span>
               </div>
               <div className="field">
@@ -2979,7 +3794,7 @@ export function App() {
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={creatingTask || !taskTitle.trim()}
+                disabled={!canSubmitNewTask}
               >
                 {creatingTask ? (
                   <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
