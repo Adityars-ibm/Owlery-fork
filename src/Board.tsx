@@ -198,9 +198,6 @@ export function Board({
   onRefresh,
   onError,
 }: BoardProps) {
-  // Reserved for Markdown projectPath wiring after branch integration.
-  void projectPath;
-
   const isAgentBoard = channel === 'agents';
   const isTaskDone = task.status === 'done';
   const draftKey = `${task.id}:${channel}`;
@@ -816,7 +813,11 @@ export function Board({
                   </div>
 
                   <div className="message-body">
-                    <Markdown content={msg.body} knownAgentNames={knownAgentNames} />
+                    <Markdown
+                      content={msg.body}
+                      knownAgentNames={knownAgentNames}
+                      projectPath={projectPath}
+                    />
                   </div>
 
                   {msg.mentions.length > 0 && (
@@ -951,7 +952,11 @@ export function Board({
                   <div className="message-body streaming-output">
                     {streamText.trim().length > 0 ? (
                       <>
-                        <Markdown content={streamText} knownAgentNames={knownAgentNames} />
+                        <Markdown
+                          content={streamText}
+                          knownAgentNames={knownAgentNames}
+                          projectPath={projectPath}
+                        />
                         <span className="streaming-cursor-row">
                           <span className="streaming-cursor" aria-hidden="true" />
                         </span>
@@ -1010,7 +1015,11 @@ export function Board({
 
                 {approval.brief && (
                   <div className="inline-approval-brief">
-                    <Markdown content={approval.brief} knownAgentNames={knownAgentNames} />
+                    <Markdown
+                      content={approval.brief}
+                      knownAgentNames={knownAgentNames}
+                      projectPath={projectPath}
+                    />
                   </div>
                 )}
 

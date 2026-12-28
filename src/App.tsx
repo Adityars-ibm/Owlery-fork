@@ -1034,10 +1034,12 @@ export function App() {
     );
   }, [approvals, activeProject, activeTask]);
 
-  const taskPendingApprovalsCount = useMemo(
-    () => taskApprovals.filter((a) => a.status === 'pending').length,
+  const taskPendingApprovals = useMemo(
+    () => taskApprovals.filter((a) => a.status === 'pending'),
     [taskApprovals]
   );
+
+  const taskPendingApprovalsCount = taskPendingApprovals.length;
 
   const taskRuns = useMemo(() => {
     if (!activeProject || !activeTask) return [];
@@ -1072,9 +1074,6 @@ export function App() {
     [refreshRuns, refreshAgents, reportError]
   );
 
-  // Prepared handlers & streaming state for post-merge integration with Board/Runs/Agents:
-  // - streamingTextByRunId, activityLogByRunId
-  // - handleRetryRun, handleDecideApprovalInline
   const handleRetryRun = useCallback(
     async (runId: string) => {
       const pid = activeProjectIdRef.current;
@@ -1114,10 +1113,6 @@ export function App() {
     },
     [refreshAgents, refreshRuns, reportError]
   );
-  void streamingTextByRunId;
-  void activityLogByRunId;
-  void handleRetryRun;
-  void handleDecideApprovalInline;
 
   const runningAgentsCount = useMemo(
     () => agents.filter((a) => a.status === 'running').length,
@@ -2061,6 +2056,8 @@ export function App() {
               <Agents
                 projectId={activeProject.id}
                 agents={agents}
+                tasks={tasks}
+                activeTaskId={activeTaskId}
                 onRefresh={() => {
                   void refreshAgents(activeProject.id);
                   void refreshRuns(activeProject.id);
@@ -2506,13 +2503,20 @@ export function App() {
               {taskTab === 'chat' && (
                 <Board
                   projectId={activeProject.id}
+                  projectPath={activeProject.path}
                   task={activeTask}
                   channel="user"
                   messages={taskChatMessages}
                   agents={agents}
                   taskRuns={taskRuns}
+                  pendingApprovals={taskPendingApprovals}
                   runActivityByRunId={runActivityByRunId}
+                  activityLogByRunId={activityLogByRunId}
+                  streamingTextByRunId={streamingTextByRunId}
                   onCancelRun={handleCancelRun}
+                  onRetryRun={handleRetryRun}
+                  onDecideApproval={handleDecideApprovalInline}
+                  onOpenRuns={() => setTaskTab('runs')}
                   onRefresh={() => void refreshMessages(activeProject.id)}
                   onError={reportError}
                 />
@@ -2520,13 +2524,20 @@ export function App() {
               {taskTab === 'agent-chat' && (
                 <Board
                   projectId={activeProject.id}
+                  projectPath={activeProject.path}
                   task={activeTask}
                   channel="agents"
                   messages={taskAgentMessages}
                   agents={agents}
                   taskRuns={taskRuns}
+                  pendingApprovals={taskPendingApprovals}
                   runActivityByRunId={runActivityByRunId}
+                  activityLogByRunId={activityLogByRunId}
+                  streamingTextByRunId={streamingTextByRunId}
                   onCancelRun={handleCancelRun}
+                  onRetryRun={handleRetryRun}
+                  onDecideApproval={handleDecideApprovalInline}
+                  onOpenRuns={() => setTaskTab('runs')}
                   onRefresh={() => void refreshMessages(activeProject.id)}
                   onError={reportError}
                 />
@@ -2554,6 +2565,7 @@ export function App() {
                 <Runs
                   runs={taskRuns}
                   agents={agents}
+                  onRetryRun={handleRetryRun}
                   onRefresh={() => {
                     void refreshRuns(activeProject.id);
                     void refreshAgents(activeProject.id);
