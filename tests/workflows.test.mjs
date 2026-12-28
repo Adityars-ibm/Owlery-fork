@@ -717,4 +717,188 @@ describe('Workflow Engine & REST API', () => {
       }
     })
   })
+
+  it('guards completed/cancelled workflows and done tasks before mutating state', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'guards.sqlite'))
+      const project = db.createProject({ name: 'Guards', path: dir })
+      db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+      db.createAgent({ project_id: project.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: project.id, title: 'Guarded' })
+      const wf = db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'GuardFlow',
+        max_loops: 2,
+        steps: [
+          { agent: 'builder', gate: 'auto' },
+          { agent: 'reviewer', gate: 'auto' },
+        ],
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async () => ({ status: 'completed', output: 'ok', error: null, costUsd: 0, sessionId: null }),
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        // completed workflow rejects send-back
+        db.updateTaskWorkflow(wf.id, { status: 'completed', completed_at: new Date().toISOString() })
+        assert.throws(
+          () => bus.sendBackTaskWorkflow(task.id, 0, 'Nope'),
+          (err) => err.statusCode === 409,
+        )
+        assert.equal(db.getTaskWorkflow(task.id)?.loop_count, 0)
+
+        // cancelled workflow rejects send-back
+        db.updateTaskWorkflow(wf.id, { status: 'cancelled', completed_at: null })
+        assert.throws(
+          () => bus.sendBackTaskWorkflow(task.id, 0, 'Nope'),
+          (err) => err.statusCode === 409,
+        )
+
+        // done task rejects advance, skip, and send-back WITHOUT mutating steps/loop_count or posting messages
+        db.updateTaskWorkflow(wf.id, { status: 'paused', current_step_index: 0 })
+        db.updateTask(task.id, { status: 'done' })
+        const beforeWf = db.getTaskWorkflow(task.id)
+        const beforeMsgs = db.listMessages(project.id, undefined, undefined, task.id).length
+
+        assert.throws(() => bus.advanceTaskWorkflow(task.id, 'note'), (err) => err.statusCode === 409)
+        assert.throws(() => bus.skipTaskWorkflowStep(task.id), (err) => err.statusCode === 409)
+        assert.throws(() => bus.sendBackTaskWorkflow(task.id, 0, 'fix'), (err) => err.statusCode === 409)
+
+        assert.deepEqual(db.getTaskWorkflow(task.id), beforeWf)
+        assert.equal(db.listMessages(project.id, undefined, undefined, task.id).length, beforeMsgs)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('rejects stale workflow approvals, done-task attach, invalid max_loops, and silent DELETE', async () => {
+    await withTempDir(async (dir) => {
+      const app = await startServer({
+        dbPath: path.join(dir, 'edges.sqlite'),
+        port: 0,
+        worktreeRoot: path.join(dir, 'wt'),
+        spawnFn: makeFakeSpawn(async () => ({
+          stdout: JSON.stringify({ type: 'result', status: 'success', last_message: 'step done' }) + '\n',
+          code: 0,
+        })),
+      })
+      const addr = app.server.address()
+      const appUrl = `http://127.0.0.1:${addr.port}`
+
+      try {
+        const pRes = await apiJson(appUrl, 'POST', '/api/projects', { name: 'Edges', path: dir })
+        const projectId = pRes.json.id
+        await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
+          name: 'builder',
+          role_prompt: 'Build',
+        })
+        await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
+          name: 'reviewer',
+          role_prompt: 'Review',
+        })
+
+        // Invalid max_loops rejected (not coerced to 0)
+        for (const badLoops of [null, '', 1.5, -1, 'abc']) {
+          const badRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/workflows`, {
+            name: `Bad-${String(badLoops)}`,
+            max_loops: badLoops,
+            steps: [{ agent: 'builder', gate: 'auto' }],
+          })
+          assert.equal(badRes.status, 400)
+        }
+
+        // Done task rejects POST /api/tasks/:taskId/workflow with auto_start & save_as_template before creating anything
+        const doneTask = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+          title: 'Already Done',
+          createWorktree: false,
+        })
+        await apiJson(appUrl, 'PATCH', `/api/tasks/${doneTask.json.id}`, { status: 'done' })
+        const doneAttach = await apiJson(appUrl, 'POST', `/api/tasks/${doneTask.json.id}/workflow`, {
+          name: 'ShouldNotExist',
+          save_as_template: true,
+          auto_start: true,
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+        assert.equal(doneAttach.status, 409)
+        assert.equal(app.db.getTaskWorkflow(doneTask.json.id), null)
+        assert.equal(app.db.listWorkflows(projectId).length, 0)
+
+        // Stale approval guard: create workflow hitting approval at step 0, manually advance to step 1, then try deciding approval
+        const openTask = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+          title: 'Stale Approval Task',
+          createWorktree: false,
+        })
+        const taskId = openTask.json.id
+        const attachRes = await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+          name: 'Approval Test',
+          auto_start: true,
+          steps: [
+            { agent: 'builder', gate: 'approval' },
+            { agent: 'reviewer', gate: 'approval' },
+          ],
+        })
+        assert.equal(attachRes.status, 201)
+        await app.bus.waitForIdle()
+
+        const approvals = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
+        const step0Approval = approvals.json.find((a) => a.task_id === taskId && a.workflow_step_index === 0)
+        assert.ok(step0Approval)
+
+        // Manually advance past step 0 -> step 1 runs and pauses at approval 1
+        await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow/advance`, { note: 'Manual advance' })
+        await app.bus.waitForIdle()
+
+        const staleDecide = await apiJson(appUrl, 'POST', `/api/approvals/${step0Approval.id}/decide`, {
+          decision: 'approved',
+        })
+        assert.equal(staleDecide.status, 409)
+        // Approval remains pending (not committed before check)
+        assert.equal(app.db.getApproval(step0Approval.id)?.status, 'pending')
+        assert.equal(app.db.getTaskWorkflow(taskId)?.current_step_index, 1)
+
+        // Silent DELETE does not emit transient status='cancelled' SSE event
+        const sseEvents = []
+        // Check via real SSE stream
+        const abort = new AbortController()
+        const sseRes = await fetch(`${appUrl}/api/events`, { signal: abort.signal })
+        const reader = sseRes.body.getReader()
+        const readPromise = (async () => {
+          const decoder = new TextDecoder()
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            const chunk = decoder.decode(value)
+            for (const line of chunk.split('\n')) {
+              if (line.startsWith('data: ')) {
+                sseEvents.push(JSON.parse(line.slice(6)))
+              }
+            }
+          }
+        })().catch(() => {})
+
+        // Let SSE connect
+        await new Promise((r) => setTimeout(r, 30))
+        const delRes = await apiJson(appUrl, 'DELETE', `/api/tasks/${taskId}/workflow`)
+        assert.equal(delRes.status, 200)
+        await new Promise((r) => setTimeout(r, 30))
+        abort.abort()
+        await readPromise
+
+        const wfEvents = sseEvents.filter((e) => e.type === 'task_workflow.updated')
+        assert.equal(wfEvents.length, 1)
+        assert.deepEqual(wfEvents[0].payload, { task_id: taskId, workflow: null })
+      } finally {
+        await app.close()
+      }
+    })
+  })
 })

@@ -1241,11 +1241,21 @@ export function createEventBus(options: EventBusOptions) {
     return dispatchWorkflowStep(wf, wf.current_step_index, null, 'Resuming workflow step.')
   }
 
+  function requireOpenTaskForWorkflow(taskId: string): Task {
+    const task = db.getTask(taskId)
+    if (!task) throw makeHttpError('Task not found', 404)
+    if (task.status === 'done') {
+      throw makeHttpError(`Task "${task.title}" is already completed`, 409)
+    }
+    return task
+  }
+
   function advanceTaskWorkflow(taskId: string, note?: string): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
     if (wf.status === 'completed' || wf.status === 'cancelled') {
       throw makeHttpError(`Cannot advance a ${wf.status} workflow`, 409)
     }
+    requireOpenTaskForWorkflow(taskId)
     const prevStatus = wf.status
     markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
@@ -1283,6 +1293,7 @@ export function createEventBus(options: EventBusOptions) {
     if (wf.status === 'completed' || wf.status === 'cancelled') {
       throw makeHttpError(`Cannot skip a step in a ${wf.status} workflow`, 409)
     }
+    requireOpenTaskForWorkflow(taskId)
     markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
 
@@ -1311,6 +1322,10 @@ export function createEventBus(options: EventBusOptions) {
     feedback: string,
   ): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled') {
+      throw makeHttpError(`Cannot send back a ${wf.status} workflow`, 409)
+    }
+    requireOpenTaskForWorkflow(taskId)
     const cleanFeedback = feedback.trim()
     if (!cleanFeedback) {
       throw makeHttpError('feedback is required', 400)
@@ -1373,7 +1388,10 @@ export function createEventBus(options: EventBusOptions) {
     return finishWorkflowCompleted(wf, summary ?? null)
   }
 
-  function cancelTaskWorkflow(taskId: string): TaskWorkflow | null {
+  function cancelTaskWorkflow(
+    taskId: string,
+    opts?: { silent?: boolean },
+  ): TaskWorkflow | null {
     const wf = db.getTaskWorkflow(taskId)
     if (!wf) return null
     const leadRunId = activeLeadRunByWorkflowId.get(wf.id)
@@ -1388,7 +1406,9 @@ export function createEventBus(options: EventBusOptions) {
         status: 'cancelled',
         last_error: 'Cancelled',
       }) ?? wf
-    emitTaskWorkflow(cancelled)
+    if (!opts?.silent) {
+      emitTaskWorkflow(cancelled)
+    }
     return cancelled
   }
 
