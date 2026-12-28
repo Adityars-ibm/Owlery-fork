@@ -194,6 +194,22 @@ function parseOptionalNonNegFloat(value: unknown, label: string): number | null 
   return num
 }
 
+function parseMaxLoops(value: unknown): number | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '' || typeof value === 'boolean') {
+    const err = new Error('max_loops must be a non-negative integer') as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  const num = Number(value)
+  if (!Number.isInteger(num) || num < 0) {
+    const err = new Error('max_loops must be a non-negative integer') as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  return num
+}
+
 function parseSubscriptions(value: unknown): string[] | undefined {
   if (value === undefined) return undefined
   if (Array.isArray(value)) {
@@ -662,7 +678,7 @@ export function createApp(options: CreateAppOptions = {}) {
               : typeof body.lead_agent === 'string'
                 ? body.lead_agent
                 : null,
-          max_loops: body.max_loops === undefined ? undefined : Number(body.max_loops),
+          max_loops: parseMaxLoops(body.max_loops),
           max_cost_usd:
             body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
               ? null
@@ -690,7 +706,7 @@ export function createApp(options: CreateAppOptions = {}) {
                 : typeof body.lead_agent === 'string'
                   ? body.lead_agent
                   : null,
-          max_loops: body.max_loops === undefined ? undefined : Number(body.max_loops),
+          max_loops: parseMaxLoops(body.max_loops),
           max_cost_usd:
             body.max_cost_usd === undefined
               ? undefined
@@ -738,6 +754,10 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       if (method === 'POST') {
         const body = await readJsonBody(req)
+        if (task.status === 'done') {
+          sendError(res, 409, `Task "${task.title}" is already completed`)
+          return
+        }
         if (db.getTaskWorkflow(task.id)) {
           sendError(res, 409, 'Task already has a workflow attached')
           return
@@ -748,8 +768,7 @@ export function createApp(options: CreateAppOptions = {}) {
         let description = typeof body.description === 'string' ? body.description : ''
         let leadAgent: string | null =
           typeof body.lead_agent === 'string' ? body.lead_agent : null
-        let maxLoops: number | undefined =
-          body.max_loops === undefined ? undefined : Number(body.max_loops)
+        let maxLoops: number | undefined = parseMaxLoops(body.max_loops)
         let maxCostUsd: number | null =
           body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
             ? null
@@ -815,7 +834,7 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       if (method === 'DELETE') {
-        bus.cancelTaskWorkflow(task.id)
+        bus.cancelTaskWorkflow(task.id, { silent: true })
         db.deleteTaskWorkflow(task.id)
         emit({
           type: 'task_workflow.updated',
@@ -1245,6 +1264,29 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       const trimmedNote = typeof body.note === 'string' ? body.note.trim() : ''
+      const isWorkflowApproval =
+        existing.workflow_step_index !== null && existing.task_id !== null
+
+      if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
+        const wf = db.getTaskWorkflow(existing.task_id)
+        if (!wf) {
+          sendError(res, 409, 'Workflow no longer exists for this approval')
+          return
+        }
+        if (
+          wf.status !== 'waiting_approval' ||
+          wf.current_step_index !== existing.workflow_step_index
+        ) {
+          sendError(res, 409, 'Approval is stale — workflow has already moved past this step')
+          return
+        }
+        const task = db.getTask(existing.task_id)
+        if (!task || task.status === 'done') {
+          sendError(res, 409, 'Task is already completed or deleted')
+          return
+        }
+      }
+
       const updated = db.decideApproval(existing.id, {
         status: body.decision,
         decision_note: trimmedNote || null,
@@ -1252,11 +1294,6 @@ export function createApp(options: CreateAppOptions = {}) {
       emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
 
       let message
-      const isWorkflowApproval =
-        existing.workflow_step_index !== null &&
-        existing.task_id !== null &&
-        Boolean(db.getTaskWorkflow(existing.task_id))
-
       if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
         if (body.decision === 'approved') {
           const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''

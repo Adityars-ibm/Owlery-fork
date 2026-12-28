@@ -367,8 +367,6 @@ export function App() {
   const prevSseConnectedRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
-  const activeTaskIdRef = useRef<string | null>(activeTaskId);
-  activeTaskIdRef.current = activeTaskId;
   const notificationsEnabledRef = useRef(notificationsEnabled);
   notificationsEnabledRef.current = notificationsEnabled;
   const agentsRef = useRef(agents);
@@ -1634,17 +1632,11 @@ export function App() {
     });
   }, []);
 
-  const handleWorkflowUpdated = useCallback((wf: TaskWorkflow | null) => {
-    if (wf) {
-      setTasks((prev) =>
-        prev.map((t) => (t.id === wf.task_id ? { ...t, workflow: wf } : t))
-      );
-      return;
-    }
-    const tid = activeTaskIdRef.current;
-    if (tid) {
-      setTasks((prev) => prev.map((t) => (t.id === tid ? { ...t, workflow: null } : t)));
-    }
+  const handleWorkflowUpdated = useCallback((taskId: string, wf: TaskWorkflow | null) => {
+    const targetTaskId = wf ? wf.task_id : taskId;
+    setTasks((prev) =>
+      prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: wf } : t))
+    );
   }, []);
 
   const handleInsertTaskPromptMention = (agentName: string) => {
@@ -1702,7 +1694,7 @@ export function App() {
     const trimmedMaxCost = customWfMaxCost.trim();
     const parsedMaxCost = trimmedMaxCost ? Number.parseFloat(trimmedMaxCost) : NaN;
     const maxCostUsd =
-      trimmedMaxCost && Number.isFinite(parsedMaxCost) && parsedMaxCost >= 0
+      trimmedMaxCost && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0
         ? parsedMaxCost
         : null;
     const saveAsTemplate = customWfSaveAsTemplate;
@@ -2946,7 +2938,7 @@ export function App() {
                 agents={agents}
                 workflows={workflows}
                 onTaskUpdated={handleTaskUpdated}
-                onWorkflowUpdated={handleWorkflowUpdated}
+                onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
                 onRefresh={() => {
                   void refreshTasks(activeProject.id);
                   void refreshWorkflows(activeProject.id);

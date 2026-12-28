@@ -62,6 +62,22 @@ interface WorkflowStepperProps {
 
 type AttachMode = 'saved' | 'custom';
 
+interface CustomStepDraft extends WorkflowStepDef {
+  id: string;
+}
+
+let customStepSeq = 0;
+
+function makeCustomStep(agent: string): CustomStepDraft {
+  customStepSeq += 1;
+  return {
+    id: `custom-wf-step-${customStepSeq}`,
+    agent,
+    instruction: '',
+    gate: 'auto',
+  };
+}
+
 function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
@@ -184,8 +200,8 @@ export function WorkflowStepper({
   const [customMaxLoops, setCustomMaxLoops] = useState('2');
   const [customMaxCost, setCustomMaxCost] = useState('');
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
-  const [customSteps, setCustomSteps] = useState<WorkflowStepDef[]>(() => [
-    { agent: agents[0]?.name ?? 'builder', instruction: '', gate: 'auto' },
+  const [customSteps, setCustomSteps] = useState<CustomStepDraft[]>(() => [
+    makeCustomStep(agents[0]?.name ?? 'builder'),
   ]);
   const [attaching, setAttaching] = useState(false);
 
@@ -303,22 +319,17 @@ export function WorkflowStepper({
     setCustomMaxLoops('2');
     setCustomMaxCost('');
     setSaveAsTemplate(false);
-    setCustomSteps([
-      { agent: agents[0]?.name ?? 'builder', instruction: '', gate: 'auto' },
-    ]);
+    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'builder')]);
     setShowAttach(true);
   };
 
   const handleAddCustomStep = () => {
-    setCustomSteps((prev) => [
-      ...prev,
-      { agent: agents[0]?.name ?? 'builder', instruction: '', gate: 'auto' },
-    ]);
+    setCustomSteps((prev) => [...prev, makeCustomStep(agents[0]?.name ?? 'builder')]);
   };
 
-  const handleUpdateCustomStep = (index: number, patch: Partial<WorkflowStepDef>) => {
+  const handleUpdateCustomStep = (stepId: string, patch: Partial<WorkflowStepDef>) => {
     setCustomSteps((prev) =>
-      prev.map((s, i) => (i === index ? { ...s, ...patch } : s))
+      prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
     );
   };
 
@@ -333,9 +344,9 @@ export function WorkflowStepper({
     });
   };
 
-  const handleRemoveCustomStep = (index: number) => {
+  const handleRemoveCustomStep = (stepId: string) => {
     setCustomSteps((prev) =>
-      prev.length <= 1 ? prev : prev.filter((_, i) => i !== index)
+      prev.length <= 1 ? prev : prev.filter((s) => s.id !== stepId)
     );
   };
 
@@ -361,8 +372,14 @@ export function WorkflowStepper({
           .filter((s) => s.agent.length > 0);
         if (cleanSteps.length === 0) return;
 
+        const trimmedName = customName.trim();
+        if (saveAsTemplate && !trimmedName) {
+          onError(new Error('Enter a workflow name to save it as a shared project workflow.'));
+          return;
+        }
+
         wf = await attachTaskWorkflow(task.id, {
-          name: customName.trim() || 'Custom Workflow',
+          name: trimmedName || 'Custom Workflow',
           lead_agent: customLead.trim() || null,
           max_loops: parseMaxLoops(customMaxLoops),
           max_cost_usd: parseOptionalFloat(customMaxCost),
@@ -385,9 +402,13 @@ export function WorkflowStepper({
   };
 
   const hasScope = Boolean((task.scope ?? '').trim());
+  const missingTemplateName =
+    attachMode === 'custom' && saveAsTemplate && customName.trim().length === 0;
   const canAttachSaved = attachMode === 'saved' && Boolean(selectedWorkflowId);
   const canAttachCustom =
-    attachMode === 'custom' && customSteps.some((s) => s.agent.trim().length > 0);
+    attachMode === 'custom' &&
+    customSteps.some((s) => s.agent.trim().length > 0) &&
+    !missingTemplateName;
   const canSubmitAttach = !attaching && (canAttachSaved || canAttachCustom);
 
   const showAny = hasScope || workflow !== null || !isDone;
@@ -855,7 +876,12 @@ export function WorkflowStepper({
                     <div className="form-row-2">
                       <input
                         className="input"
-                        placeholder="Workflow name (e.g. Quick Bugfix)"
+                        placeholder={
+                          saveAsTemplate
+                            ? 'Workflow name (required to save)'
+                            : 'Workflow name (e.g. Quick Bugfix)'
+                        }
+                        aria-invalid={missingTemplateName}
                         value={customName}
                         onChange={(e) => setCustomName(e.target.value)}
                       />
@@ -876,7 +902,7 @@ export function WorkflowStepper({
 
                     <div className="wf-step-rows">
                       {customSteps.map((step, idx) => (
-                        <div key={idx} className="wf-step-row compact">
+                        <div key={step.id} className="wf-step-row compact">
                           <div className="wf-step-row-top">
                             <span className="wf-step-index">{idx + 1}</span>
                             {agents.length > 0 ? (
@@ -885,7 +911,7 @@ export function WorkflowStepper({
                                 aria-label={`Custom step ${idx + 1} agent`}
                                 value={step.agent}
                                 onChange={(e) =>
-                                  handleUpdateCustomStep(idx, { agent: e.target.value })
+                                  handleUpdateCustomStep(step.id, { agent: e.target.value })
                                 }
                               >
                                 {agents.map((a) => (
@@ -901,7 +927,7 @@ export function WorkflowStepper({
                                 placeholder="Agent name"
                                 value={step.agent}
                                 onChange={(e) =>
-                                  handleUpdateCustomStep(idx, { agent: e.target.value })
+                                  handleUpdateCustomStep(step.id, { agent: e.target.value })
                                 }
                               />
                             )}
@@ -910,7 +936,7 @@ export function WorkflowStepper({
                               aria-label={`Custom step ${idx + 1} gate`}
                               value={step.gate}
                               onChange={(e) =>
-                                handleUpdateCustomStep(idx, {
+                                handleUpdateCustomStep(step.id, {
                                   gate: e.target.value as WorkflowStepGate,
                                 })
                               }
@@ -943,7 +969,7 @@ export function WorkflowStepper({
                                 className="btn-icon danger"
                                 disabled={customSteps.length <= 1}
                                 aria-label={`Remove step ${idx + 1}`}
-                                onClick={() => handleRemoveCustomStep(idx)}
+                                onClick={() => handleRemoveCustomStep(step.id)}
                               >
                                 <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               </button>
@@ -954,7 +980,7 @@ export function WorkflowStepper({
                             placeholder="Optional instruction..."
                             value={step.instruction ?? ''}
                             onChange={(e) =>
-                              handleUpdateCustomStep(idx, { instruction: e.target.value })
+                              handleUpdateCustomStep(step.id, { instruction: e.target.value })
                             }
                           />
                         </div>
@@ -1006,6 +1032,13 @@ export function WorkflowStepper({
                       />
                       <span>Save as shared project workflow</span>
                     </label>
+
+                    {missingTemplateName && (
+                      <div className="wf-missing-inline">
+                        <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        <span>Workflow name is required to save as a shared workflow.</span>
+                      </div>
+                    )}
 
                     {customMissingAgents.length > 0 && (
                       <div className="wf-missing-warning">
