@@ -620,4 +620,213 @@ describe('server/events.ts', () => {
       })
     })
   })
+
+  it('emits run.delta SSE events forwarded from runner onDelta', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'DeltaSse', path: '/tmp/deltasse' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: p.id, title: 'Stream delta' })
+
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: {
+          run: async (input) => {
+            input.onDelta?.('Hello ')
+            input.onDelta?.('Hello world')
+            return {
+              status: 'completed',
+              output: 'Hello world',
+              error: null,
+              costUsd: 0.01,
+              sessionId: 'sess-delta-sse',
+            }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      const run = bus.wakeAgent(a.id, 'Say hi', task.id)
+      await bus.waitForIdle()
+
+      const deltaEvents = emitted.filter((e) => e.type === 'run.delta')
+      assert.equal(deltaEvents.length, 2)
+      assert.equal(deltaEvents[0].projectId, p.id)
+      assert.deepEqual(deltaEvents[1].payload, {
+        runId: run.id,
+        taskId: task.id,
+        agentId: a.id,
+        agentName: 'builder',
+        text: 'Hello world',
+      })
+    })
+  })
+
+  it('skips duplicate final user post and excludes already-notified peers from double-wakeup', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'Dedup', path: '/tmp/dedup' })
+      const alpha = db.createAgent({ project_id: p.id, name: 'alpha', role_prompt: 'Alpha' })
+      db.createAgent({ project_id: p.id, name: 'beta', role_prompt: 'Beta' })
+      db.createAgent({ project_id: p.id, name: 'gamma', role_prompt: 'Gamma' })
+
+      const wokenAgents = []
+      let alphaRuns = 0
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        maxHops: 5,
+        runner: {
+          run: async (input) => {
+            wokenAgents.push(input.agent.name)
+            if (input.agent.name === 'alpha') {
+              alphaRuns += 1
+              if (alphaRuns === 1) {
+                // Simulate `owlery post "Final summary\nline 2" --board user` during run
+                db.createMessage({
+                  project_id: p.id,
+                  channel: 'user',
+                  author_type: 'agent',
+                  author_name: 'alpha',
+                  body: 'Final summary\nline 2',
+                  mentions: [],
+                  hop_count: 1,
+                })
+                return {
+                  status: 'completed',
+                  output: '  Final   summary line 2  ',
+                  error: null,
+                  costUsd: 0.01,
+                }
+              }
+              if (alphaRuns === 2) {
+                // Simulate `owlery post "@beta check this" --board agents` during run
+                const handoff = db.createMessage({
+                  project_id: p.id,
+                  channel: 'agents',
+                  author_type: 'agent',
+                  author_name: 'alpha',
+                  body: '@beta check this',
+                  mentions: parseMentions('@beta check this'),
+                  hop_count: 1,
+                })
+                bus.dispatchMessage(handoff)
+                // Final reply mentions both already-notified @beta and new @gamma
+                return {
+                  status: 'completed',
+                  output: 'Handed off to @beta and also alerting @gamma',
+                  error: null,
+                  costUsd: 0.01,
+                }
+              }
+              // Run 3: simulate `owlery ask` creating an approval with identical brief
+              db.createApproval({
+                project_id: p.id,
+                agent_id: alpha.id,
+                agent_name: 'alpha',
+                title: 'Cache plan',
+                brief: 'Use Redis with 5m TTL.',
+              })
+              return {
+                status: 'completed',
+                output: 'Use Redis with 5m TTL.',
+                error: null,
+                costUsd: 0.01,
+              }
+            }
+            return { status: 'completed', output: 'done', error: null, costUsd: 0.01 }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      // 1. Duplicate user board post skipped
+      bus.wakeAgent(alpha.id, 'Produce summary')
+      await bus.waitForIdle()
+      const userMsgsAfter1 = db.listMessages(p.id, undefined, 'user')
+      assert.equal(userMsgsAfter1.length, 1, 'should not duplicate user message already posted during run')
+
+      // 2. Already-notified @beta is excluded from second wakeup, while @gamma still wakes once
+      wokenAgents.length = 0
+      bus.wakeAgent(alpha.id, 'Hand off')
+      await bus.waitForIdle()
+      assert.equal(wokenAgents.filter((n) => n === 'beta').length, 1, 'beta should only wake once')
+      assert.equal(wokenAgents.filter((n) => n === 'gamma').length, 1, 'gamma should still wake once')
+
+      // 3. Final reply matching approval brief is skipped
+      const userCountBefore3 = db.listMessages(p.id, undefined, 'user').length
+      bus.wakeAgent(alpha.id, 'Submit approval')
+      await bus.waitForIdle()
+      assert.equal(db.listMessages(p.id, undefined, 'user').length, userCountBefore3)
+    })
+  })
+
+  it('retryRun requeues triggered and manual runs and enforces 404/409 guards', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'Retry', path: '/tmp/retry' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: p.id, title: 'Retryable task' })
+
+      const seenPrompts = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            seenPrompts.push(input.prompt)
+            return {
+              status: seenPrompts.length === 1 ? 'failed' : 'completed',
+              output: seenPrompts.length === 1 ? '' : 'Retried OK',
+              error: seenPrompts.length === 1 ? 'boom' : null,
+              costUsd: 0.01,
+            }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      // 404 for unknown run
+      assert.throws(() => bus.retryRun('nonexistent'), (err) => err.statusCode === 404)
+
+      // Retry manual wake preserves original prompt override (not double-wrapped)
+      const manualRun = bus.wakeAgent(a.id, 'CUSTOM_MANUAL_PROMPT', task.id)
+      await bus.waitForIdle()
+      const manualRetry = bus.retryRun(manualRun.id)
+      assert.notEqual(manualRetry.id, manualRun.id)
+      assert.equal(manualRetry.task_id, task.id)
+      assert.equal(manualRetry.trigger_message_id, null)
+      await bus.waitForIdle()
+      assert.equal(seenPrompts[1].match(/CUSTOM_MANUAL_PROMPT/g)?.length, 1)
+      assert.equal(seenPrompts[1].match(/# Agent Identity/g)?.length, 1)
+
+      // Retry triggered run preserves trigger_message_id
+      const trigger = db.createMessage({
+        project_id: p.id,
+        task_id: task.id,
+        author_type: 'user',
+        author_name: 'user',
+        body: '@builder fix flaky test',
+        mentions: ['builder'],
+        hop_count: 0,
+      })
+      const [triggeredRun] = bus.dispatchMessage(trigger)
+      await bus.waitForIdle()
+      const triggeredRetry = bus.retryRun(triggeredRun.id)
+      assert.equal(triggeredRetry.trigger_message_id, trigger.id)
+      await bus.waitForIdle()
+
+      // 409 when agent is paused
+      db.updateAgent(a.id, { status: 'paused' })
+      assert.throws(() => bus.retryRun(manualRun.id), (err) => err.statusCode === 409)
+
+      // 409 when task is done
+      db.updateAgent(a.id, { status: 'idle' })
+      db.updateTask(task.id, { status: 'done', closed_at: new Date().toISOString() })
+      assert.throws(() => bus.retryRun(manualRun.id), (err) => err.statusCode === 409)
+    })
+  })
 })

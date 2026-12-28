@@ -43,6 +43,7 @@ export interface RunAgentInput {
   hopCount: number
   apiUrl: string
   onActivity?: (activity: string) => void
+  onDelta?: (text: string) => void
 }
 
 export interface RunAgentResult {
@@ -473,6 +474,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       let lineBuffer = ''
       let lastActivity = ''
       let writingNotified = false
+      let streamText = ''
       let settled = false
 
       const emitActivity = (activity: string) => {
@@ -485,20 +487,38 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         }
       }
 
+      const emitDelta = (text: string) => {
+        if (!input.onDelta) return
+        try {
+          input.onDelta(text)
+        } catch {
+          // Ignore delta listener errors so runs keep executing cleanly.
+        }
+      }
+
       const processStreamLine = (rawLine: string) => {
-        if (!input.onActivity) return
+        if (!input.onActivity && !input.onDelta) return
         const trimmed = rawLine.trim()
         if (!trimmed.startsWith('{')) return
         try {
           const parsed: unknown = JSON.parse(trimmed)
           if (!isRecord(parsed)) return
-          if (parsed.type === 'tool_use' && typeof parsed.tool_name === 'string') {
-            writingNotified = false
-            emitActivity(formatToolActivity(parsed.tool_name, parsed.parameters))
+          if (parsed.type === 'tool_use') {
+            streamText = ''
+            if (typeof parsed.tool_name === 'string') {
+              writingNotified = false
+              emitActivity(formatToolActivity(parsed.tool_name, parsed.parameters))
+            }
+          } else if (parsed.type === 'tool_result') {
+            streamText = ''
           } else if (parsed.type === 'message' && parsed.role === 'assistant') {
             if (!writingNotified) {
               writingNotified = true
               emitActivity('Writing response…')
+            }
+            if (typeof parsed.content === 'string') {
+              streamText += parsed.content
+              emitDelta(streamText)
             }
           }
         } catch {
@@ -545,7 +565,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       child.stdout?.on('data', (chunk: Buffer | string) => {
         const text = chunk.toString()
         stdout = appendCapped(stdout, text, true)
-        if (input.onActivity) {
+        if (input.onActivity || input.onDelta) {
           lineBuffer += text
           const lines = lineBuffer.split(/\r?\n/)
           lineBuffer = lines.pop() ?? ''
@@ -693,6 +713,11 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     const resumeSessionId = input.resumeSessionId?.trim() || null
     const firstResult = await runOnce(input, input.prompt, resumeSessionId, env)
     if (resumeSessionId && firstResult.status === 'failed') {
+      try {
+        input.onActivity?.('Resumed session failed — retrying fresh…')
+      } catch {
+        // Ignore activity listener errors so fallback retry still runs.
+      }
       const retryPrompt = input.fallbackPrompt || input.prompt
       const retryResult = await runOnce(input, retryPrompt, null, env)
       return {

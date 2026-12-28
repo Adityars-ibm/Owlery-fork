@@ -20,7 +20,12 @@ import type {
 } from './db.ts'
 import { createEventBus, parseMentions } from './events.ts'
 import type { SseEvent } from './events.ts'
-import { createTaskWorktree, removeTaskWorktree, slugifyTaskTitle } from './worktree.ts'
+import {
+  createTaskWorktree,
+  getWorktreeGitStatus,
+  removeTaskWorktree,
+  slugifyTaskTitle,
+} from './worktree.ts'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SSE_HEARTBEAT_MS = 20_000
@@ -557,6 +562,23 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     }
 
+    params = matchPath(pathname, '/api/tasks/:taskId/git')
+    if (params && method === 'GET') {
+      const existing = db.getTask(params.taskId)
+      if (!existing) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const project = db.getProject(existing.project_id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const targetPath = existing.worktree_path || project.path
+      sendJson(res, 200, getWorktreeGitStatus(targetPath))
+      return
+    }
+
     params = matchPath(pathname, '/api/tasks/:taskId/complete')
     if (params && method === 'POST') {
       const existing = db.getTask(params.taskId)
@@ -1045,6 +1067,13 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       sendJson(res, 200, updated)
+      return
+    }
+
+    params = matchPath(pathname, '/api/runs/:runId/retry')
+    if (params && method === 'POST') {
+      const retried = bus.retryRun(params.runId)
+      sendJson(res, 201, retried)
       return
     }
 

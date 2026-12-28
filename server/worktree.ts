@@ -91,3 +91,74 @@ export function removeTaskWorktree(repoPath: string, worktreePath: string | null
     // Ignore best-effort cleanup errors.
   }
 }
+
+export interface TaskGitFile {
+  status: string
+  path: string
+}
+
+export interface TaskGitStatus {
+  isGitRepo: boolean
+  branch: string | null
+  worktreePath: string | null
+  changedFiles: TaskGitFile[]
+  diffStat: string
+}
+
+export function getWorktreeGitStatus(worktreePath: string | null): TaskGitStatus {
+  if (!worktreePath || !fs.existsSync(worktreePath) || !isGitRepo(worktreePath)) {
+    return {
+      isGitRepo: false,
+      branch: null,
+      worktreePath: worktreePath ?? null,
+      changedFiles: [],
+      diffStat: '',
+    }
+  }
+
+  let branch: string | null = null
+  try {
+    const rawBranch = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    branch = rawBranch || null
+  } catch {
+    branch = null
+  }
+
+  let changedFiles: TaskGitFile[] = []
+  try {
+    const rawStatus = execFileSync('git', ['-C', worktreePath, 'status', '--porcelain'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    changedFiles = rawStatus
+      .split(/\r?\n/)
+      .filter((line) => line.length >= 4)
+      .map((line) => ({
+        status: line.slice(0, 2).trim() || line.slice(0, 2),
+        path: line.slice(3).trim(),
+      }))
+  } catch {
+    changedFiles = []
+  }
+
+  let diffStat = ''
+  try {
+    diffStat = execFileSync('git', ['-C', worktreePath, 'diff', '--stat'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    diffStat = ''
+  }
+
+  return {
+    isGitRepo: true,
+    branch,
+    worktreePath,
+    changedFiles,
+    diffStat,
+  }
+}

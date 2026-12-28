@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   createTaskWorktree,
+  getWorktreeGitStatus,
   isGitRepo,
   removeTaskWorktree,
   slugifyTaskTitle,
@@ -94,6 +95,62 @@ describe('server/worktree.ts', () => {
 
       removeTaskWorktree(repoDir, worktreePath)
       assert.equal(fs.existsSync(worktreePath), false)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('getWorktreeGitStatus reports non-git safely and returns branch, changedFiles, and diffStat for git repos', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-status-'))
+    const plainDir = path.join(tmpDir, 'plain')
+    const missingDir = path.join(tmpDir, 'does-not-exist')
+    const repoDir = path.join(tmpDir, 'repo')
+
+    try {
+      fs.mkdirSync(plainDir, { recursive: true })
+      initGitRepo(repoDir, true)
+
+      assert.deepEqual(getWorktreeGitStatus(null), {
+        isGitRepo: false,
+        branch: null,
+        worktreePath: null,
+        changedFiles: [],
+        diffStat: '',
+      })
+      assert.deepEqual(getWorktreeGitStatus(missingDir), {
+        isGitRepo: false,
+        branch: null,
+        worktreePath: missingDir,
+        changedFiles: [],
+        diffStat: '',
+      })
+      assert.deepEqual(getWorktreeGitStatus(plainDir), {
+        isGitRepo: false,
+        branch: null,
+        worktreePath: plainDir,
+        changedFiles: [],
+        diffStat: '',
+      })
+
+      const cleanStatus = getWorktreeGitStatus(repoDir)
+      assert.equal(cleanStatus.isGitRepo, true)
+      assert.ok(cleanStatus.branch)
+      assert.equal(cleanStatus.worktreePath, repoDir)
+      assert.deepEqual(cleanStatus.changedFiles, [])
+      assert.equal(cleanStatus.diffStat, '')
+
+      // Modify tracked file and add untracked file
+      fs.writeFileSync(path.join(repoDir, 'README.md'), '# Test Repo\nUpdated line\n', 'utf8')
+      fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'hello\n', 'utf8')
+
+      const dirtyStatus = getWorktreeGitStatus(repoDir)
+      assert.equal(dirtyStatus.isGitRepo, true)
+      assert.equal(dirtyStatus.branch, cleanStatus.branch)
+      assert.deepEqual(dirtyStatus.changedFiles, [
+        { status: 'M', path: 'README.md' },
+        { status: '??', path: 'notes.txt' },
+      ])
+      assert.match(dirtyStatus.diffStat, /README\.md/)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

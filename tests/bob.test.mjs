@@ -816,4 +816,127 @@ describe('server/bob.ts', () => {
     assert.equal(result.status, 'cancelled')
     assert.deepEqual(runner.getActiveRunIds(), [])
   })
+
+  it('createBobRunner emits accumulated onDelta text (even without onActivity) and resets on tool_use/tool_result', async () => {
+    const deltas = []
+    const stream = [
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'Let me ' }),
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'check.' }),
+      JSON.stringify({
+        type: 'tool_use',
+        tool_name: 'read_file',
+        parameters: { path: '/repo/a.ts' },
+      }),
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'Between tools' }),
+      JSON.stringify({ type: 'tool_result', status: 'success', output: 'ok' }),
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'Final ' }),
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'answer!' }),
+      JSON.stringify({
+        type: 'result',
+        status: 'success',
+        stats: { task_id: 'delta-task-1', session_costs: 0.01 },
+      }),
+    ].join('\n') + '\n'
+
+    const runner = createBobRunner({
+      spawnFn: () => {
+        const child = createFakeChild()
+        setImmediate(() => {
+          const mid = Math.floor(stream.length / 2)
+          child.stdout.write(stream.slice(0, mid))
+          setTimeout(() => {
+            child.stdout.write(stream.slice(mid))
+            child.stdout.end()
+            child.emit('close', 0, null)
+          }, 5)
+        })
+        return child
+      },
+    })
+
+    const res = await runner.run({
+      runId: 'run-delta-only',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'go',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      onDelta: (text) => deltas.push(text),
+    })
+
+    assert.equal(res.status, 'completed')
+    assert.deepEqual(deltas, [
+      'Let me ',
+      'Let me check.',
+      'Between tools',
+      'Final ',
+      'Final answer!',
+    ])
+  })
+
+  it('createBobRunner emits fallback activity message before retrying a failed resumed session', async () => {
+    const activities = []
+    let attempt = 0
+    const runner = createBobRunner({
+      spawnFn: () => {
+        attempt += 1
+        const child = createFakeChild()
+        setImmediate(() => {
+          if (attempt === 1) {
+            child.stderr.write('resume failed')
+            child.emit('close', 1, null)
+          } else {
+            child.stdout.write(
+              JSON.stringify({
+                type: 'result',
+                status: 'completed',
+                last_message: 'Fresh retry ok',
+                stats: { session_costs: 0.02, task_id: 'fresh-session-1' },
+              }) + '\n',
+            )
+            child.stdout.end()
+            child.emit('close', 0, null)
+          }
+        })
+        return child
+      },
+    })
+
+    const res = await runner.run({
+      runId: 'run-resume-act',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        bob_session_id: 'stale-sess',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'resume prompt',
+      fallbackPrompt: 'fresh prompt',
+      resumeSessionId: 'stale-sess',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      onActivity: (label) => activities.push(label),
+    })
+
+    assert.equal(res.status, 'completed')
+    assert.equal(attempt, 2)
+    assert.ok(activities.includes('Resumed session failed — retrying fresh…'))
+  })
 })

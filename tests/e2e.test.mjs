@@ -833,4 +833,105 @@ describe('Owlery HTTP E2E flow', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('supports POST /api/runs/:runId/retry and GET /api/tasks/:taskId/git', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-retry-git-e2e-'))
+    const repoDir = path.join(dir, 'repo')
+    const wtRoot = path.join(dir, 'worktrees')
+    const dbPath = path.join(dir, 'retry-git.sqlite')
+
+    fs.mkdirSync(repoDir, { recursive: true })
+    execFileSync('git', ['-C', repoDir, 'init'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Owlery Test'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' })
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Retry Repo\n', 'utf8')
+    execFileSync('git', ['-C', repoDir, 'add', 'README.md'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', repoDir, 'commit', '--no-gpg-sign', '-m', 'init'], { stdio: 'ignore' })
+
+    let callCount = 0
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      worktreeRoot: wtRoot,
+      port: 0,
+      host: '127.0.0.1',
+      spawnFn: () => {
+        callCount += 1
+        return makeFakeChild({
+          type: 'result',
+          status: callCount === 1 ? 'failed' : 'completed',
+          last_message: callCount === 1 ? '' : 'Recovered on retry',
+          stats: { session_costs: 0.01 },
+        })
+      },
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const projectRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'RetryGit',
+        path: repoDir,
+      })
+      const projectId = projectRes.json.id
+      const builderRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/agents`, {
+        name: 'builder',
+        role_prompt: 'Build stuff.',
+      })
+      const builderId = builderRes.json.id
+
+      const taskRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+        title: 'Retry git status',
+      })
+      const taskId = taskRes.json.id
+      const wtPath = taskRes.json.worktree_path
+
+      // Modify a file inside the task worktree and verify GET /api/tasks/:taskId/git
+      fs.writeFileSync(path.join(wtPath, 'README.md'), '# Retry Repo\nChanged\n', 'utf8')
+      const gitRes = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/git`)
+      assert.equal(gitRes.status, 200)
+      assert.equal(gitRes.json.isGitRepo, true)
+      assert.equal(gitRes.json.branch, taskRes.json.branch_name)
+      assert.equal(gitRes.json.worktreePath, wtPath)
+      assert.deepEqual(gitRes.json.changedFiles, [{ status: 'M', path: 'README.md' }])
+      assert.match(gitRes.json.diffStat, /README\.md/)
+
+      const missingGitRes = await requestJson(baseUrl, 'GET', '/api/tasks/missing-id/git')
+      assert.equal(missingGitRes.status, 404)
+
+      // Initial wake fails -> retry succeeds with 201
+      const wakeRes = await requestJson(baseUrl, 'POST', `/api/agents/${builderId}/wake`, {
+        prompt: 'Do task',
+        task_id: taskId,
+      })
+      assert.equal(wakeRes.status, 201)
+      await app.bus.waitForIdle()
+
+      const retryRes = await requestJson(baseUrl, 'POST', `/api/runs/${wakeRes.json.id}/retry`)
+      assert.equal(retryRes.status, 201)
+      assert.notEqual(retryRes.json.id, wakeRes.json.id)
+      await app.bus.waitForIdle()
+      assert.equal(app.db.getRun(retryRes.json.id).status, 'completed')
+
+      // 404 for unknown run
+      const missingRetryRes = await requestJson(baseUrl, 'POST', '/api/runs/missing-run/retry')
+      assert.equal(missingRetryRes.status, 404)
+
+      // 409 when agent paused
+      await requestJson(baseUrl, 'PATCH', `/api/agents/${builderId}`, { status: 'paused' })
+      const pausedRetryRes = await requestJson(baseUrl, 'POST', `/api/runs/${wakeRes.json.id}/retry`)
+      assert.equal(pausedRetryRes.status, 409)
+
+      // 409 when task done
+      await requestJson(baseUrl, 'PATCH', `/api/agents/${builderId}`, { status: 'idle' })
+      await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/complete`, { saveToMemory: false })
+      const doneRetryRes = await requestJson(baseUrl, 'POST', `/api/runs/${wakeRes.json.id}/retry`)
+      assert.equal(doneRetryRes.status, 409)
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

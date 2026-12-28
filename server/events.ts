@@ -44,6 +44,20 @@ function makeLaneKey(agentId: string, taskId: string | null): string {
   return `${taskId ?? 'project'}:${agentId}`
 }
 
+function normalizeText(value: string): string {
+  return value.trim().replace(/\s+/g, ' ')
+}
+
+function extractTriggerPrompt(fullPrompt: string): string {
+  const match = fullPrompt.match(
+    /## Trigger\r?\n([\s\S]*?)\r?\n\r?\n## (?:Owlery Collaboration Tools|Tools)\b/,
+  )
+  if (match && match[1].trim()) {
+    return match[1].trim()
+  }
+  return fullPrompt
+}
+
 export function parseMentions(body: string): string[] {
   const stripped = body
     .replace(/```[\s\S]*?```/g, ' ')
@@ -332,6 +346,19 @@ export function createEventBus(options: EventBusOptions) {
               },
             })
           },
+          onDelta: (text) => {
+            emit({
+              type: 'run.delta',
+              projectId: project.id,
+              payload: {
+                runId: item.runId,
+                taskId: item.taskId,
+                agentId: agent.id,
+                agentName: agent.name,
+                text,
+              },
+            })
+          },
         })
       } finally {
         activeRunIdByKey.delete(laneKey)
@@ -437,32 +464,79 @@ export function createEventBus(options: EventBusOptions) {
         const body = result.output.trim()
         const mentions = parseMentions(body)
         const projectAgents = db.listAgents(project.id)
-        const selfLower = (latestAgent?.name ?? agent.name).toLowerCase()
+        const selfName = latestAgent?.name ?? agent.name
+        const selfLower = selfName.toLowerCase()
         const hasOtherAgentMention = mentions.some(
           (m) => m !== selfLower && projectAgents.some((a) => a.name.toLowerCase() === m),
         )
         const replyChannel: MessageChannel =
           hasOtherAgentMention || item.triggerMessage?.channel === 'agents' ? 'agents' : 'user'
 
-        const replyMsg = db.createMessage({
-          project_id: project.id,
-          task_id: item.taskId,
-          thread_id: item.triggerMessage?.thread_id ?? null,
-          author_type: 'agent',
-          author_name: latestAgent?.name ?? agent.name,
-          body,
-          channel: replyChannel,
-          event_type: null,
-          mentions,
-          hop_count: item.hopCount + 1,
-        })
-        emit({ type: 'message.created', projectId: project.id, payload: replyMsg })
-        dispatchMessage(replyMsg)
+        const runMessages = db
+          .listMessages(project.id, undefined, undefined, item.taskId)
+          .filter(
+            (m) =>
+              m.created_at >= startedAt &&
+              m.author_type === 'agent' &&
+              m.author_name.toLowerCase() === selfLower,
+          )
+        const runApprovals = db
+          .listApprovals(project.id)
+          .filter(
+            (a) =>
+              a.created_at >= startedAt &&
+              a.task_id === item.taskId &&
+              (a.agent_id === agent.id || a.agent_name.toLowerCase() === selfLower),
+          )
+
+        const notifiedPeers = new Set<string>()
+        for (const msg of runMessages) {
+          for (const m of msg.mentions) {
+            const lower = m.toLowerCase()
+            if (lower !== selfLower) notifiedPeers.add(lower)
+          }
+          if (msg.event_type) {
+            for (const candidate of projectAgents) {
+              const lower = candidate.name.toLowerCase()
+              if (lower !== selfLower && candidate.subscriptions.includes(msg.event_type)) {
+                notifiedPeers.add(lower)
+              }
+            }
+          }
+        }
+
+        const runUserMessages = runMessages.filter((m) => m.channel === 'user')
+        const lastUserMsg = runUserMessages.at(-1)
+        const normalizedBody = normalizeText(body)
+        const isDuplicateUserPost =
+          Boolean(lastUserMsg && normalizeText(lastUserMsg.body) === normalizedBody) ||
+          runApprovals.some(
+            (a) =>
+              normalizeText(a.brief) === normalizedBody ||
+              normalizeText(a.title) === normalizedBody,
+          )
+
+        if (!isDuplicateUserPost) {
+          const replyMsg = db.createMessage({
+            project_id: project.id,
+            task_id: item.taskId,
+            thread_id: item.triggerMessage?.thread_id ?? null,
+            author_type: 'agent',
+            author_name: selfName,
+            body,
+            channel: replyChannel,
+            event_type: null,
+            mentions,
+            hop_count: item.hopCount + 1,
+          })
+          emit({ type: 'message.created', projectId: project.id, payload: replyMsg })
+          dispatchMessage(replyMsg, notifiedPeers.size > 0 ? notifiedPeers : undefined)
+        }
       }
     }
   }
 
-  function dispatchMessage(message: Message): Run[] {
+  function dispatchMessage(message: Message, excludeAgentNames?: Set<string>): Run[] {
     if (message.task_id) {
       const task = db.getTask(message.task_id)
       if (!task || task.status === 'done') return []
@@ -470,10 +544,14 @@ export function createEventBus(options: EventBusOptions) {
 
     const agents = db.listAgents(message.project_id)
     const mentionSet = new Set(message.mentions.map((m) => m.toLowerCase()))
+    const excludedSet = excludeAgentNames
+      ? new Set(Array.from(excludeAgentNames, (n) => n.toLowerCase()))
+      : null
 
     const matching = agents.filter((agent) => {
       if (agent.status === 'paused') return false
       const lowerName = agent.name.toLowerCase()
+      if (excludedSet?.has(lowerName)) return false
       if (message.author_type === 'agent' && message.author_name.toLowerCase() === lowerName) {
         return false
       }
@@ -568,6 +646,37 @@ export function createEventBus(options: EventBusOptions) {
     return existing
   }
 
+  function retryRun(runId: string): Run {
+    const existing = db.getRun(runId)
+    if (!existing) {
+      throw makeHttpError('Run not found', 404)
+    }
+    const agent = db.getAgent(existing.agent_id)
+    if (!agent) {
+      throw makeHttpError('Agent not found', 404)
+    }
+    if (agent.status === 'paused') {
+      throw makeHttpError(`Agent "${agent.name}" is paused`, 409)
+    }
+    if (existing.task_id) {
+      const task = db.getTask(existing.task_id)
+      if (!task || task.project_id !== agent.project_id) {
+        throw makeHttpError('Task not found in this project', 404)
+      }
+      if (task.status === 'done') {
+        throw makeHttpError(`Task "${task.title}" is already completed`, 409)
+      }
+    }
+
+    const triggerMessage = existing.trigger_message_id
+      ? db.getMessage(existing.trigger_message_id)
+      : null
+    const promptOverride = triggerMessage ? null : extractTriggerPrompt(existing.prompt)
+    const hopCount = triggerMessage ? triggerMessage.hop_count : 0
+
+    return enqueueTask(agent, triggerMessage, promptOverride, hopCount, existing.task_id)
+  }
+
   async function waitForIdle(): Promise<void> {
     while (workerPromises.size > 0 || queues.size > 0) {
       const pending = Array.from(workerPromises)
@@ -581,6 +690,7 @@ export function createEventBus(options: EventBusOptions) {
     dispatchMessage,
     wakeAgent,
     cancelRun,
+    retryRun,
     waitForIdle,
     getActiveRunIdForAgent: (agentId: string, taskId: string | null = null) =>
       activeRunIdByKey.get(makeLaneKey(agentId, taskId)) ?? null,
