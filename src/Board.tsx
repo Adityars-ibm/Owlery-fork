@@ -4,7 +4,6 @@ import {
   ArrowDown,
   ArrowRight,
   AtSign,
-  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -18,13 +17,16 @@ import {
   Loader2,
   MessageSquare,
   MessagesSquare,
+  Plus,
   RotateCcw,
   Send,
+  Square,
   Tag,
   User,
   Wrench,
   X,
 } from 'lucide-react';
+import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import {
   postMessage,
   type Agent,
@@ -204,6 +206,7 @@ export function Board({
 
   const [body, setBody] = useState('');
   const [eventType, setEventType] = useState('');
+  const [showEventInput, setShowEventInput] = useState(false);
   const [sending, setSending] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
@@ -297,6 +300,7 @@ export function Board({
   }, [agents, mentionQuery, isTaskDone]);
 
   const mentionPopoverOpen = mentionQuery !== null && mentionMatches.length > 0;
+  const eventInputVisible = isAgentBoard || showEventInput || eventType.length > 0;
 
   const sortedMessages = useMemo(() => {
     const copy = [...messages];
@@ -461,6 +465,7 @@ export function Board({
     setShowJumpButton(false);
     setMentionQuery(null);
     setMentionIndex(0);
+    setShowEventInput(false);
   }, [projectId, draftKey]);
 
   const handleScroll = () => {
@@ -631,6 +636,7 @@ export function Board({
       if (activeDraftKeyRef.current === sendDraftKey) {
         setBody('');
         setEventType('');
+        setShowEventInput(false);
       }
       isNearBottomRef.current = true;
       onRefresh();
@@ -677,10 +683,6 @@ export function Board({
   return (
     <div className={`board-layout board-channel-${channel}`}>
       <div className="board-subheader">
-        <span className="board-subheader-title">
-          {isAgentBoard ? <MessagesSquare size={13} /> : <MessageSquare size={13} />}
-          {isAgentBoard ? 'Agent Chat' : 'Chat'}
-        </span>
         <span className="board-subheader-desc">
           {isAgentBoard
             ? 'Internal agent-to-agent handoffs, events, and technical chatter for this task.'
@@ -699,9 +701,9 @@ export function Board({
             return (
               <span key={run.id} className="working-pill">
                 {run.status === 'running' ? (
-                  <Loader2 size={12} className="spin" />
+                  <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                 ) : (
-                  <Clock size={12} />
+                  <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 )}
                 <span>@{label}</span>
                 {run.status === 'running' && liveActivity ? (
@@ -724,7 +726,7 @@ export function Board({
                     });
                   }}
                 >
-                  <X size={11} />
+                  <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 </button>
               </span>
             );
@@ -732,267 +734,287 @@ export function Board({
         </div>
       )}
 
-      <div className="message-feed" ref={feedRef} onScroll={handleScroll}>
-        {sortedMessages.length === 0 && streamingRuns.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              {isAgentBoard ? <MessagesSquare size={22} /> : <MessageSquare size={22} />}
-            </div>
-            <h3>{isAgentBoard ? 'No agent traffic yet' : 'No messages yet'}</h3>
-            <p>
-              {isAgentBoard ? (
-                <>
-                  Agent-to-agent handoffs with <code>@mentions</code> or subscribed events in this
-                  task will appear here.
-                </>
-              ) : (
-                <>
-                  Send a message in this task room and tag an agent with <code>@name</code>. Final
-                  summaries and decisions land here.
-                </>
-              )}
-            </p>
-            {!isAgentBoard && !isTaskDone && (
-              <div className="starter-chips">
-                {TASK_STARTERS.map((starter) => (
-                  <button
-                    key={starter.label}
-                    type="button"
-                    className="starter-chip"
-                    onClick={() => applyTaskStarter(starter.prompt)}
-                  >
-                    {starter.label}
-                  </button>
-                ))}
+      <div className="message-feed-wrap">
+        <div className="message-feed" ref={feedRef} onScroll={handleScroll}>
+          {sortedMessages.length === 0 && streamingRuns.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-state-icon">
+                {isAgentBoard ? (
+                  <MessagesSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
+                ) : (
+                  <MessageSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
+                )}
               </div>
-            )}
-          </div>
-        ) : (
-          <>
-            {sortedMessages.map((msg) => {
-              const matchedCompletedRun = completedRunByMsgId.get(msg.id);
-              const matchedFailedRun = failedRunByMsgId.get(msg.id);
-              const isCopied = copiedMsgId === msg.id;
-              const isRetrying = matchedFailedRun ? retryingRunId === matchedFailedRun.id : false;
-
-              return (
-                <article key={msg.id} className={`message-card author-${msg.author_type}`}>
-                  <div className="message-meta">
-                    <span className={`message-author ${msg.author_type}`}>
-                      {msg.author_type === 'user' && <User size={13} />}
-                      {msg.author_type === 'agent' && <Bot size={13} />}
-                      {msg.author_type === 'system' && <Cpu size={13} />}
-                      {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
-                    </span>
-
-                    {msg.event_type && (
-                      <span className="badge-event" title="Event type">
-                        <Tag size={10} style={{ marginRight: 4, verticalAlign: '-1px' }} />
-                        {msg.event_type}
-                      </span>
-                    )}
-
-                    {msg.hop_count > 0 && (
-                      <span className="hop-badge" title="Agent handoff hop count">
-                        hop {msg.hop_count}
-                      </span>
-                    )}
-
-                    <span className="message-time">{formatTimestamp(msg.created_at)}</span>
-
+              <h3>{isAgentBoard ? 'No agent traffic yet' : 'No messages yet'}</h3>
+              <p>
+                {isAgentBoard ? (
+                  <>
+                    Agent-to-agent handoffs with <code className="inline-code-hint">@mentions</code>{' '}
+                    or subscribed events in this task will appear here.
+                  </>
+                ) : (
+                  <>
+                    Send a message in this task room and tag an agent with{' '}
+                    <code className="inline-code-hint">@name</code>. Final summaries and decisions
+                    land here.
+                  </>
+                )}
+              </p>
+              {!isAgentBoard && !isTaskDone && (
+                <div className="starter-chips">
+                  {TASK_STARTERS.map((starter) => (
                     <button
+                      key={starter.label}
                       type="button"
-                      className={`msg-copy-btn${isCopied ? ' copied' : ''}`}
-                      onClick={() => void handleCopyMessage(msg)}
-                      title={isCopied ? 'Copied' : 'Copy message'}
-                      aria-label={isCopied ? 'Copied message' : 'Copy message'}
+                      className="starter-chip"
+                      onClick={() => applyTaskStarter(starter.prompt)}
                     >
-                      {isCopied ? <Check size={11} /> : <Copy size={11} />}
-                      <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                      {starter.label}
                     </button>
-                  </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {sortedMessages.map((msg) => {
+                const matchedCompletedRun = completedRunByMsgId.get(msg.id);
+                const matchedFailedRun = failedRunByMsgId.get(msg.id);
+                const isCopied = copiedMsgId === msg.id;
+                const isRetrying = matchedFailedRun ? retryingRunId === matchedFailedRun.id : false;
 
-                  <div className="message-body">
-                    <Markdown
-                      content={msg.body}
-                      knownAgentNames={knownAgentNames}
-                      projectPath={projectPath}
-                    />
-                  </div>
-
-                  {msg.mentions.length > 0 && (
-                    <div className="message-footer-mentions">
-                      <span>Mentions:</span>
-                      {msg.mentions.map((mention) => (
-                        <span key={mention} className="mention-chip">
-                          @{mention}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {matchedCompletedRun && (
-                    <div className="message-run-footer">
-                      <span className="message-run-stat" title="Run duration">
-                        <Clock size={11} />
-                        {formatRunDuration(
-                          matchedCompletedRun.started_at,
-                          matchedCompletedRun.finished_at
+                return (
+                  <article key={msg.id} className={`message-card author-${msg.author_type}`}>
+                    <div className="message-meta">
+                      <span className={`message-author ${msg.author_type}`}>
+                        {msg.author_type === 'user' && (
+                          <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         )}
+                        {msg.author_type === 'agent' && (
+                          <AgentIcon name={msg.author_name} size={ICON_SIZE.sm} />
+                        )}
+                        {msg.author_type === 'system' && (
+                          <Cpu size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
                       </span>
-                      <span className="message-run-stat" title="Estimated run cost">
-                        <DollarSign size={11} />
-                        {matchedCompletedRun.cost_usd.toFixed(4)}
-                      </span>
-                      {onOpenRuns && (
+
+                      {msg.event_type && (
+                        <span className="badge-event" title="Event type">
+                          <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          {msg.event_type}
+                        </span>
+                      )}
+
+                      {msg.hop_count > 0 && (
+                        <span className="hop-badge" title="Agent handoff hop count">
+                          hop {msg.hop_count}
+                        </span>
+                      )}
+
+                      <span className="message-time">{formatTimestamp(msg.created_at)}</span>
+
+                      <button
+                        type="button"
+                        className={`msg-copy-btn${isCopied ? ' copied' : ''}`}
+                        onClick={() => void handleCopyMessage(msg)}
+                        title={isCopied ? 'Copied' : 'Copy message'}
+                        aria-label={isCopied ? 'Copied message' : 'Copy message'}
+                      >
+                        {isCopied ? (
+                          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        ) : (
+                          <Copy size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+
+                    <div className="message-body">
+                      <Markdown
+                        content={msg.body}
+                        knownAgentNames={knownAgentNames}
+                        projectPath={projectPath}
+                      />
+                    </div>
+
+                    {msg.mentions.length > 0 && (
+                      <div className="message-footer-mentions">
+                        <span>Mentions:</span>
+                        {msg.mentions.map((mention) => (
+                          <span key={mention} className="mention-chip">
+                            @{mention}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {matchedCompletedRun && (
+                      <div className="message-run-footer">
+                        <span className="message-run-stat" title="Run duration">
+                          <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          {formatRunDuration(
+                            matchedCompletedRun.started_at,
+                            matchedCompletedRun.finished_at
+                          )}
+                        </span>
+                        <span className="message-run-stat" title="Estimated run cost">
+                          <DollarSign size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          {matchedCompletedRun.cost_usd.toFixed(4)}
+                        </span>
+                        {onOpenRuns && (
+                          <button
+                            type="button"
+                            className="message-run-link"
+                            onClick={onOpenRuns}
+                          >
+                            <span>View run</span>
+                            <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {matchedFailedRun && onRetryRun && !isTaskDone && (
+                      <div className="message-retry-row">
                         <button
                           type="button"
-                          className="message-run-link"
-                          onClick={onOpenRuns}
+                          className="btn btn-sm"
+                          disabled={isRetrying}
+                          onClick={() => void handleRetryRun(matchedFailedRun.id)}
                         >
-                          <span>View run</span>
-                          <ExternalLink size={10} />
+                          {isRetrying ? (
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          {isRetrying ? 'Retrying...' : 'Retry'}
                         </button>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
 
-                  {matchedFailedRun && onRetryRun && !isTaskDone && (
-                    <div className="message-retry-row">
+              {streamingRuns.map((run) => {
+                const agent = agentById.get(run.agent_id);
+                const label = agent?.name ?? run.agent_id.slice(0, 8);
+                const streamText = streamingTextByRunId?.[run.id] ?? '';
+                const steps = activityLogByRunId?.[run.id] ?? [];
+                const latestStep =
+                  steps.length > 0 ? steps[steps.length - 1] : runActivityByRunId[run.id];
+                const isStepsExpanded = expandedStepRunIds.has(run.id);
+                const isCancelling = cancellingRunId === run.id;
+
+                return (
+                  <article
+                    key={`stream-${run.id}`}
+                    className="message-card author-agent streaming"
+                    aria-live="polite"
+                  >
+                    <div className="message-meta">
+                      <span className="message-author agent">
+                        <AgentIcon name={label} size={ICON_SIZE.sm} />@{label}
+                      </span>
+                      <span className="streaming-live-badge">
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        streaming
+                      </span>
                       <button
                         type="button"
-                        className="btn btn-sm"
-                        disabled={isRetrying}
-                        onClick={() => void handleRetryRun(matchedFailedRun.id)}
+                        className="streaming-cancel-btn"
+                        disabled={isCancelling}
+                        aria-label={`Cancel ${label} run`}
+                        onClick={() => {
+                          setCancellingRunId(run.id);
+                          void Promise.resolve(onCancelRun(run.id)).finally(() => {
+                            setCancellingRunId((prev) => (prev === run.id ? null : prev));
+                          });
+                        }}
                       >
-                        {isRetrying ? (
-                          <Loader2 size={12} className="spin" />
-                        ) : (
-                          <RotateCcw size={12} />
-                        )}
-                        {isRetrying ? 'Retrying...' : 'Retry'}
+                        <X size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        <span>{isCancelling ? 'Cancelling...' : 'Cancel'}</span>
                       </button>
                     </div>
-                  )}
-                </article>
-              );
-            })}
 
-            {streamingRuns.map((run) => {
-              const agent = agentById.get(run.agent_id);
-              const label = agent?.name ?? run.agent_id.slice(0, 8);
-              const streamText = streamingTextByRunId?.[run.id] ?? '';
-              const steps = activityLogByRunId?.[run.id] ?? [];
-              const latestStep = steps.length > 0 ? steps[steps.length - 1] : runActivityByRunId[run.id];
-              const isStepsExpanded = expandedStepRunIds.has(run.id);
-              const isCancelling = cancellingRunId === run.id;
-
-              return (
-                <article
-                  key={`stream-${run.id}`}
-                  className="message-card author-agent streaming"
-                  aria-live="polite"
-                >
-                  <div className="message-meta">
-                    <span className="message-author agent">
-                      <Bot size={13} />@{label}
-                    </span>
-                    <span className="streaming-live-badge">
-                      <Loader2 size={10} className="spin" />
-                      streaming
-                    </span>
-                    <button
-                      type="button"
-                      className="streaming-cancel-btn"
-                      disabled={isCancelling}
-                      aria-label={`Cancel ${label} run`}
-                      onClick={() => {
-                        setCancellingRunId(run.id);
-                        void Promise.resolve(onCancelRun(run.id)).finally(() => {
-                          setCancellingRunId((prev) => (prev === run.id ? null : prev));
-                        });
-                      }}
-                    >
-                      <X size={11} />
-                      <span>{isCancelling ? 'Cancelling...' : 'Cancel'}</span>
-                    </button>
-                  </div>
-
-                  {steps.length > 0 && (
-                    <div className="streaming-steps">
-                      <button
-                        type="button"
-                        className="streaming-steps-toggle"
-                        aria-expanded={isStepsExpanded}
-                        onClick={() => toggleStepsExpanded(run.id)}
-                      >
-                        {isStepsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        <Wrench size={11} />
-                        <span className="streaming-steps-count">
-                          {steps.length} {steps.length === 1 ? 'step' : 'steps'}
-                        </span>
-                        {!isStepsExpanded && latestStep && (
-                          <span className="streaming-steps-latest" title={latestStep}>
-                            {latestStep}
+                    {steps.length > 0 && (
+                      <div className="streaming-steps">
+                        <button
+                          type="button"
+                          className="streaming-steps-toggle"
+                          aria-expanded={isStepsExpanded}
+                          onClick={() => toggleStepsExpanded(run.id)}
+                        >
+                          {isStepsExpanded ? (
+                            <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          ) : (
+                            <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          <Wrench size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          <span className="streaming-steps-count">
+                            {steps.length} {steps.length === 1 ? 'step' : 'steps'}
                           </span>
+                          {!isStepsExpanded && latestStep && (
+                            <span className="streaming-steps-latest" title={latestStep}>
+                              {latestStep}
+                            </span>
+                          )}
+                        </button>
+                        {isStepsExpanded && (
+                          <ol className="streaming-steps-list">
+                            {steps.map((step, idx) => (
+                              <li key={`${run.id}-step-${idx}`} className="streaming-step-item">
+                                {step}
+                              </li>
+                            ))}
+                          </ol>
                         )}
-                      </button>
-                      {isStepsExpanded && (
-                        <ol className="streaming-steps-list">
-                          {steps.map((step, idx) => (
-                            <li key={`${run.id}-step-${idx}`} className="streaming-step-item">
-                              {step}
-                            </li>
-                          ))}
-                        </ol>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    )}
 
-                  <div className="message-body streaming-output">
-                    {streamText.trim().length > 0 ? (
-                      <>
-                        <Markdown
-                          content={streamText}
-                          knownAgentNames={knownAgentNames}
-                          projectPath={projectPath}
-                        />
+                    <div className="message-body streaming-output">
+                      {streamText.trim().length > 0 ? (
+                        <>
+                          <Markdown
+                            content={streamText}
+                            knownAgentNames={knownAgentNames}
+                            projectPath={projectPath}
+                          />
+                          <span className="streaming-cursor-row">
+                            <span className="streaming-cursor" aria-hidden="true" />
+                          </span>
+                        </>
+                      ) : (
                         <span className="streaming-cursor-row">
                           <span className="streaming-cursor" aria-hidden="true" />
+                          <span>{latestStep || 'Working...'}</span>
                         </span>
-                      </>
-                    ) : (
-                      <span className="streaming-cursor-row">
-                        <span className="streaming-cursor" aria-hidden="true" />
-                        <span>{latestStep || 'Working...'}</span>
-                      </span>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </>
+          )}
+        </div>
+
+        {showJumpButton && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm jump-latest-btn"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            <ArrowDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            Jump to latest
+          </button>
         )}
       </div>
-
-      {showJumpButton && (
-        <button
-          type="button"
-          className="btn btn-primary btn-sm jump-latest-btn"
-          onClick={() => scrollToBottom('smooth')}
-        >
-          <ArrowDown size={13} />
-          Jump to latest
-        </button>
-      )}
 
       {visiblePendingApprovals.length > 0 && (
         <section className="inline-approvals-strip" aria-label="Pending approvals">
           <div className="inline-approvals-heading">
-            <Inbox size={12} />
-            <span>
-              Needs You ({visiblePendingApprovals.length})
-            </span>
+            <Inbox size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+            <span>Needs You ({visiblePendingApprovals.length})</span>
           </div>
           {visiblePendingApprovals.map((approval) => {
             const isDeciding = decidingApprovalId === approval.id;
@@ -1005,7 +1027,7 @@ export function Board({
                     <span className="mention-chip">@{approval.agent_name}</span>
                     {approval.next_agent && (
                       <span className="inline-approval-meta">
-                        <ArrowRight size={11} />
+                        <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         <span>@{approval.next_agent}</span>
                       </span>
                     )}
@@ -1043,7 +1065,9 @@ export function Board({
                       disabled={isDeciding || !onDecideApproval}
                       onClick={() => void handleDecideApproval(approval.id, 'rejected')}
                     >
-                      {isDeciding && <Loader2 size={11} className="spin" />}
+                      {isDeciding && (
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      )}
                       Request Changes
                     </button>
                     <button
@@ -1052,7 +1076,9 @@ export function Board({
                       disabled={isDeciding || !onDecideApproval}
                       onClick={() => void handleDecideApproval(approval.id, 'approved')}
                     >
-                      {isDeciding && <Loader2 size={11} className="spin" />}
+                      {isDeciding && (
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      )}
                       Approve &amp; Continue
                     </button>
                   </div>
@@ -1062,10 +1088,9 @@ export function Board({
           })}
         </section>
       )}
-
       {isTaskDone ? (
         <div className="composer composer-readonly" role="status">
-          <CheckCircle2 size={15} />
+          <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
           <span>This task is completed and read-only. Create a new task to start a fresh run.</span>
         </div>
       ) : (
@@ -1074,7 +1099,7 @@ export function Board({
             <div className="composer-mentions">
               <span className="composer-label">Quick tag:</span>
               {agents.length === 0 ? (
-                <span className="field-hint">Create agents in Project → Agents</span>
+                <span className="field-hint">Create agents in Workspace → Agents</span>
               ) : (
                 agents.map((agent) => (
                   <button
@@ -1084,21 +1109,22 @@ export function Board({
                     onClick={() => insertMention(agent.name)}
                     title={`Insert @${agent.name}`}
                   >
-                    <AtSign size={10} />
-                    {agent.name}
+                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
                   </button>
                 ))
               )}
             </div>
 
-            <input
-              type="text"
-              className={`input input-mono composer-event-input${isAgentBoard ? ' prominent' : ' subtle'}`}
-              placeholder={isAgentBoard ? 'event_type (e.g. review-requested)' : 'event (optional)'}
-              aria-label="Optional event type"
-              value={eventType}
-              onChange={(e) => setDraftEventType(e.target.value)}
-            />
+            {isAgentBoard && (
+              <input
+                type="text"
+                className="input input-mono composer-event-input prominent"
+                placeholder="event_type (e.g. review-requested)"
+                aria-label="Optional event type"
+                value={eventType}
+                onChange={(e) => setDraftEventType(e.target.value)}
+              />
+            )}
           </div>
 
           {body.trim().length > 0 && willWakeAgents.length === 0 && (
@@ -1130,93 +1156,130 @@ export function Board({
                 <span className="will-wake-label">Will wake:</span>
                 {willWakeAgents.map((agent) => (
                   <span key={agent.id} className="mention-chip">
-                    @{agent.name}
+                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
                   </span>
                 ))}
               </div>
               {willWakeAgents.length > 1 && (
                 <div className="will-wake-warning">
-                  <AlertTriangle size={12} />
+                  <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                   <span>
-                    Multiple agents will run in parallel — remove <code>@</code> from names you
-                    only want to reference.
+                    Multiple agents will run in parallel — remove{' '}
+                    <code className="inline-code-hint">@</code> from names you only want to
+                    reference.
                   </span>
                 </div>
               )}
             </div>
           )}
 
-          <div className="composer-input-row">
-            <div className="composer-textarea-wrap">
-              {mentionPopoverOpen && (
-                <div className="mention-popover" role="listbox" aria-label="Agent mentions">
-                  {mentionMatches.map((agent, idx) => {
-                    const isActive = idx === mentionIndex;
-                    const firstLine = agent.role_prompt.split('\n')[0] ?? '';
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isActive}
-                        className={`mention-option${isActive ? ' active' : ''}`}
-                        onMouseEnter={() => setMentionIndex(idx)}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          applyMentionSelection(agent.name);
-                        }}
-                      >
-                        <div className="mention-option-top">
-                          <span className="mention-option-handle">@{agent.name}</span>
-                          <span className={`badge badge-${agent.status}`}>{agent.status}</span>
-                        </div>
-                        {firstLine && <div className="mention-option-role">{firstLine}</div>}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              <textarea
-                ref={textareaRef}
-                className="textarea composer-textarea"
-                placeholder={
-                  isAgentBoard
-                    ? 'Post an internal handoff or event… e.g. @reviewer check the latest diff'
-                    : 'Message your team in this task… e.g. @researcher investigate caching options'
-                }
-                value={body}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const cursor = e.target.selectionStart ?? val.length;
-                  setDraftBody(val);
-                  const detected = detectActiveMention(val, cursor);
-                  setMentionQuery(detected);
-                  setMentionIndex(0);
-                }}
-                onClick={(e) => {
-                  const el = e.currentTarget;
-                  const detected = detectActiveMention(el.value, el.selectionStart ?? el.value.length);
-                  setMentionQuery(detected);
-                  setMentionIndex(0);
-                }}
-                onBlur={() => {
-                  setMentionQuery(null);
-                }}
-                onKeyDown={handleKeyDown}
-              />
-            </div>
-            <div className="composer-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleSend()}
-                disabled={sending || !body.trim()}
-              >
-                {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-                {sending ? 'Sending...' : 'Send'}
-              </button>
+          <div className="composer-textarea-wrap">
+            {mentionPopoverOpen && (
+              <div className="mention-popover" role="listbox" aria-label="Agent mentions">
+                {mentionMatches.map((agent, idx) => {
+                  const isActive = idx === mentionIndex;
+                  const firstLine = agent.role_prompt.split('\n')[0] ?? '';
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`mention-option${isActive ? ' active' : ''}`}
+                      onMouseEnter={() => setMentionIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSelection(agent.name);
+                      }}
+                    >
+                      <div className="mention-option-top">
+                        <span className="mention-option-handle">
+                          <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
+                        </span>
+                        <span className={`badge badge-status badge-${agent.status}`}>
+                          {agent.status}
+                        </span>
+                      </div>
+                      {firstLine && <div className="mention-option-role">{firstLine}</div>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              className="textarea composer-textarea"
+              placeholder={
+                isAgentBoard
+                  ? 'Post an internal handoff or event… e.g. @reviewer check the latest diff'
+                  : 'Message your team in this task… e.g. @researcher investigate caching options'
+              }
+              value={body}
+              onChange={(e) => {
+                const val = e.target.value;
+                const cursor = e.target.selectionStart ?? val.length;
+                setDraftBody(val);
+                const detected = detectActiveMention(val, cursor);
+                setMentionQuery(detected);
+                setMentionIndex(0);
+              }}
+              onClick={(e) => {
+                const el = e.currentTarget;
+                const detected = detectActiveMention(el.value, el.selectionStart ?? el.value.length);
+                setMentionQuery(detected);
+                setMentionIndex(0);
+              }}
+              onBlur={() => {
+                setMentionQuery(null);
+              }}
+              onKeyDown={handleKeyDown}
+            />
+          </div>
+
+          <div className="composer-footer">
+            <div className="composer-footer-left">
               <span className="composer-hint">Enter to send · Shift+Enter for new line</span>
+              {!isAgentBoard &&
+                (eventInputVisible ? (
+                  <input
+                    type="text"
+                    className="input input-mono composer-event-input subtle"
+                    placeholder="event (optional)"
+                    aria-label="Optional event type"
+                    value={eventType}
+                    onChange={(e) => setDraftEventType(e.target.value)}
+                    onBlur={() => {
+                      if (!eventType.trim()) {
+                        setShowEventInput(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setShowEventInput(true)}
+                  >
+                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    Event
+                  </button>
+                ))}
             </div>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleSend()}
+              disabled={sending || !body.trim()}
+            >
+              {sending ? (
+                <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+              ) : (
+                <Send size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              )}
+              {sending ? 'Sending...' : 'Send'}
+            </button>
           </div>
         </div>
       )}
