@@ -6,12 +6,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  DollarSign,
   Loader2,
   Square,
   XCircle,
 } from 'lucide-react';
 import { cancelRun, type Agent, type Run, type RunStatus } from './api';
+import { ICON_SIZE, ICON_STROKE } from './icons';
 
 interface RunsProps {
   runs: Run[];
@@ -57,15 +57,15 @@ function formatTime(iso: string): string {
 function StatusIcon({ status }: { status: RunStatus }) {
   switch (status) {
     case 'running':
-      return <Loader2 size={11} className="spin" />;
+      return <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />;
     case 'queued':
-      return <Clock size={11} />;
+      return <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'completed':
-      return <CheckCircle2 size={11} />;
+      return <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'failed':
-      return <XCircle size={11} />;
+      return <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'cancelled':
-      return <Ban size={11} />;
+      return <Ban size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
   }
 }
 
@@ -131,14 +131,8 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
   return (
     <div className="view-scroll">
       <div className="view-toolbar">
-        <div>
-          <h2 className="view-heading">
-            <Activity size={16} />
-            Agent Runs
-          </h2>
-          <div className="view-subheading">
-            Live and historical Bob CLI executions, sorted newest first.
-          </div>
+        <div className="view-subheading">
+          Live and historical Bob CLI executions, sorted newest first.
         </div>
 
         <div className="filter-pills">
@@ -156,9 +150,9 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
       </div>
 
       {sortedRuns.length === 0 ? (
-        <div className="empty-state" style={{ height: 'auto', paddingTop: 48 }}>
+        <div className="empty-state empty-state-compact">
           <div className="empty-state-icon">
-            <Activity size={22} />
+            <Activity size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
           </div>
           <h3>No runs {filter !== 'all' ? `with status "${filter}"` : 'yet'}</h3>
           <p>Runs appear here whenever an agent is woken manually or triggered via the board.</p>
@@ -181,25 +175,28 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
                     aria-expanded={expanded}
                   >
                     <span className="run-chevron">
-                      {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                      {expanded ? (
+                        <ChevronDown size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+                      ) : (
+                        <ChevronRight size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+                      )}
                     </span>
 
                     <span className="run-agent">
                       @{agent?.name ?? run.agent_id.slice(0, 8)}
                     </span>
 
-                    <span className={`badge badge-${run.status}`}>
+                    <span className={`badge badge-status badge-${run.status}`}>
                       <StatusIcon status={run.status} />
                       {run.status}
                     </span>
 
                     <div className="run-stats">
                       <span className="run-stat" title="Estimated cost">
-                        <DollarSign size={11} />
-                        {run.cost_usd.toFixed(4)}
+                        ${run.cost_usd.toFixed(4)}
                       </span>
                       <span className="run-stat" title="Duration">
-                        <Clock size={11} />
+                        <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         {formatDuration(run.started_at, run.finished_at, nowMs)}
                       </span>
                       <span title="Started at">{formatTime(run.started_at)}</span>
@@ -214,7 +211,11 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
                         onClick={() => void handleCancel(run.id)}
                         disabled={isCancelling}
                       >
-                        {isCancelling ? <Loader2 size={11} className="spin" /> : <Square size={11} />}
+                        {isCancelling ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
                         Cancel
                       </button>
                     </div>

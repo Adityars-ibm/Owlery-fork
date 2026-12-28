@@ -1,21 +1,16 @@
 import { useState, type FormEvent } from 'react';
 import {
-  Bot,
-  Compass,
-  Hammer,
   Loader2,
   Pause,
   Pencil,
   Play,
   Plus,
   RotateCcw,
-  Search,
-  ShieldCheck,
   Sparkles,
   Tag,
   Trash2,
-  Users,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   createAgent,
@@ -30,6 +25,7 @@ import {
   type AgentTemplate,
   type AgentTemplateId,
 } from './agentTemplates';
+import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 
 interface AgentsProps {
   projectId: string;
@@ -77,21 +73,6 @@ function parseOptionalFloat(raw: string): number | null {
   if (!trimmed) return null;
   const n = Number.parseFloat(trimmed);
   return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-function TemplateIcon({ id }: { id: AgentTemplateId }) {
-  switch (id) {
-    case 'lead':
-      return <Users size={14} />;
-    case 'researcher':
-      return <Search size={14} />;
-    case 'builder':
-      return <Hammer size={14} />;
-    case 'reviewer':
-      return <ShieldCheck size={14} />;
-    case 'architect':
-      return <Compass size={14} />;
-  }
 }
 
 export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
@@ -271,34 +252,29 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
   return (
     <div className="view-scroll">
       <div className="view-toolbar">
-        <div>
-          <h2 className="view-heading">
-            <Bot size={16} />
-            Persistent Agents
-          </h2>
-          <div className="view-subheading">
-            Agents wake automatically on <code>@mentions</code> or subscribed event types.
-          </div>
+        <div className="view-subheading">
+          Agents wake automatically on <code className="inline-code-hint">@mentions</code> or
+          subscribed event types.
         </div>
         <button type="button" className="btn btn-primary" onClick={() => openCreateForm()}>
-          <Plus size={14} />
+          <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
           New Agent
         </button>
       </div>
 
       {showForm && (
         <form className="card card-form form-grid" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="modal-header" style={{ padding: '0 0 10px', borderBottom: '1px solid var(--border)' }}>
-            <h3 className="modal-title">
+          <div className="card-form-header">
+            <h2 className="modal-title">
               {editingAgentId ? 'Edit Agent' : 'Create Agent'}
-            </h3>
+            </h2>
             <button
               type="button"
               className="btn-icon"
               aria-label="Close agent form"
               onClick={closeForm}
             >
-              <X size={15} />
+              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             </button>
           </div>
 
@@ -318,7 +294,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                     >
                       <div className="template-card-head">
                         <span className="template-card-icon">
-                          <TemplateIcon id={tpl.id} />
+                          <AgentIcon name={tpl.id} size={ICON_SIZE.sm} />
                         </span>
                         <span className="template-card-title">{tpl.label}</span>
                       </div>
@@ -408,7 +384,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+          <div className="form-actions">
             <button type="button" className="btn btn-ghost" onClick={closeForm} disabled={saving}>
               Cancel
             </button>
@@ -425,9 +401,9 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
 
       {agents.length === 0 ? (
         <div className="empty-templates-wrap">
-          <div className="empty-state" style={{ height: 'auto', paddingTop: 28, paddingBottom: 16 }}>
+          <div className="empty-state empty-state-compact">
             <div className="empty-state-icon">
-              <Bot size={22} />
+              <AgentIcon size={ICON_SIZE.lg} />
             </div>
             <h3>No agents configured</h3>
             <p>
@@ -442,9 +418,9 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                 disabled={creatingStarters}
               >
                 {creatingStarters ? (
-                  <Loader2 size={14} className="spin" />
+                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                 ) : (
-                  <Sparkles size={14} />
+                  <Sparkles size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 )}
                 {creatingStarters
                   ? 'Creating starter agents...'
@@ -457,7 +433,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                   onClick={() => openCreateForm()}
                   disabled={creatingStarters}
                 >
-                  <Plus size={14} />
+                  <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Create custom agent
                 </button>
               )}
@@ -475,12 +451,10 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
               >
                 <div className="template-card-head">
                   <span className="template-card-icon">
-                    <TemplateIcon id={tpl.id} />
+                    <AgentIcon name={tpl.id} size={ICON_SIZE.sm} />
                   </span>
                   <span className="template-card-title">{tpl.label}</span>
-                  <span className="hop-badge" style={{ marginLeft: 'auto' }}>
-                    @{tpl.name}
-                  </span>
+                  <span className="hop-badge push-right">@{tpl.name}</span>
                 </div>
                 <span className="template-card-tagline">{tpl.tagline}</span>
                 <div className="template-card-meta">
@@ -510,11 +484,14 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
               <div key={agent.id} className="card agent-card">
                 <div className="agent-card-header">
                   <div className="agent-name">
-                    <Bot size={15} />@{agent.name}
+                    <span className="agent-name-icon">
+                      <AgentIcon name={agent.name} size={ICON_SIZE.sm} />
+                    </span>
+                    @{agent.name}
                   </div>
-                  <span className={`badge badge-${agent.status}`}>
+                  <span className={`badge badge-status badge-${agent.status}`}>
                     {isRunning ? (
-                      <Loader2 size={11} className="spin" />
+                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                     ) : (
                       <span className="dot" />
                     )}
@@ -530,7 +507,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                   <div className="agent-meta-row">
                     {agent.subscriptions.map((sub) => (
                       <span key={sub} className="badge-event">
-                        <Tag size={10} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                        <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         {sub}
                       </span>
                     ))}
@@ -558,7 +535,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                       disabled={isBusy}
                       title="Clear saved Bob CLI session so next run starts fresh"
                     >
-                      <RotateCcw size={11} />
+                      <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       Reset session
                     </button>
                   </div>
@@ -583,7 +560,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                       }}
                       autoFocus
                     />
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                    <div className="form-actions">
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
@@ -600,7 +577,11 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                         onClick={() => void handleWake(agent, wakePrompt)}
                         disabled={isWaking || isPaused}
                       >
-                        {isWaking ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                        {isWaking ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
                         Run Wake
                       </button>
                     </div>
@@ -614,7 +595,11 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                     onClick={() => void handleTogglePause(agent)}
                     disabled={isBusy}
                   >
-                    {isPaused ? <Play size={12} /> : <Pause size={12} />}
+                    {isPaused ? (
+                      <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    ) : (
+                      <Pause size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    )}
                     {isPaused ? 'Resume' : 'Pause'}
                   </button>
 
@@ -633,7 +618,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                     disabled={isPaused || isWaking}
                     title={isPaused ? 'Resume agent before waking' : 'Manually trigger a run'}
                   >
-                    <Sparkles size={12} />
+                    <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     Wake
                   </button>
 
@@ -643,20 +628,19 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                     onClick={() => openEditForm(agent)}
                     disabled={isBusy}
                   >
-                    <Pencil size={12} />
+                    <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     Edit
                   </button>
 
                   <button
                     type="button"
-                    className="btn-icon danger"
-                    style={{ marginLeft: 'auto' }}
+                    className="btn-icon danger push-right"
                     title={`Delete @${agent.name}`}
                     aria-label={`Delete @${agent.name}`}
                     onClick={() => void handleDelete(agent)}
                     disabled={isBusy}
                   >
-                    <Trash2 size={14} />
+                    <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   </button>
                 </div>
               </div>

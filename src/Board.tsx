@@ -2,19 +2,19 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
-  AtSign,
-  Bot,
   CheckCircle2,
   Clock,
   Cpu,
   Loader2,
   MessageSquare,
   MessagesSquare,
+  Plus,
   Send,
+  Square,
   Tag,
   User,
-  X,
 } from 'lucide-react';
+import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import {
   postMessage,
   type Agent,
@@ -123,6 +123,7 @@ export function Board({
 
   const [body, setBody] = useState('');
   const [eventType, setEventType] = useState('');
+  const [showEventInput, setShowEventInput] = useState(false);
   const [sending, setSending] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
@@ -172,6 +173,7 @@ export function Board({
   }, [agents, mentionQuery, isTaskDone]);
 
   const mentionPopoverOpen = mentionQuery !== null && mentionMatches.length > 0;
+  const eventInputVisible = isAgentBoard || showEventInput || eventType.length > 0;
 
   const sortedMessages = useMemo(() => {
     const copy = [...messages];
@@ -215,6 +217,7 @@ export function Board({
     setShowJumpButton(false);
     setMentionQuery(null);
     setMentionIndex(0);
+    setShowEventInput(false);
   }, [projectId, channel, task.id]);
 
   const handleScroll = () => {
@@ -307,6 +310,7 @@ export function Board({
       });
       setBody('');
       setEventType('');
+      setShowEventInput(false);
       isNearBottomRef.current = true;
       onRefresh();
     } catch (err) {
@@ -352,10 +356,6 @@ export function Board({
   return (
     <div className={`board-layout board-channel-${channel}`}>
       <div className="board-subheader">
-        <span className="board-subheader-title">
-          {isAgentBoard ? <MessagesSquare size={13} /> : <MessageSquare size={13} />}
-          {isAgentBoard ? 'Agent Chat' : 'Chat'}
-        </span>
         <span className="board-subheader-desc">
           {isAgentBoard
             ? 'Internal agent-to-agent handoffs, events, and technical chatter for this task.'
@@ -374,9 +374,9 @@ export function Board({
             return (
               <span key={run.id} className="working-pill">
                 {run.status === 'running' ? (
-                  <Loader2 size={12} className="spin" />
+                  <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                 ) : (
-                  <Clock size={12} />
+                  <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 )}
                 <span>@{label}</span>
                 {run.status === 'running' && liveActivity ? (
@@ -399,7 +399,7 @@ export function Board({
                     });
                   }}
                 >
-                  <X size={11} />
+                  <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 </button>
               </span>
             );
@@ -407,101 +407,114 @@ export function Board({
         </div>
       )}
 
-      <div className="message-feed" ref={feedRef} onScroll={handleScroll}>
-        {sortedMessages.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              {isAgentBoard ? <MessagesSquare size={22} /> : <MessageSquare size={22} />}
-            </div>
-            <h3>{isAgentBoard ? 'No agent traffic yet' : 'No messages yet'}</h3>
-            <p>
-              {isAgentBoard ? (
-                <>
-                  Agent-to-agent handoffs with <code>@mentions</code> or subscribed events in this
-                  task will appear here.
-                </>
-              ) : (
-                <>
-                  Send a message in this task room and tag an agent with <code>@name</code>. Final
-                  summaries and decisions land here.
-                </>
-              )}
-            </p>
-            {!isAgentBoard && !isTaskDone && (
-              <div className="starter-chips">
-                {TASK_STARTERS.map((starter) => (
-                  <button
-                    key={starter.label}
-                    type="button"
-                    className="starter-chip"
-                    onClick={() => applyTaskStarter(starter.prompt)}
-                  >
-                    {starter.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        ) : (
-          sortedMessages.map((msg) => (
-            <article key={msg.id} className={`message-card author-${msg.author_type}`}>
-              <div className="message-meta">
-                <span className={`message-author ${msg.author_type}`}>
-                  {msg.author_type === 'user' && <User size={13} />}
-                  {msg.author_type === 'agent' && <Bot size={13} />}
-                  {msg.author_type === 'system' && <Cpu size={13} />}
-                  {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
-                </span>
-
-                {msg.event_type && (
-                  <span className="badge-event" title="Event type">
-                    <Tag size={10} style={{ marginRight: 4, verticalAlign: '-1px' }} />
-                    {msg.event_type}
-                  </span>
+      <div className="message-feed-wrap">
+        <div className="message-feed" ref={feedRef} onScroll={handleScroll}>
+          {sortedMessages.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-state-icon">
+                {isAgentBoard ? (
+                  <MessagesSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
+                ) : (
+                  <MessageSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
                 )}
-
-                {msg.hop_count > 0 && (
-                  <span className="hop-badge" title="Agent handoff hop count">
-                    hop {msg.hop_count}
-                  </span>
+              </div>
+              <h3>{isAgentBoard ? 'No agent traffic yet' : 'No messages yet'}</h3>
+              <p>
+                {isAgentBoard ? (
+                  <>
+                    Agent-to-agent handoffs with <code className="inline-code-hint">@mentions</code>{' '}
+                    or subscribed events in this task will appear here.
+                  </>
+                ) : (
+                  <>
+                    Send a message in this task room and tag an agent with{' '}
+                    <code className="inline-code-hint">@name</code>. Final summaries and decisions
+                    land here.
+                  </>
                 )}
-
-                <span className="message-time">{formatTimestamp(msg.created_at)}</span>
-              </div>
-
-              <div className="message-body">
-                <Markdown content={msg.body} knownAgentNames={knownAgentNames} />
-              </div>
-
-              {msg.mentions.length > 0 && (
-                <div className="message-footer-mentions">
-                  <span>Mentions:</span>
-                  {msg.mentions.map((mention) => (
-                    <span key={mention} className="mention-chip">
-                      @{mention}
-                    </span>
+              </p>
+              {!isAgentBoard && !isTaskDone && (
+                <div className="starter-chips">
+                  {TASK_STARTERS.map((starter) => (
+                    <button
+                      key={starter.label}
+                      type="button"
+                      className="starter-chip"
+                      onClick={() => applyTaskStarter(starter.prompt)}
+                    >
+                      {starter.label}
+                    </button>
                   ))}
                 </div>
               )}
-            </article>
-          ))
+            </div>
+          ) : (
+            sortedMessages.map((msg) => (
+              <article key={msg.id} className={`message-card author-${msg.author_type}`}>
+                <div className="message-meta">
+                  <span className={`message-author ${msg.author_type}`}>
+                    {msg.author_type === 'user' && (
+                      <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    )}
+                    {msg.author_type === 'agent' && (
+                      <AgentIcon name={msg.author_name} size={ICON_SIZE.sm} />
+                    )}
+                    {msg.author_type === 'system' && (
+                      <Cpu size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    )}
+                    {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
+                  </span>
+
+                  {msg.event_type && (
+                    <span className="badge-event" title="Event type">
+                      <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      {msg.event_type}
+                    </span>
+                  )}
+
+                  {msg.hop_count > 0 && (
+                    <span className="hop-badge" title="Agent handoff hop count">
+                      hop {msg.hop_count}
+                    </span>
+                  )}
+
+                  <span className="message-time">{formatTimestamp(msg.created_at)}</span>
+                </div>
+
+                <div className="message-body">
+                  <Markdown content={msg.body} knownAgentNames={knownAgentNames} />
+                </div>
+
+                {msg.mentions.length > 0 && (
+                  <div className="message-footer-mentions">
+                    <span>Mentions:</span>
+                    {msg.mentions.map((mention) => (
+                      <span key={mention} className="mention-chip">
+                        @{mention}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </article>
+            ))
+          )}
+        </div>
+
+        {showJumpButton && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm jump-latest-btn"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            <ArrowDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            Jump to latest
+          </button>
         )}
       </div>
 
-      {showJumpButton && (
-        <button
-          type="button"
-          className="btn btn-primary btn-sm jump-latest-btn"
-          onClick={() => scrollToBottom('smooth')}
-        >
-          <ArrowDown size={13} />
-          Jump to latest
-        </button>
-      )}
-
       {isTaskDone ? (
         <div className="composer composer-readonly" role="status">
-          <CheckCircle2 size={15} />
+          <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
           <span>This task is completed and read-only. Create a new task to start a fresh run.</span>
         </div>
       ) : (
@@ -510,7 +523,7 @@ export function Board({
             <div className="composer-mentions">
               <span className="composer-label">Quick tag:</span>
               {agents.length === 0 ? (
-                <span className="field-hint">Create agents in Project → Agents</span>
+                <span className="field-hint">Create agents in Workspace → Agents</span>
               ) : (
                 agents.map((agent) => (
                   <button
@@ -520,21 +533,22 @@ export function Board({
                     onClick={() => insertMention(agent.name)}
                     title={`Insert @${agent.name}`}
                   >
-                    <AtSign size={10} />
-                    {agent.name}
+                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
                   </button>
                 ))
               )}
             </div>
 
-            <input
-              type="text"
-              className={`input input-mono composer-event-input${isAgentBoard ? ' prominent' : ' subtle'}`}
-              placeholder={isAgentBoard ? 'event_type (e.g. review-requested)' : 'event (optional)'}
-              aria-label="Optional event type"
-              value={eventType}
-              onChange={(e) => setEventType(e.target.value)}
-            />
+            {isAgentBoard && (
+              <input
+                type="text"
+                className="input input-mono composer-event-input prominent"
+                placeholder="event_type (e.g. review-requested)"
+                aria-label="Optional event type"
+                value={eventType}
+                onChange={(e) => setEventType(e.target.value)}
+              />
+            )}
           </div>
 
           {willWakeAgents.length > 0 && (
@@ -547,93 +561,130 @@ export function Board({
                 <span className="will-wake-label">Will wake:</span>
                 {willWakeAgents.map((agent) => (
                   <span key={agent.id} className="mention-chip">
-                    @{agent.name}
+                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
                   </span>
                 ))}
               </div>
               {willWakeAgents.length > 1 && (
                 <div className="will-wake-warning">
-                  <AlertTriangle size={12} />
+                  <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                   <span>
-                    Multiple agents will run in parallel — remove <code>@</code> from names you
-                    only want to reference.
+                    Multiple agents will run in parallel — remove{' '}
+                    <code className="inline-code-hint">@</code> from names you only want to
+                    reference.
                   </span>
                 </div>
               )}
             </div>
           )}
 
-          <div className="composer-input-row">
-            <div className="composer-textarea-wrap">
-              {mentionPopoverOpen && (
-                <div className="mention-popover" role="listbox" aria-label="Agent mentions">
-                  {mentionMatches.map((agent, idx) => {
-                    const isActive = idx === mentionIndex;
-                    const firstLine = agent.role_prompt.split('\n')[0] ?? '';
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isActive}
-                        className={`mention-option${isActive ? ' active' : ''}`}
-                        onMouseEnter={() => setMentionIndex(idx)}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          applyMentionSelection(agent.name);
-                        }}
-                      >
-                        <div className="mention-option-top">
-                          <span className="mention-option-handle">@{agent.name}</span>
-                          <span className={`badge badge-${agent.status}`}>{agent.status}</span>
-                        </div>
-                        {firstLine && <div className="mention-option-role">{firstLine}</div>}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              <textarea
-                ref={textareaRef}
-                className="textarea composer-textarea"
-                placeholder={
-                  isAgentBoard
-                    ? 'Post an internal handoff or event… e.g. @reviewer check the latest diff'
-                    : 'Message your team in this task… e.g. @researcher investigate caching options'
-                }
-                value={body}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const cursor = e.target.selectionStart ?? val.length;
-                  setBody(val);
-                  const detected = detectActiveMention(val, cursor);
-                  setMentionQuery(detected);
-                  setMentionIndex(0);
-                }}
-                onClick={(e) => {
-                  const el = e.currentTarget;
-                  const detected = detectActiveMention(el.value, el.selectionStart ?? el.value.length);
-                  setMentionQuery(detected);
-                  setMentionIndex(0);
-                }}
-                onBlur={() => {
-                  setMentionQuery(null);
-                }}
-                onKeyDown={handleKeyDown}
-              />
-            </div>
-            <div className="composer-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleSend()}
-                disabled={sending || !body.trim()}
-              >
-                {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-                {sending ? 'Sending...' : 'Send'}
-              </button>
+          <div className="composer-textarea-wrap">
+            {mentionPopoverOpen && (
+              <div className="mention-popover" role="listbox" aria-label="Agent mentions">
+                {mentionMatches.map((agent, idx) => {
+                  const isActive = idx === mentionIndex;
+                  const firstLine = agent.role_prompt.split('\n')[0] ?? '';
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`mention-option${isActive ? ' active' : ''}`}
+                      onMouseEnter={() => setMentionIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSelection(agent.name);
+                      }}
+                    >
+                      <div className="mention-option-top">
+                        <span className="mention-option-handle">
+                          <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
+                        </span>
+                        <span className={`badge badge-status badge-${agent.status}`}>
+                          {agent.status}
+                        </span>
+                      </div>
+                      {firstLine && <div className="mention-option-role">{firstLine}</div>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              className="textarea composer-textarea"
+              placeholder={
+                isAgentBoard
+                  ? 'Post an internal handoff or event… e.g. @reviewer check the latest diff'
+                  : 'Message your team in this task… e.g. @researcher investigate caching options'
+              }
+              value={body}
+              onChange={(e) => {
+                const val = e.target.value;
+                const cursor = e.target.selectionStart ?? val.length;
+                setBody(val);
+                const detected = detectActiveMention(val, cursor);
+                setMentionQuery(detected);
+                setMentionIndex(0);
+              }}
+              onClick={(e) => {
+                const el = e.currentTarget;
+                const detected = detectActiveMention(el.value, el.selectionStart ?? el.value.length);
+                setMentionQuery(detected);
+                setMentionIndex(0);
+              }}
+              onBlur={() => {
+                setMentionQuery(null);
+              }}
+              onKeyDown={handleKeyDown}
+            />
+          </div>
+
+          <div className="composer-footer">
+            <div className="composer-footer-left">
               <span className="composer-hint">Enter to send · Shift+Enter for new line</span>
+              {!isAgentBoard &&
+                (eventInputVisible ? (
+                  <input
+                    type="text"
+                    className="input input-mono composer-event-input subtle"
+                    placeholder="event (optional)"
+                    aria-label="Optional event type"
+                    value={eventType}
+                    onChange={(e) => setEventType(e.target.value)}
+                    onBlur={() => {
+                      if (!eventType.trim()) {
+                        setShowEventInput(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setShowEventInput(true)}
+                  >
+                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    Event
+                  </button>
+                ))}
             </div>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleSend()}
+              disabled={sending || !body.trim()}
+            >
+              {sending ? (
+                <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+              ) : (
+                <Send size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              )}
+              {sending ? 'Sending...' : 'Send'}
+            </button>
           </div>
         </div>
       )}

@@ -1,10 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowRight,
-  Bot,
   CheckCircle2,
   Clock,
-  Inbox,
   ListTodo,
   Loader2,
   Tag,
@@ -16,6 +14,7 @@ import {
   type Approval,
   type Task,
 } from './api';
+import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import { Markdown } from './Markdown';
 
 interface InboxViewProps {
@@ -105,8 +104,10 @@ export function InboxView({
     const isPending = item.status === 'pending';
     const isBusy = decidingId === item.id;
     const linkedTask = item.task_id ? taskMap.get(item.task_id) : undefined;
-    const targetName = item.next_agent ? cleanHandle(item.next_agent) : cleanHandle(item.agent_name);
+    const requesterName = cleanHandle(item.agent_name);
+    const targetName = item.next_agent ? cleanHandle(item.next_agent) : requesterName;
     const noteValue = notesById[item.id] ?? '';
+    const hasNote = noteValue.trim().length > 0;
 
     return (
       <article
@@ -117,7 +118,7 @@ export function InboxView({
           <div className="approval-title-group">
             <h3 className="approval-title">{item.title}</h3>
             <span
-              className={`badge ${
+              className={`badge badge-status ${
                 item.status === 'pending'
                   ? 'badge-warning'
                   : item.status === 'approved'
@@ -125,9 +126,15 @@ export function InboxView({
                   : 'badge-failed'
               }`}
             >
-              {item.status === 'pending' && <Clock size={11} />}
-              {item.status === 'approved' && <CheckCircle2 size={11} />}
-              {item.status === 'rejected' && <XCircle size={11} />}
+              {item.status === 'pending' && (
+                <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              )}
+              {item.status === 'approved' && (
+                <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              )}
+              {item.status === 'rejected' && (
+                <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              )}
               {item.status}
             </span>
           </div>
@@ -136,16 +143,16 @@ export function InboxView({
 
         <div className="approval-meta">
           <span className="badge badge-info badge-mono">
-            <Bot size={10} />@{cleanHandle(item.agent_name)}
+            <AgentIcon name={requesterName} size={ICON_SIZE.xs} />@{requesterName}
           </span>
           {linkedTask && (
             <button
               type="button"
               className="approval-task-btn"
               onClick={() => onOpenTaskBoard(linkedTask.id)}
-              title={`Open "${linkedTask.title}" on User Board`}
+              title={`Open "${linkedTask.title}" on Chat`}
             >
-              <ListTodo size={11} />
+              <ListTodo size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
               {linkedTask.title}
             </button>
           )}
@@ -160,12 +167,12 @@ export function InboxView({
             <div className="approval-handoff">
               <div className="approval-handoff-row">
                 <span className="approval-handoff-label">
-                  On approve <ArrowRight size={12} /> wakes
+                  On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} /> wakes
                 </span>
                 <span className="mention-chip">@{targetName}</span>
                 {item.next_event && (
                   <span className="badge-event">
-                    <Tag size={10} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                    <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     {item.next_event}
                   </span>
                 )}
@@ -189,33 +196,40 @@ export function InboxView({
                   }))
                 }
               />
-              <div className="approval-decision-actions">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={isBusy}
-                  onClick={() => void handleDecision(item, 'rejected')}
-                >
-                  {isBusy && decidingAction === 'rejected' ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <XCircle size={14} />
-                  )}
-                  Reject / Request Changes
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={isBusy}
-                  onClick={() => void handleDecision(item, 'approved')}
-                >
-                  {isBusy && decidingAction === 'approved' ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <CheckCircle2 size={14} />
-                  )}
-                  Approve & Continue
-                </button>
+              <div className="approval-decision-footer">
+                <span className="approval-decision-hint">
+                  {hasNote
+                    ? `Note will wake @${requesterName} to revise if requesting changes.`
+                    : 'Add a note to request revisions, or reject silently.'}
+                </span>
+                <div className="approval-decision-actions">
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={isBusy}
+                    onClick={() => void handleDecision(item, 'rejected')}
+                  >
+                    {isBusy && decidingAction === 'rejected' ? (
+                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                    ) : (
+                      <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    )}
+                    {hasNote ? 'Request Changes' : 'Reject'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={isBusy}
+                    onClick={() => void handleDecision(item, 'approved')}
+                  >
+                    {isBusy && decidingAction === 'approved' ? (
+                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                    ) : (
+                      <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    )}
+                    Approve & Continue
+                  </button>
+                </div>
               </div>
             </div>
           </>
@@ -241,30 +255,24 @@ export function InboxView({
   return (
     <div className="view-scroll">
       <div className="view-toolbar">
-        <div>
-          <h2 className="view-heading">
-            <Inbox size={16} />
-            Needs You
-          </h2>
-          <div className="view-subheading">
-            Review agent briefs and sign off before Owlery wakes the next step in the workflow.
-          </div>
+        <div className="view-subheading">
+          Review agent briefs and sign off before Owlery wakes the next step in the workflow.
         </div>
       </div>
 
       <section className="memory-section">
         <div className="memory-section-header">
-          <h3 className="memory-section-title">
-            <Clock size={15} />
+          <h2 className="memory-section-title">
+            <Clock size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             Pending
             <span className={`tab-count${pendingApprovals.length > 0 ? ' alert' : ''}`}>
               {pendingApprovals.length}
             </span>
-          </h3>
+          </h2>
         </div>
         {pendingApprovals.length === 0 ? (
           <div className="card approval-empty">
-            <CheckCircle2 size={16} />
+            <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             <span>All caught up — no approvals waiting on you right now.</span>
           </div>
         ) : (
@@ -275,11 +283,11 @@ export function InboxView({
       {resolvedApprovals.length > 0 && (
         <section className="memory-section">
           <div className="memory-section-header">
-            <h3 className="memory-section-title">
-              <CheckCircle2 size={15} />
+            <h2 className="memory-section-title">
+              <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               Resolved
               <span className="tab-count">{resolvedApprovals.length}</span>
-            </h3>
+            </h2>
           </div>
           <div className="approval-list">{resolvedApprovals.map(renderCard)}</div>
         </section>

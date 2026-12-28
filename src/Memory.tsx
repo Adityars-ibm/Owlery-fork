@@ -1,7 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   Bot,
-  Brain,
   Check,
   Globe,
   Pencil,
@@ -16,6 +15,7 @@ import {
   type Agent,
   type Memory,
 } from './api';
+import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 
 interface MemoryViewProps {
   projectId: string;
@@ -166,14 +166,14 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                 onChange={(e) => setEditContent(e.target.value)}
               />
             </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+            <div className="form-actions">
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={cancelEdit}
                 disabled={savingEdit}
               >
-                <X size={12} />
+                <X size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 Cancel
               </button>
               <button
@@ -182,7 +182,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                 onClick={() => void saveEdit(mem.id)}
                 disabled={savingEdit || !editKey.trim() || !editContent.trim()}
               >
-                <Check size={12} />
+                <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 {savingEdit ? 'Saving...' : 'Save'}
               </button>
             </div>
@@ -190,21 +190,22 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
         ) : (
           <>
             <div className="memory-card-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="memory-card-meta">
                 <span className="memory-key">{mem.key}</span>
                 {mem.agent_id === null ? (
-                  <span className="badge badge-warning">
-                    <Globe size={10} />
+                  <span className="badge badge-warning badge-status">
+                    <Globe size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     shared
                   </span>
                 ) : (
                   <span className="badge badge-info badge-mono">
-                    <Bot size={10} />@{ownerAgent?.name ?? mem.agent_id.slice(0, 8)}
+                    <AgentIcon name={ownerAgent?.name} size={ICON_SIZE.xs} />@
+                    {ownerAgent?.name ?? mem.agent_id.slice(0, 8)}
                   </span>
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="memory-card-actions">
                 <span className="memory-updated">{formatUpdated(mem.updated_at)}</span>
                 <button
                   type="button"
@@ -213,7 +214,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                   aria-label={`Edit ${mem.key}`}
                   onClick={() => startEdit(mem)}
                 >
-                  <Pencil size={13} />
+                  <Pencil size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 </button>
                 <button
                   type="button"
@@ -222,7 +223,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                   aria-label={`Delete ${mem.key}`}
                   onClick={() => void handleDelete(mem)}
                 >
-                  <Trash2 size={13} />
+                  <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 </button>
               </div>
             </div>
@@ -236,17 +237,11 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
   return (
     <div className="view-scroll">
       <div className="view-toolbar">
-        <div>
-          <h2 className="view-heading">
-            <Brain size={16} />
-            Memory Store
-          </h2>
-          <div className="view-subheading">
-            Shared project facts are injected into every agent prompt; per-agent notes stay private.
-          </div>
+        <div className="view-subheading">
+          Shared project facts are injected into every agent prompt; per-agent notes stay private.
         </div>
         <button type="button" className="btn btn-primary" onClick={() => setShowAdd((v) => !v)}>
-          <Plus size={14} />
+          <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
           Add Memory
         </button>
       </div>
@@ -303,7 +298,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
             />
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <div className="form-actions">
             <button
               type="button"
               className="btn btn-ghost"
@@ -325,16 +320,14 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
 
       <section className="memory-section">
         <div className="memory-section-header">
-          <h3 className="memory-section-title">
-            <Globe size={15} />
+          <h2 className="memory-section-title">
+            <Globe size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             Project Memory (Shared)
             <span className="tab-count">{sharedMemories.length}</span>
-          </h3>
+          </h2>
         </div>
         {sharedMemories.length === 0 ? (
-          <div className="card" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-            No shared project memories yet.
-          </div>
+          <div className="card card-empty">No shared project memories yet.</div>
         ) : (
           <div className="memory-list">{sharedMemories.map(renderMemoryCard)}</div>
         )}
@@ -342,11 +335,11 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
 
       <section className="memory-section">
         <div className="memory-section-header">
-          <h3 className="memory-section-title">
-            <Bot size={15} />
+          <h2 className="memory-section-title">
+            <Bot size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             Agent Memory (Per-Agent)
             <span className="tab-count">{agentMemories.length}</span>
-          </h3>
+          </h2>
 
           {agents.length > 0 && (
             <div className="filter-pills">
@@ -361,7 +354,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                 <button
                   key={agent.id}
                   type="button"
-                  className={`filter-pill${agentFilter === agent.id ? ' active' : ''}`}
+                  className={`filter-pill filter-pill-raw${agentFilter === agent.id ? ' active' : ''}`}
                   onClick={() => setAgentFilter(agent.id)}
                 >
                   @{agent.name}
@@ -372,9 +365,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
         </div>
 
         {agentMemories.length === 0 ? (
-          <div className="card" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-            No agent-specific memories recorded yet.
-          </div>
+          <div className="card card-empty">No agent-specific memories recorded yet.</div>
         ) : (
           <div className="memory-list">{agentMemories.map(renderMemoryCard)}</div>
         )}

@@ -5,14 +5,12 @@ import {
   ArrowUp,
   Bell,
   BellOff,
-  Bird,
   Bot,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  DollarSign,
   ExternalLink,
   Folder,
   FolderGit2,
@@ -68,6 +66,7 @@ import {
 import { Agents } from './Agents';
 import { AGENT_TEMPLATES } from './agentTemplates';
 import { Board } from './Board';
+import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { MemoryView } from './Memory';
 import { Runs } from './Runs';
@@ -984,12 +983,33 @@ export function App() {
     setShowNewTaskModal(true);
   };
 
-  const closeNewTaskModal = () => {
+  const closeNewTaskModal = useCallback(() => {
     setShowNewTaskModal(false);
     setTaskTitle('');
     setTaskDesc('');
     setTaskCreateWorktree(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!showAddProject && !showNewTaskModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showAddProject && !creatingProject) {
+        closeAddProjectModal();
+      } else if (showNewTaskModal && !creatingTask) {
+        closeNewTaskModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    showAddProject,
+    creatingProject,
+    closeAddProjectModal,
+    showNewTaskModal,
+    creatingTask,
+    closeNewTaskModal,
+  ]);
 
   const handleCreateTask = async (e: FormEvent) => {
     e.preventDefault();
@@ -1087,7 +1107,7 @@ export function App() {
         <div className="brand-header">
           <div className="brand-mark">
             <span className="brand-icon" aria-hidden="true">
-              <Bird size={18} />
+              <OwlMark size={18} />
             </span>
             <div>
               <div className="brand-title">Owlery</div>
@@ -1103,10 +1123,10 @@ export function App() {
               <span className="sidebar-label">Projects</span>
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className={`btn btn-sm${projects.length === 0 ? ' btn-primary' : ''}`}
                 onClick={() => setShowAddProject(true)}
               >
-                <Plus size={12} />
+                <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 Add
               </button>
             </div>
@@ -1129,7 +1149,11 @@ export function App() {
                         className="project-item-main"
                         onClick={() => setActiveProjectId(project.id)}
                       >
-                        <Folder size={14} className="project-item-icon" />
+                        <Folder
+                          size={ICON_SIZE.sm}
+                          strokeWidth={ICON_STROKE}
+                          className="project-item-icon"
+                        />
                         <div className="project-item-text">
                           <div className="project-item-name">{project.name}</div>
                           <div className="project-item-path" title={project.path}>
@@ -1144,7 +1168,7 @@ export function App() {
                         aria-label={`Delete ${project.name}`}
                         onClick={() => void handleDeleteProject(project)}
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       </button>
                     </div>
                   );
@@ -1161,10 +1185,10 @@ export function App() {
                   <span className="sidebar-label">Task Rooms</span>
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm btn-primary"
                     onClick={openNewTaskModal}
                   >
-                    <Plus size={12} />
+                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     New Task
                   </button>
                 </div>
@@ -1186,9 +1210,17 @@ export function App() {
                           title={task.title}
                         >
                           {isRunning ? (
-                            <Loader2 size={13} className="spin sidebar-task-spinner" />
+                            <Loader2
+                              size={ICON_SIZE.sm}
+                              strokeWidth={ICON_STROKE}
+                              className="spin sidebar-task-spinner"
+                            />
                           ) : (
-                            <ListTodo size={13} className="sidebar-task-icon" />
+                            <ListTodo
+                              size={ICON_SIZE.sm}
+                              strokeWidth={ICON_STROKE}
+                              className="sidebar-task-icon"
+                            />
                           )}
                           <span className="sidebar-task-title">{task.title}</span>
                           {pendingCount > 0 && (
@@ -1212,7 +1244,11 @@ export function App() {
                         onClick={() => setShowCompletedTasks((v) => !v)}
                         aria-expanded={showCompletedTasks}
                       >
-                        {showCompletedTasks ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        {showCompletedTasks ? (
+                          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        ) : (
+                          <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
                         <span>Completed ({completedTasks.length})</span>
                       </button>
                       {showCompletedTasks && (
@@ -1227,7 +1263,11 @@ export function App() {
                                 onClick={() => selectTaskRoom(task.id)}
                                 title={task.title}
                               >
-                                <CheckCircle2 size={12} className="sidebar-task-icon" />
+                                <CheckCircle2
+                                  size={ICON_SIZE.xs}
+                                  strokeWidth={ICON_STROKE}
+                                  className="sidebar-task-icon"
+                                />
                                 <span className="sidebar-task-title">{task.title}</span>
                               </button>
                             );
@@ -1239,10 +1279,10 @@ export function App() {
                 </div>
               </div>
 
-              {/* Project settings/resources section */}
+              {/* Workspace resources section */}
               <div className="sidebar-section">
                 <div className="sidebar-section-header">
-                  <span className="sidebar-label">Project</span>
+                  <span className="sidebar-label">Workspace</span>
                 </div>
                 <div className="sidebar-nav-list">
                   <button
@@ -1250,11 +1290,9 @@ export function App() {
                     className={`sidebar-nav-item${mainMode === 'agents' ? ' active' : ''}`}
                     onClick={() => setMainMode('agents')}
                   >
-                    <Bot size={14} />
+                    <Bot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Agents</span>
-                    <span className="tab-count" style={{ marginLeft: 'auto' }}>
-                      {agents.length}
-                    </span>
+                    <span className="tab-count push-right">{agents.length}</span>
                     {runningAgentsCount > 0 && <span className="tab-live-dot" title="Agent running" />}
                   </button>
                   <button
@@ -1262,11 +1300,9 @@ export function App() {
                     className={`sidebar-nav-item${mainMode === 'memory' ? ' active' : ''}`}
                     onClick={() => setMainMode('memory')}
                   >
-                    <Brain size={14} />
+                    <Brain size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Memory</span>
-                    <span className="tab-count" style={{ marginLeft: 'auto' }}>
-                      {memories.length}
-                    </span>
+                    <span className="tab-count push-right">{memories.length}</span>
                   </button>
                 </div>
               </div>
@@ -1277,7 +1313,7 @@ export function App() {
         <div className="sidebar-footer">
           <div className="status-row">
             <span className="status-row-label">
-              <Radio size={13} />
+              <Radio size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               SSE Stream
             </span>
             <span className={`status-indicator ${sseConnected ? 'ok' : 'bad'}`}>
@@ -1293,7 +1329,7 @@ export function App() {
             title="Click to re-check Bob CLI availability"
           >
             <span className="status-row-label">
-              <Terminal size={13} />
+              <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               Bob CLI
             </span>
             <span
@@ -1319,7 +1355,11 @@ export function App() {
             }
           >
             <span className="status-row-label">
-              {notificationsEnabled ? <Bell size={13} /> : <BellOff size={13} />}
+              {notificationsEnabled ? (
+                <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              ) : (
+                <BellOff size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              )}
               Alerts
             </span>
             <span
@@ -1346,7 +1386,7 @@ export function App() {
         {error && (
           <div className="error-banner" role="alert">
             <div className="error-banner-text">
-              <AlertCircle size={15} />
+              <AlertCircle size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               <span>{error}</span>
             </div>
             <button
@@ -1355,7 +1395,7 @@ export function App() {
               aria-label="Dismiss error"
               onClick={() => setError(null)}
             >
-              <X size={15} />
+              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             </button>
           </div>
         )}
@@ -1363,7 +1403,7 @@ export function App() {
         {!activeProject ? (
           <div className="empty-state">
             <div className="empty-state-icon">
-              <FolderPlus size={24} />
+              <FolderPlus size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
             </div>
             <h2>Welcome to Owlery</h2>
             <p>
@@ -1375,7 +1415,7 @@ export function App() {
               className="btn btn-primary"
               onClick={() => setShowAddProject(true)}
             >
-              <Plus size={15} />
+              <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               Add your first project
             </button>
           </div>
@@ -1384,8 +1424,9 @@ export function App() {
             <header className="project-header">
               <div className="project-header-top">
                 <div>
+                  <div className="header-breadcrumb">{activeProject.name}</div>
                   <div className="project-title-row">
-                    <h1 className="project-title">{activeProject.name} · Agents</h1>
+                    <h1 className="project-title">Agents</h1>
                     <span className="project-path" title={activeProject.path}>
                       {activeProject.path}
                     </span>
@@ -1413,8 +1454,9 @@ export function App() {
             <header className="project-header">
               <div className="project-header-top">
                 <div>
+                  <div className="header-breadcrumb">{activeProject.name}</div>
                   <div className="project-title-row">
-                    <h1 className="project-title">{activeProject.name} · Memory</h1>
+                    <h1 className="project-title">Memory</h1>
                     <span className="project-path" title={activeProject.path}>
                       {activeProject.path}
                     </span>
@@ -1438,7 +1480,7 @@ export function App() {
         ) : !activeTask ? (
           <div className="empty-state">
             <div className="empty-state-icon">
-              <ListTodo size={24} />
+              <ListTodo size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
             </div>
             <h2>Start a New Task</h2>
             <p>
@@ -1446,19 +1488,19 @@ export function App() {
               Chat, Needs You approvals, Runs log, and per-agent Bob sessions.
             </p>
             <button type="button" className="btn btn-primary" onClick={openNewTaskModal}>
-              <Plus size={15} />
+              <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               New Task
             </button>
           </div>
         ) : (
           <>
-            <header className="project-header task-room-header">
+            <header className="project-header task-room-header has-tabs">
               <div className="task-room-header-top">
                 <div className="task-room-heading">
                   <div className="project-title-row">
                     <h1 className="project-title">{activeTask.title}</h1>
                     <span
-                      className={`badge ${
+                      className={`badge badge-status ${
                         activeTask.status === 'done' ? 'badge-completed' : 'badge-info'
                       }`}
                     >
@@ -1467,13 +1509,13 @@ export function App() {
                     </span>
                     {activeTask.branch_name && (
                       <span className="task-pill" title={`Git branch: ${activeTask.branch_name}`}>
-                        <GitBranch size={11} />
+                        <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         {activeTask.branch_name}
                       </span>
                     )}
                     {activeTask.worktree_path && (
                       <span className="task-pill worktree" title={activeTask.worktree_path}>
-                        <FolderGit2 size={11} />
+                        <FolderGit2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         <span className="task-pill-truncate">{activeTask.worktree_path}</span>
                       </span>
                     )}
@@ -1485,9 +1527,9 @@ export function App() {
                         rel="noopener noreferrer"
                         title={activeTaskPrUrl}
                       >
-                        <GitPullRequest size={11} />
+                        <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Draft PR
-                        <ExternalLink size={10} />
+                        <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       </a>
                     )}
                     {activeTaskCostUsd > 0 && (
@@ -1495,8 +1537,7 @@ export function App() {
                         className="task-pill cost"
                         title="Total spend across runs in this task"
                       >
-                        <DollarSign size={11} />
-                        {activeTaskCostUsd.toFixed(2)}
+                        ${activeTaskCostUsd.toFixed(2)}
                       </span>
                     )}
                   </div>
@@ -1513,7 +1554,7 @@ export function App() {
                       onClick={() => setShowOffboardPanel((v) => !v)}
                       disabled={completingTask || deletingTask}
                     >
-                      <CheckCircle2 size={13} />
+                      <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       Complete & Offboard
                     </button>
                   )}
@@ -1525,7 +1566,7 @@ export function App() {
                     onClick={() => void handleDeleteActiveTask()}
                     disabled={deletingTask}
                   >
-                    <Trash2 size={15} />
+                    <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   </button>
                 </div>
               </div>
@@ -1553,9 +1594,9 @@ export function App() {
                           onClick={() => void handleResetTaskSession(activeTask.id, session.agent_id)}
                         >
                           {resetting ? (
-                            <Loader2 size={10} className="spin" />
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                           ) : (
-                            <RotateCcw size={10} />
+                            <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                           )}
                         </button>
                       </span>
@@ -1587,7 +1628,7 @@ export function App() {
                       />
                       <span>Save summary to Project Memory</span>
                     </label>
-                    <div style={{ display: 'flex', gap: 6 }}>
+                    <div className="form-actions">
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
@@ -1606,9 +1647,9 @@ export function App() {
                         disabled={completingTask}
                       >
                         {completingTask ? (
-                          <Loader2 size={12} className="spin" />
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                         ) : (
-                          <CheckCircle2 size={12} />
+                          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         )}
                         {completingTask ? 'Completing...' : 'Confirm Complete'}
                       </button>
@@ -1623,7 +1664,7 @@ export function App() {
                   className={`tab-btn${taskTab === 'chat' ? ' active' : ''}`}
                   onClick={() => setTaskTab('chat')}
                 >
-                  <MessageSquare size={14} />
+                  <MessageSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Chat
                   <span className="tab-count">{taskChatMessages.length}</span>
                 </button>
@@ -1632,7 +1673,7 @@ export function App() {
                   className={`tab-btn${taskTab === 'agent-chat' ? ' active' : ''}`}
                   onClick={() => setTaskTab('agent-chat')}
                 >
-                  <MessagesSquare size={14} />
+                  <MessagesSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Agent Chat
                   <span className="tab-count">{taskAgentMessages.length}</span>
                 </button>
@@ -1641,7 +1682,7 @@ export function App() {
                   className={`tab-btn${taskTab === 'inbox' ? ' active' : ''}`}
                   onClick={() => setTaskTab('inbox')}
                 >
-                  <Inbox size={14} />
+                  <Inbox size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Needs You
                   <span className={`tab-count${taskPendingApprovalsCount > 0 ? ' alert' : ''}`}>
                     {taskPendingApprovalsCount}
@@ -1652,7 +1693,7 @@ export function App() {
                   className={`tab-btn${taskTab === 'runs' ? ' active' : ''}`}
                   onClick={() => setTaskTab('runs')}
                 >
-                  <Activity size={14} />
+                  <Activity size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Runs
                   <span className="tab-count">{taskRuns.length}</span>
                   {taskHasActiveRun && <span className="tab-live-dot" title="Active run" />}
@@ -1751,7 +1792,7 @@ export function App() {
                 aria-label="Close modal"
                 onClick={closeAddProjectModal}
               >
-                <X size={16} />
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               </button>
             </div>
             <div className="modal-body">
@@ -1784,27 +1825,27 @@ export function App() {
                   />
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn"
                     onClick={() => void handlePickNativeFolder()}
                     disabled={pickingFolder || creatingProject}
                     title="Choose folder with native Finder dialog"
                   >
                     {pickingFolder ? (
-                      <Loader2 size={13} className="spin" />
+                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                     ) : (
-                      <FolderOpen size={13} />
+                      <FolderOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     )}
                     Finder
                   </button>
                   <button
                     type="button"
-                    className={`btn btn-sm${showFolderFinder ? ' btn-active-toggle' : ''}`}
+                    className={`btn${showFolderFinder ? ' btn-active-toggle' : ''}`}
                     onClick={handleToggleFolderFinder}
                     disabled={creatingProject}
                     aria-expanded={showFolderFinder}
                     title="Browse local folders inline"
                   >
-                    <FolderSearch size={13} />
+                    <FolderSearch size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     Browse
                   </button>
                 </div>
@@ -1825,7 +1866,7 @@ export function App() {
                         }}
                         title="Go to parent directory"
                       >
-                        <ArrowUp size={12} />
+                        <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Up
                       </button>
                       <span className="folder-finder-path" title={finderPath}>
@@ -1840,13 +1881,17 @@ export function App() {
                           setShowFolderFinder(false);
                         }}
                       >
-                        <Check size={12} />
+                        <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Use this folder
                       </button>
                     </div>
 
                     <div className="folder-finder-filter">
-                      <Search size={13} className="folder-finder-filter-icon" />
+                      <Search
+                        size={ICON_SIZE.sm}
+                        strokeWidth={ICON_STROKE}
+                        className="folder-finder-filter-icon"
+                      />
                       <input
                         type="text"
                         className="input input-mono folder-finder-filter-input"
@@ -1859,7 +1904,7 @@ export function App() {
 
                     {finderError && (
                       <div className="folder-finder-error" role="alert">
-                        <AlertCircle size={13} />
+                        <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         <span>{finderError}</span>
                       </div>
                     )}
@@ -1867,7 +1912,7 @@ export function App() {
                     <div className="folder-finder-list">
                       {finderLoading && finderDirs.length === 0 ? (
                         <div className="folder-finder-empty">
-                          <Loader2 size={14} className="spin" />
+                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                           Loading folders...
                         </div>
                       ) : finderDirs.length === 0 ? (
@@ -1889,7 +1934,11 @@ export function App() {
                               }}
                               title={`Open ${dir.path}`}
                             >
-                              <Folder size={14} className="folder-row-icon" />
+                              <Folder
+                                size={ICON_SIZE.sm}
+                                strokeWidth={ICON_STROKE}
+                                className="folder-row-icon"
+                              />
                               <span className="folder-row-name">{dir.name}</span>
                               {dir.isGitRepo && <span className="folder-git-badge">git</span>}
                             </button>
@@ -1948,7 +1997,7 @@ export function App() {
                 className="btn btn-primary"
                 disabled={creatingProject || !projName.trim() || !projPath.trim()}
               >
-                <FolderPlus size={14} />
+                <FolderPlus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 {creatingProject ? 'Creating...' : 'Create Project'}
               </button>
             </div>
@@ -1980,7 +2029,7 @@ export function App() {
                 aria-label="Close modal"
                 onClick={closeNewTaskModal}
               >
-                <X size={16} />
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               </button>
             </div>
             <div className="modal-body">
@@ -2038,7 +2087,11 @@ export function App() {
                 className="btn btn-primary"
                 disabled={creatingTask || !taskTitle.trim()}
               >
-                {creatingTask ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}
+                {creatingTask ? (
+                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                ) : (
+                  <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                )}
                 {creatingTask ? 'Creating...' : 'Create Task'}
               </button>
             </div>
