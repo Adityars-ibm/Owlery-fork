@@ -8,6 +8,7 @@ import {
   Clock,
   DollarSign,
   Loader2,
+  RotateCcw,
   Square,
   XCircle,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ import { cancelRun, type Agent, type Run, type RunStatus } from './api';
 interface RunsProps {
   runs: Run[];
   agents: Agent[];
+  onRetryRun?: (runId: string) => void | Promise<void>;
   onRefresh: () => void;
   onError: (err: unknown) => void;
 }
@@ -69,10 +71,11 @@ function StatusIcon({ status }: { status: RunStatus }) {
   }
 }
 
-export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
+export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [filter, setFilter] = useState<'all' | RunStatus>('all');
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const hasActiveRun = useMemo(
@@ -128,6 +131,19 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
     }
   };
 
+  const handleRetry = async (runId: string) => {
+    if (!onRetryRun) return;
+    setRetryingId(runId);
+    try {
+      await Promise.resolve(onRetryRun(runId));
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
   return (
     <div className="view-scroll">
       <div className="view-toolbar">
@@ -169,7 +185,10 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
             const expanded = expandedIds.has(run.id);
             const agent = agentMap.get(run.agent_id);
             const canCancel = run.status === 'queued' || run.status === 'running';
+            const canRetry =
+              Boolean(onRetryRun) && (run.status === 'failed' || run.status === 'cancelled');
             const isCancelling = cancellingId === run.id;
+            const isRetrying = retryingId === run.id;
 
             return (
               <div key={run.id} className="card run-card">
@@ -216,6 +235,24 @@ export function Runs({ runs, agents, onRefresh, onError }: RunsProps) {
                       >
                         {isCancelling ? <Loader2 size={11} className="spin" /> : <Square size={11} />}
                         Cancel
+                      </button>
+                    </div>
+                  )}
+
+                  {canRetry && (
+                    <div className="run-cancel-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleRetry(run.id)}
+                        disabled={isRetrying}
+                      >
+                        {isRetrying ? (
+                          <Loader2 size={11} className="spin" />
+                        ) : (
+                          <RotateCcw size={11} />
+                        )}
+                        Retry
                       </button>
                     </div>
                   )}

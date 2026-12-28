@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
   Bot,
   Compass,
@@ -23,6 +23,7 @@ import {
   updateAgent,
   wakeAgent,
   type Agent,
+  type Task,
 } from './api';
 import {
   AGENT_TEMPLATES,
@@ -34,6 +35,8 @@ import {
 interface AgentsProps {
   projectId: string;
   agents: Agent[];
+  tasks?: Task[];
+  activeTaskId?: string | null;
   onRefresh: () => void;
   onError: (err: unknown) => void;
 }
@@ -94,7 +97,14 @@ function TemplateIcon({ id }: { id: AgentTemplateId }) {
   }
 }
 
-export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
+export function Agents({
+  projectId,
+  agents,
+  tasks,
+  activeTaskId,
+  onRefresh,
+  onError,
+}: AgentsProps) {
   const [showForm, setShowForm] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [selectedTemplateId, setSelectedTemplateId] = useState<AgentTemplateId | null>(null);
@@ -104,8 +114,21 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
 
   const [wakeTargetId, setWakeTargetId] = useState<string | null>(null);
   const [wakePrompt, setWakePrompt] = useState('');
+  const [wakeTaskId, setWakeTaskId] = useState('');
   const [wakingId, setWakingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const openTasks = useMemo(
+    () => (tasks ?? []).filter((t) => t.status === 'open'),
+    [tasks]
+  );
+
+  const getDefaultWakeTaskId = (): string => {
+    if (activeTaskId && openTasks.some((t) => t.id === activeTaskId)) {
+      return activeTaskId;
+    }
+    return openTasks[0]?.id ?? '';
+  };
 
   const applyTemplate = (tpl: AgentTemplate) => {
     setSelectedTemplateId(tpl.id);
@@ -254,12 +277,13 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
     }
   };
 
-  const handleWake = async (agent: Agent, prompt?: string) => {
+  const handleWake = async (agent: Agent, prompt?: string, selectedTaskId?: string) => {
     setWakingId(agent.id);
     try {
-      await wakeAgent(agent.id, prompt);
+      await wakeAgent(agent.id, prompt, selectedTaskId || null);
       setWakeTargetId(null);
       setWakePrompt('');
+      setWakeTaskId('');
       onRefresh();
     } catch (err) {
       onError(err);
@@ -566,23 +590,45 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
 
                 {showWake && (
                   <div className="wake-panel">
-                    <label className="field-label" htmlFor={`wake-${agent.id}`}>
-                      Wake prompt <span className="field-hint">(optional)</span>
-                    </label>
-                    <input
-                      id={`wake-${agent.id}`}
-                      className="input"
-                      placeholder="Leave empty for default board check..."
-                      value={wakePrompt}
-                      onChange={(e) => setWakePrompt(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void handleWake(agent, wakePrompt);
-                        }
-                      }}
-                      autoFocus
-                    />
+                    {tasks !== undefined && (
+                      <div className="field">
+                        <label className="field-label" htmlFor={`wake-task-${agent.id}`}>
+                          Task room
+                        </label>
+                        <select
+                          id={`wake-task-${agent.id}`}
+                          className="select"
+                          value={wakeTaskId}
+                          onChange={(e) => setWakeTaskId(e.target.value)}
+                        >
+                          {openTasks.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.title}
+                            </option>
+                          ))}
+                          <option value="">Project-level (no task room)</option>
+                        </select>
+                      </div>
+                    )}
+                    <div className="field">
+                      <label className="field-label" htmlFor={`wake-${agent.id}`}>
+                        Wake prompt <span className="field-hint">(optional)</span>
+                      </label>
+                      <input
+                        id={`wake-${agent.id}`}
+                        className="input"
+                        placeholder="Leave empty for default board check..."
+                        value={wakePrompt}
+                        onChange={(e) => setWakePrompt(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleWake(agent, wakePrompt, wakeTaskId);
+                          }
+                        }}
+                        autoFocus
+                      />
+                    </div>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                       <button
                         type="button"
@@ -590,6 +636,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                         onClick={() => {
                           setWakeTargetId(null);
                           setWakePrompt('');
+                          setWakeTaskId('');
                         }}
                       >
                         Cancel
@@ -597,7 +644,7 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => void handleWake(agent, wakePrompt)}
+                        onClick={() => void handleWake(agent, wakePrompt, wakeTaskId)}
                         disabled={isWaking || isPaused}
                       >
                         {isWaking ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
@@ -625,9 +672,11 @@ export function Agents({ projectId, agents, onRefresh, onError }: AgentsProps) {
                       if (showWake) {
                         setWakeTargetId(null);
                         setWakePrompt('');
+                        setWakeTaskId('');
                       } else {
                         setWakeTargetId(agent.id);
                         setWakePrompt('');
+                        setWakeTaskId(getDefaultWakeTaskId());
                       }
                     }}
                     disabled={isPaused || isWaking}
