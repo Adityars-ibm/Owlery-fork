@@ -3541,6 +3541,7 @@ input[type='checkbox']:focus-visible {
 .gh-import-header-title {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
@@ -3886,4 +3887,286 @@ input[type='checkbox']:focus-visible {
   gap: 6px;
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
+}
+
+/* Task Memory panel */
+.task-memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.task-memory-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+}
+
+.task-memory-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.task-memory-key-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.task-memory-key {
+  font-family: var(--font-mono);
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 2px 6px;
+  word-break: break-word;
+}
+
+.task-memory-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.task-memory-content {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Task Orchestrator badges, reset button & budget ceiling controls */
+.badge-orchestrator {
+  color: var(--info);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+}
+
+.task-session-orchestrator {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.task-orch-reset-btn {
+  cursor: pointer;
+  color: var(--info);
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  font-weight: 500;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out);
+}
+
+.task-orch-reset-btn:hover:not(:disabled) {
+  border-color: var(--info);
+}
+
+.task-orch-reset-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.task-budget-btn {
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.task-budget-btn:hover,
+.task-budget-btn.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.task-budget-btn.unlimited {
+  color: var(--success);
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+
+.task-budget-btn.at-limit {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  font-weight: 600;
+}
+
+.budget-popover {
+  min-width: 260px;
+  max-width: 320px;
+}
+
+.budget-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.budget-popover-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-unlimited-toggle {
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.wf-gate-badge.gate-orchestrator {
+  color: var(--info);
+  background: var(--info-soft);
+  border-color: var(--info-border);
+}
+
+/* Project Settings */
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-width: 720px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.settings-section-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-section-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-path-readonly {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.settings-error {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+.settings-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.settings-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out);
+}
+
+.settings-radio-option:hover {
+  border-color: var(--border-strong);
+}
+
+.settings-radio-option.selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.settings-radio-option input[type='radio'] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.settings-radio-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-radio-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.settings-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--success);
+}
+
+.gh-import-repo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }

@@ -85,6 +85,7 @@ export interface ListGitHubIssuesOptions {
   assignee?: string
   state?: 'open' | 'closed' | 'all'
   limit?: number
+  repo?: string | null
   ghBin?: string
   execFn?: ExecFileFn
 }
@@ -385,6 +386,9 @@ export async function listGitHubIssues(
   ]
   if (assignee && assignee !== 'all') {
     args.push('--assignee', assignee)
+  }
+  if (opts.repo && opts.repo.trim()) {
+    args.push('--repo', opts.repo.trim())
   }
 
   const { stdout } = await execFn(ghBin, args, { cwd: repoPath, timeout: DEFAULT_TIMEOUT_MS })

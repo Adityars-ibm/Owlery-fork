@@ -88,8 +88,8 @@ function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
       return 'Needs You';
-    case 'lead':
-      return 'Lead';
+    case 'orchestrator':
+      return 'Orchestrator';
     default:
       return 'Auto';
   }
@@ -99,8 +99,8 @@ function statusLabel(status: TaskWorkflowStatus): string {
   switch (status) {
     case 'waiting_approval':
       return 'Waiting Approval';
-    case 'waiting_lead':
-      return 'Waiting Lead';
+    case 'waiting_orchestrator':
+      return 'Waiting Orchestrator';
     default:
       return status.charAt(0).toUpperCase() + status.slice(1);
   }
@@ -112,7 +112,7 @@ function statusBadgeClass(status: TaskWorkflowStatus): string {
       return 'badge-running';
     case 'paused':
     case 'waiting_approval':
-    case 'waiting_lead':
+    case 'waiting_orchestrator':
       return 'badge-warning';
     case 'completed':
       return 'badge-completed';
@@ -135,7 +135,7 @@ function StepStatusIcon({ status }: { status: TaskWorkflowStepStatus }) {
       return <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'waiting_approval':
       return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
-    case 'waiting_lead':
+    case 'waiting_orchestrator':
       return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'skipped':
       return <FastForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
@@ -148,7 +148,7 @@ function GateIcon({ gate }: { gate: WorkflowStepGate }) {
   switch (gate) {
     case 'approval':
       return <UserCheck size={10} strokeWidth={ICON_STROKE} />;
-    case 'lead':
+    case 'orchestrator':
       return <Users size={10} strokeWidth={ICON_STROKE} />;
     default:
       return <Zap size={10} strokeWidth={ICON_STROKE} />;
@@ -213,7 +213,7 @@ export function WorkflowStepper({
   );
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>(workflows[0]?.id ?? '');
   const [customName, setCustomName] = useState('');
-  const [customLead, setCustomLead] = useState('');
+  const [customFinalReview, setCustomFinalReview] = useState(false);
   const [customMaxLoops, setCustomMaxLoops] = useState('2');
   const [customMaxCost, setCustomMaxCost] = useState('');
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
@@ -251,7 +251,7 @@ export function WorkflowStepper({
     setAttachMode(workflows.length > 0 ? 'saved' : 'custom');
     setSelectedWorkflowId(workflows[0]?.id ?? '');
     setCustomName('');
-    setCustomLead('');
+    setCustomFinalReview(false);
     setCustomMaxLoops('2');
     setCustomMaxCost('');
     setSaveAsTemplate(false);
@@ -271,21 +271,17 @@ export function WorkflowStepper({
 
   const attachedMissingAgents = useMemo(() => {
     if (!workflow) return [];
-    return findMissingWorkflowAgents(workflow.steps, workflow.lead_agent, agents);
+    return findMissingWorkflowAgents(workflow.steps, agents);
   }, [workflow, agents]);
 
   const selectedMissingAgents = useMemo(() => {
     if (!selectedWorkflow) return [];
-    return findMissingWorkflowAgents(
-      selectedWorkflow.steps,
-      selectedWorkflow.lead_agent,
-      agents
-    );
+    return findMissingWorkflowAgents(selectedWorkflow.steps, agents);
   }, [selectedWorkflow, agents]);
 
   const customMissingAgents = useMemo(
-    () => findMissingWorkflowAgents(customSteps, customLead || null, agents),
-    [customSteps, customLead, agents]
+    () => findMissingWorkflowAgents(customSteps, agents),
+    [customSteps, agents]
   );
 
   const runWorkflowAction = async (
@@ -379,7 +375,7 @@ export function WorkflowStepper({
 
         wf = await attachTaskWorkflow(task.id, {
           name: trimmedName || 'Custom Workflow',
-          lead_agent: customLead.trim() || null,
+          final_orchestrator_review: customFinalReview,
           max_loops: parseMaxLoops(customMaxLoops),
           max_cost_usd: parseOptionalFloat(customMaxCost),
           steps: cleanSteps,
@@ -472,7 +468,7 @@ export function WorkflowStepper({
       );
     }
 
-    if (workflow.status === 'waiting_approval' || workflow.status === 'waiting_lead') {
+    if (workflow.status === 'waiting_approval' || workflow.status === 'waiting_orchestrator') {
       return (
         <button
           type="button"
@@ -511,7 +507,7 @@ export function WorkflowStepper({
                 {workflow.status === 'running' ? (
                   <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                 ) : workflow.status === 'waiting_approval' ||
-                  workflow.status === 'waiting_lead' ? (
+                  workflow.status === 'waiting_orchestrator' ? (
                   <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 ) : (
                   <span className="dot" />
@@ -682,10 +678,10 @@ export function WorkflowStepper({
             <div className="wf-stepper-details">
               <div className="wf-details-top">
                 <div className="wf-details-meta">
-                  {workflow.lead_agent && (
+                  {workflow.final_orchestrator_review && (
                     <span className="wf-lead-badge">
                       <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      Lead: @{workflow.lead_agent}
+                      Orchestrator Review
                     </span>
                   )}
                   <span className="hop-badge">
@@ -718,7 +714,7 @@ export function WorkflowStepper({
 
                     {(workflow.status === 'running' ||
                       workflow.status === 'waiting_approval' ||
-                      workflow.status === 'waiting_lead' ||
+                      workflow.status === 'waiting_orchestrator' ||
                       workflow.status === 'paused') && (
                       <button
                         type="button"
@@ -737,7 +733,7 @@ export function WorkflowStepper({
                       </button>
                     )}
 
-                    {workflow.status === 'waiting_lead' && (
+                    {workflow.status === 'waiting_orchestrator' && (
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
@@ -897,10 +893,10 @@ export function WorkflowStepper({
                       ))}
                     </div>
                     <div className="wf-card-badges">
-                      {selectedWorkflow.lead_agent && (
+                      {selectedWorkflow.final_orchestrator_review && (
                         <span className="wf-lead-badge">
                           <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          Lead: @{selectedWorkflow.lead_agent}
+                          Orchestrator Review
                         </span>
                       )}
                       <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
@@ -936,19 +932,14 @@ export function WorkflowStepper({
                     value={customName}
                     onChange={(e) => setCustomName(e.target.value)}
                   />
-                  <select
-                    className="select"
-                    aria-label="Lead agent"
-                    value={customLead}
-                    onChange={(e) => setCustomLead(e.target.value)}
-                  >
-                    <option value="">No Lead agent</option>
-                    {agents.map((a) => (
-                      <option key={a.id} value={a.name}>
-                        Lead: @{a.name}
-                      </option>
-                    ))}
-                  </select>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={customFinalReview}
+                      onChange={(e) => setCustomFinalReview(e.target.checked)}
+                    />
+                    <span>Final Orchestrator Review</span>
+                  </label>
                 </div>
 
                 <div className="wf-step-rows">
@@ -994,7 +985,7 @@ export function WorkflowStepper({
                         >
                           <option value="auto">Auto</option>
                           <option value="approval">Needs You</option>
-                          <option value="lead">Lead</option>
+                          <option value="orchestrator">Orchestrator</option>
                         </select>
                         <div className="wf-step-row-controls">
                           <button

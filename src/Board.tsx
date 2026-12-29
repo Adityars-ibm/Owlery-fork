@@ -56,7 +56,8 @@ interface BoardProps {
   onDecideApproval?: (
     approvalId: string,
     decision: 'approved' | 'rejected',
-    note?: string
+    note?: string,
+    opts?: { new_max_cost_usd?: number; unlimited?: boolean }
   ) => Promise<void>;
   onOpenRuns?: () => void;
   onRefresh: () => void;
@@ -71,19 +72,19 @@ interface TaskStarter {
 const TASK_STARTERS: readonly TaskStarter[] = [
   {
     label: 'Review a PR',
-    prompt: '@reviewer Please review <PR URL>',
+    prompt: 'Please review <PR URL> for bugs, edge cases, and test gaps.',
   },
   {
     label: 'Research & Spec',
-    prompt: '@researcher Investigate <topic> and submit a brief to Needs You for architect.',
+    prompt: 'Investigate <topic> and propose a design spec before implementation.',
   },
   {
     label: 'Fix a bug',
-    prompt: '@builder Fix <bug description> and run tests.',
+    prompt: 'Find and fix <bug description>, run tests, and report the result.',
   },
   {
-    label: 'Coordinate with Lead',
-    prompt: '@lead Plan and coordinate <goal>.',
+    label: 'Plan & Execute',
+    prompt: 'Break down and implement <goal>, verifying everything before finishing.',
   },
 ];
 
@@ -213,6 +214,8 @@ export function Board({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedStepRunIds, setExpandedStepRunIds] = useState<Set<string>>(() => new Set());
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+  const [approvalCeilings, setApprovalCeilings] = useState<Record<string, string>>({});
+  const [approvalUnlimited, setApprovalUnlimited] = useState<Record<string, boolean>>({});
   const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<MentionQuery | null>(null);
@@ -274,32 +277,18 @@ export function Board({
     if (isTaskDone) return [];
     return taskRuns.filter((r) => {
       if (r.status !== 'running') return false;
+      // Suppress raw Orchestrator JSON streaming bubbles in Chat
+      if (r.actor_type === 'orchestrator' || !r.agent_id) return false;
       const hasText = Boolean(streamingTextByRunId?.[r.id]?.trim());
       const hasSteps = (activityLogByRunId?.[r.id]?.length ?? 0) > 0;
       return hasText || hasSteps;
     });
   }, [taskRuns, streamingTextByRunId, activityLogByRunId, isTaskDone]);
 
-  const willWakeAgents = useMemo(() => {
-    if (isTaskDone) return [];
-    const mentions = extractComposerMentions(body);
-    const trimmedEvent = eventType.trim();
-    if (mentions.size === 0 && !trimmedEvent) return [];
-    return agents.filter(
-      (agent) =>
-        agent.status !== 'paused' &&
-        (mentions.has(agent.name.toLowerCase()) ||
-          (trimmedEvent.length > 0 && agent.subscriptions.includes(trimmedEvent)))
-    );
-  }, [agents, body, eventType, isTaskDone]);
-
-  const mentionMatches = useMemo(() => {
-    if (!mentionQuery || isTaskDone) return [];
-    const needle = mentionQuery.prefix.toLowerCase();
-    return agents.filter((agent) => agent.name.toLowerCase().startsWith(needle));
-  }, [agents, mentionQuery, isTaskDone]);
-
-  const mentionPopoverOpen = mentionQuery !== null && mentionMatches.length > 0;
+  // Task Rooms route all messages to the built-in Task Orchestrator (no @mention dispatch)
+  const willWakeAgents = useMemo(() => [] as Agent[], []);
+  const mentionMatches = useMemo(() => [] as Agent[], []);
+  const mentionPopoverOpen = false;
   const eventInputVisible = isAgentBoard || showEventInput || eventType.length > 0;
 
   const sortedMessages = useMemo(() => {
@@ -339,6 +328,16 @@ export function Board({
       const authorLower = msg.author_name.toLowerCase();
 
       for (const run of completedRuns) {
+        if (!run.agent_id) {
+          if (authorLower === 'orchestrator' && run.actor_type === 'orchestrator') {
+            const finishTime = new Date(run.finished_at!).getTime();
+            if (!Number.isNaN(finishTime)) {
+              const delta = Math.abs(msgTime - finishTime);
+              if (delta <= 10_000) candidates.push({ msgId: msg.id, run, delta });
+            }
+          }
+          continue;
+        }
         const agent = agentById.get(run.agent_id);
         if (!agent || agent.name.toLowerCase() !== authorLower) continue;
         const finishTime = new Date(run.finished_at!).getTime();
@@ -376,6 +375,7 @@ export function Board({
       if (Number.isNaN(msgTime)) continue;
 
       for (const run of failedRuns) {
+        if (!run.agent_id) continue;
         const agent = agentById.get(run.agent_id);
         if (!agent || agent.name.toLowerCase() !== agentLower) continue;
         const refIso = run.finished_at ?? run.started_at;
@@ -581,24 +581,35 @@ export function Board({
   };
 
   const handleDecideApproval = async (
-    approvalId: string,
+    approval: Approval,
     decision: 'approved' | 'rejected'
   ) => {
-    if (!onDecideApproval || decidingApprovalId === approvalId) return;
-    const note = (approvalNotes[approvalId] ?? '').trim();
-    setDecidingApprovalId(approvalId);
+    if (!onDecideApproval || decidingApprovalId === approval.id) return;
+    const note = (approvalNotes[approval.id] ?? '').trim();
+    const isBudgetApprove = approval.kind === 'guardrail_budget' && decision === 'approved';
+    const isUnlimited = Boolean(approvalUnlimited[approval.id]);
+    const rawCeiling = approvalCeilings[approval.id]?.trim();
+    const parsedCeiling = rawCeiling ? Number.parseFloat(rawCeiling) : undefined;
+    const opts = isBudgetApprove
+      ? isUnlimited
+        ? { unlimited: true }
+        : parsedCeiling !== undefined && Number.isFinite(parsedCeiling)
+          ? { new_max_cost_usd: parsedCeiling }
+          : undefined
+      : undefined;
+    setDecidingApprovalId(approval.id);
     try {
-      await onDecideApproval(approvalId, decision, note || undefined);
+      await onDecideApproval(approval.id, decision, note || undefined, opts);
       setApprovalNotes((prev) => {
-        if (!(approvalId in prev)) return prev;
+        if (!(approval.id in prev)) return prev;
         const next = { ...prev };
-        delete next[approvalId];
+        delete next[approval.id];
         return next;
       });
     } catch (err) {
       onError(err);
     } finally {
-      setDecidingApprovalId((prev) => (prev === approvalId ? null : prev));
+      setDecidingApprovalId((prev) => (prev === approval.id ? null : prev));
     }
   };
 
@@ -686,8 +697,11 @@ export function Board({
         <div className="working-bar" role="status" aria-live="polite">
           <span className="working-bar-label">Currently working:</span>
           {activeRuns.map((run) => {
-            const agent = agentById.get(run.agent_id);
-            const label = agent?.name ?? run.agent_id.slice(0, 8);
+            const isOrchestrator = run.actor_type === 'orchestrator' || !run.agent_id;
+            const agent = run.agent_id ? agentById.get(run.agent_id) : undefined;
+            const label = isOrchestrator
+              ? run.actor_name || 'orchestrator'
+              : agent?.name ?? run.agent_id?.slice(0, 8) ?? 'agent';
             const isCancelling = cancellingRunId === run.id;
             const liveActivity = runActivityByRunId[run.id];
             return (
@@ -697,7 +711,7 @@ export function Board({
                 ) : (
                   <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 )}
-                <span>@{label}</span>
+                <span>{isOrchestrator ? label : `@${label}`}</span>
                 {run.status === 'running' && liveActivity ? (
                   <span className="working-pill-activity" title={liveActivity}>
                     · {liveActivity}
@@ -889,8 +903,8 @@ export function Board({
               })}
 
               {streamingRuns.map((run) => {
-                const agent = agentById.get(run.agent_id);
-                const label = agent?.name ?? run.agent_id.slice(0, 8);
+                const agent = run.agent_id ? agentById.get(run.agent_id) : undefined;
+                const label = agent?.name ?? run.actor_name ?? run.agent_id?.slice(0, 8) ?? 'agent';
                 const streamText = streamingTextByRunId?.[run.id] ?? '';
                 const steps = activityLogByRunId?.[run.id] ?? [];
                 const latestStep =
@@ -1037,6 +1051,40 @@ export function Board({
                   </div>
                 )}
 
+                {approval.kind === 'guardrail_budget' && (
+                  <div className="approval-guardrail-controls">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(approvalUnlimited[approval.id])}
+                        onChange={(e) =>
+                          setApprovalUnlimited((prev) => ({
+                            ...prev,
+                            [approval.id]: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Unlimited budget</span>
+                    </label>
+                    {!approvalUnlimited[approval.id] && (
+                      <input
+                        type="number"
+                        min="0.01"
+                        step="1"
+                        className="input input-sm"
+                        placeholder="New ceiling (USD)"
+                        value={approvalCeilings[approval.id] ?? ''}
+                        onChange={(e) =>
+                          setApprovalCeilings((prev) => ({
+                            ...prev,
+                            [approval.id]: e.target.value,
+                          }))
+                        }
+                      />
+                    )}
+                  </div>
+                )}
+
                 <div className="inline-approval-actions">
                   <input
                     type="text"
@@ -1055,18 +1103,20 @@ export function Board({
                       type="button"
                       className="btn btn-sm btn-danger"
                       disabled={isDeciding || !onDecideApproval}
-                      onClick={() => void handleDecideApproval(approval.id, 'rejected')}
+                      onClick={() => void handleDecideApproval(approval, 'rejected')}
                     >
                       {isDeciding && (
                         <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                       )}
-                      Request Changes
+                      {approval.kind === 'guardrail_budget' || approval.kind === 'guardrail_wakes'
+                        ? 'Reject'
+                        : 'Request Changes'}
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
                       disabled={isDeciding || !onDecideApproval}
-                      onClick={() => void handleDecideApproval(approval.id, 'approved')}
+                      onClick={() => void handleDecideApproval(approval, 'approved')}
                     >
                       {isDeciding && (
                         <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
@@ -1089,22 +1139,13 @@ export function Board({
         <div className="composer">
           <div className="composer-top-row">
             <div className="composer-mentions">
-              <span className="composer-label">Quick tag:</span>
-              {agents.length === 0 ? (
-                <span className="field-hint">Create agents in Workspace → Agents</span>
-              ) : (
-                agents.map((agent) => (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    className="mention-chip-btn"
-                    onClick={() => insertMention(agent.name)}
-                    title={`Insert @${agent.name}`}
-                  >
-                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
-                  </button>
-                ))
-              )}
+              <span className="composer-label">Routed to:</span>
+              <span className="badge badge-info badge-mono">
+                <AgentIcon name="orchestrator" size={ICON_SIZE.xs} /> orchestrator
+              </span>
+              <span className="field-hint">
+                Delegates to specialists automatically — no @tag needed.
+              </span>
             </div>
 
             {isAgentBoard && (
@@ -1119,92 +1160,14 @@ export function Board({
             )}
           </div>
 
-          {body.trim().length > 0 && willWakeAgents.length === 0 && (
-            <div className="no-mention-bar" role="status" aria-live="polite">
-              <span className="no-mention-text">
-                <AlertTriangle size={12} />
-                <span>No @agent tagged — message won&apos;t wake anyone</span>
-              </span>
-              {suggestedMentionAgent && (
-                <button
-                  type="button"
-                  className="no-mention-btn"
-                  onClick={() => prependSuggestedMention(suggestedMentionAgent.name)}
-                >
-                  <AtSign size={10} />
-                  Tag @{suggestedMentionAgent.name}
-                </button>
-              )}
-            </div>
-          )}
-
-          {willWakeAgents.length > 0 && (
-            <div
-              className={`will-wake-bar${willWakeAgents.length > 1 ? ' multi' : ''}`}
-              role="status"
-              aria-live="polite"
-            >
-              <div className="will-wake-row">
-                <span className="will-wake-label">Will wake:</span>
-                {willWakeAgents.map((agent) => (
-                  <span key={agent.id} className="mention-chip">
-                    <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
-                  </span>
-                ))}
-              </div>
-              {willWakeAgents.length > 1 && (
-                <div className="will-wake-warning">
-                  <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  <span>
-                    Multiple agents will run in parallel — remove{' '}
-                    <code className="inline-code-hint">@</code> from names you only want to
-                    reference.
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-
           <div className="composer-textarea-wrap">
-            {mentionPopoverOpen && (
-              <div className="mention-popover" role="listbox" aria-label="Agent mentions">
-                {mentionMatches.map((agent, idx) => {
-                  const isActive = idx === mentionIndex;
-                  const firstLine = agent.role_prompt.split('\n')[0] ?? '';
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      role="option"
-                      aria-selected={isActive}
-                      className={`mention-option${isActive ? ' active' : ''}`}
-                      onMouseEnter={() => setMentionIndex(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyMentionSelection(agent.name);
-                      }}
-                    >
-                      <div className="mention-option-top">
-                        <span className="mention-option-handle">
-                          <AgentIcon name={agent.name} size={ICON_SIZE.xs} />@{agent.name}
-                        </span>
-                        <span className={`badge badge-status badge-${agent.status}`}>
-                          {agent.status}
-                        </span>
-                      </div>
-                      {firstLine && <div className="mention-option-role">{firstLine}</div>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
             <textarea
               ref={textareaRef}
               className="textarea composer-textarea"
               placeholder={
                 isAgentBoard
-                  ? 'Post an internal handoff or event… e.g. @reviewer check the latest diff'
-                  : 'Message your team in this task… e.g. @researcher investigate caching options'
+                  ? 'Post an internal note or event in this task…'
+                  : 'Ask the Task Orchestrator anything — e.g. Investigate OAuth login and check PR #14'
               }
               value={body}
               onChange={(e) => {

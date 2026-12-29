@@ -31,11 +31,36 @@ describe('server/db.ts', () => {
       assert.equal(p1.name, 'Alpha')
       assert.equal(p1.path, '/tmp/alpha')
       assert.equal(p1.description, 'First project')
+      assert.equal(p1.github_issues_repo, null)
       assert.ok(p1.created_at)
 
       assert.deepEqual(db.getProject(p1.id), p1)
       assert.equal(db.getProject('missing'), null)
       assert.equal(db.listProjects().length, 1)
+
+      const updated = db.updateProject(p1.id, {
+        name: 'Alpha Updated',
+        description: 'Updated description',
+        github_issues_repo: 'https://github.com/acme/issues-hub.git/',
+      })
+      assert.ok(updated)
+      assert.equal(updated.name, 'Alpha Updated')
+      assert.equal(updated.description, 'Updated description')
+      assert.equal(updated.github_issues_repo, 'acme/issues-hub')
+
+      const ghe = db.updateProject(p1.id, {
+        github_issues_repo: 'https://github.ibm.com/org/tracker.git',
+      })
+      assert.equal(ghe.github_issues_repo, 'github.ibm.com/org/tracker')
+
+      const cleared = db.updateProject(p1.id, { github_issues_repo: '   ' })
+      assert.equal(cleared.github_issues_repo, null)
+
+      assert.throws(
+        () => db.updateProject(p1.id, { github_issues_repo: 'not-a-valid-repo' }),
+        (err) => err.statusCode === 400,
+      )
+      assert.equal(db.updateProject('missing', { name: 'Nope' }), null)
 
       assert.equal(db.deleteProject(p1.id), true)
       assert.equal(db.deleteProject(p1.id), false)
@@ -528,6 +553,384 @@ describe('server/db.ts', () => {
       const cleared = db.updateTask(tWithSource.id, { source_url: null })
       assert.equal(cleared?.source_url, null)
       assert.equal(db.getTask(tWithSource.id)?.source_url, null)
+    })
+  })
+
+  it('defaults task orchestrator/budget/wake fields and supports unlimited ceiling', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'OrchDefaults', path: '/tmp/orch-defaults' })
+      const t = db.createTask({ project_id: p.id, title: 'Default limits' })
+
+      assert.equal(t.orchestrator_session_id, null)
+      assert.equal(t.max_cost_usd, 20.0)
+      assert.equal(t.max_consecutive_wakes, 12)
+      assert.equal(t.consecutive_wakes, 0)
+
+      const updated = db.updateTask(t.id, {
+        orchestrator_session_id: 'orch-sess-1',
+        max_cost_usd: null,
+        max_consecutive_wakes: 25,
+        consecutive_wakes: 3,
+      })
+      assert.equal(updated.orchestrator_session_id, 'orch-sess-1')
+      assert.equal(updated.max_cost_usd, null)
+      assert.equal(updated.max_consecutive_wakes, 25)
+      assert.equal(updated.consecutive_wakes, 3)
+
+      const fetched = db.getTask(t.id)
+      assert.equal(fetched.orchestrator_session_id, 'orch-sess-1')
+      assert.equal(fetched.max_cost_usd, null)
+      assert.equal(fetched.max_consecutive_wakes, 25)
+      assert.equal(fetched.consecutive_wakes, 3)
+
+      assert.throws(
+        () => db.updateTask(t.id, { max_consecutive_wakes: 0 }),
+        (err) => err.statusCode === 400,
+      )
+      assert.throws(
+        () => db.updateTask(t.id, { max_cost_usd: -1 }),
+        (err) => err.statusCode === 400,
+      )
+    })
+  })
+
+  it('supports task_memories CRUD, upsert, key validation, and cascade delete', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'TaskMemProj', path: '/tmp/taskmem' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+
+      assert.deepEqual(db.listTaskMemories(t1.id), [])
+
+      const m1 = db.upsertTaskMemory({
+        project_id: p.id,
+        task_id: t1.id,
+        key: 'goal',
+        content: 'Fix OAuth on Safari',
+        source_type: 'orchestrator',
+        source_name: 'orchestrator',
+      })
+      const m2 = db.upsertTaskMemory({
+        project_id: p.id,
+        task_id: t1.id,
+        key: 'worker:researcher:latest',
+        content: 'Status: completed',
+        source_type: 'worker',
+        source_name: 'researcher',
+      })
+      db.upsertTaskMemory({
+        project_id: p.id,
+        task_id: t2.id,
+        key: 'goal',
+        content: 'Unrelated task',
+      })
+
+      assert.equal(m1.source_type, 'orchestrator')
+      assert.equal(m2.source_name, 'researcher')
+      assert.equal(db.listTaskMemories(t1.id).length, 2)
+      assert.equal(db.getTaskMemoryByKey(t1.id, 'goal').id, m1.id)
+
+      // Upsert updates existing row in place
+      const updated = db.upsertTaskMemory({
+        project_id: p.id,
+        task_id: t1.id,
+        key: 'goal',
+        content: 'Fix OAuth + PKCE on Safari',
+        source_type: 'user',
+        source_name: 'user',
+      })
+      assert.equal(updated.id, m1.id)
+      assert.equal(updated.content, 'Fix OAuth + PKCE on Safari')
+      assert.equal(updated.source_type, 'user')
+      assert.equal(db.listTaskMemories(t1.id).length, 2)
+
+      // Rejects invalid keys (slashes, spaces, empty)
+      for (const badKey of ['', 'bad/key', 'bad key', 'x'.repeat(129)]) {
+        assert.throws(
+          () =>
+            db.upsertTaskMemory({
+              project_id: p.id,
+              task_id: t1.id,
+              key: badKey,
+              content: 'nope',
+            }),
+          (err) => err.statusCode === 400,
+        )
+      }
+
+      // Delete by key
+      assert.equal(db.deleteTaskMemory(t1.id, 'goal'), true)
+      assert.equal(db.deleteTaskMemory(t1.id, 'goal'), false)
+      assert.equal(db.getTaskMemoryByKey(t1.id, 'goal'), null)
+      assert.equal(db.listTaskMemories(t1.id).length, 1)
+
+      // Cascade on deleteTask does not affect t2
+      db.deleteTask(t1.id)
+      assert.deepEqual(db.listTaskMemories(t1.id), [])
+      assert.equal(db.listTaskMemories(t2.id).length, 1)
+
+      // Cascade on deleteProject removes t2 memories
+      db.deleteProject(p.id)
+      assert.deepEqual(db.listTaskMemories(t2.id), [])
+    })
+  })
+
+  it('supports orchestrator_notices FIFO ordering, consumption helpers, and cascade delete', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'NoticeProj', path: '/tmp/notices' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+
+      const n1 = db.enqueueOrchestratorNotice({
+        project_id: p.id,
+        task_id: t1.id,
+        kind: 'user_message',
+        payload: { body: 'first' },
+      })
+      const n2 = db.enqueueOrchestratorNotice({
+        project_id: p.id,
+        task_id: t1.id,
+        kind: 'worker_finished',
+        payload: { agent: 'researcher', runId: 'r1' },
+      })
+      const n3 = db.enqueueOrchestratorNotice({
+        project_id: p.id,
+        task_id: t1.id,
+        kind: 'workflow_gate',
+        payload: { stepIndex: 0 },
+      })
+      const nOther = db.enqueueOrchestratorNotice({
+        project_id: p.id,
+        task_id: t2.id,
+        kind: 'approval_decided',
+        payload: { status: 'approved' },
+      })
+
+      assert.equal(n1.consumed_at, null)
+      assert.deepEqual(
+        db.listUnconsumedOrchestratorNotices(t1.id).map((n) => n.id),
+        [n1.id, n2.id, n3.id],
+      )
+      assert.deepEqual(db.listTasksWithUnconsumedNotices().sort(), [t1.id, t2.id].sort())
+
+      // Mark first two consumed
+      assert.equal(db.markOrchestratorNoticesConsumed([n1.id, n2.id]), 2)
+      assert.equal(db.markOrchestratorNoticesConsumed([n1.id]), 0)
+      assert.deepEqual(
+        db.listUnconsumedOrchestratorNotices(t1.id).map((n) => n.id),
+        [n3.id],
+      )
+
+      // Consume remaining for task
+      assert.equal(db.consumePendingNoticesForTask(t1.id), 1)
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(t1.id), [])
+      assert.deepEqual(db.listTasksWithUnconsumedNotices(), [t2.id])
+
+      // Cascade delete from task removes unconsumed notices
+      db.deleteTask(t2.id)
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(t2.id), [])
+      assert.deepEqual(db.listTasksWithUnconsumedNotices(), [])
+      assert.ok(nOther.id)
+    })
+  })
+
+  it('tracks task_sessions.cumulative_cost_usd accurately across upserts and updates', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'SessCost', path: '/tmp/sesscost' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const t = db.createTask({ project_id: p.id, title: 'Build feature' })
+
+      const s1 = db.upsertTaskSession(t.id, a.id, 'bob-s1')
+      assert.equal(s1.cumulative_cost_usd, 0)
+
+      const s2 = db.upsertTaskSession(t.id, a.id, 'bob-s1', 1.25)
+      assert.equal(s2.cumulative_cost_usd, 1.25)
+
+      // Omitting cumulativeCostUsd for same session preserves existing value
+      const s3 = db.upsertTaskSession(t.id, a.id, 'bob-s1')
+      assert.equal(s3.cumulative_cost_usd, 1.25)
+
+      // Direct cost update
+      const s4 = db.updateTaskSessionCost(t.id, a.id, 'bob-s1', 2.4)
+      assert.equal(s4.cumulative_cost_usd, 2.4)
+      assert.equal(db.getTaskSession(t.id, a.id).cumulative_cost_usd, 2.4)
+
+      // Replacing with a new session id without explicit cost resets to 0
+      const s5 = db.upsertTaskSession(t.id, a.id, 'bob-s2')
+      assert.equal(s5.bob_session_id, 'bob-s2')
+      assert.equal(s5.cumulative_cost_usd, 0)
+    })
+  })
+
+  it('supports nullable runs.agent_id, actor fields, overrides, startup failure reconciliation, and total cost', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'OrchRuns', path: '/tmp/orchruns' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const t = db.createTask({ project_id: p.id, title: 'Task with orch' })
+
+      const orchRun = db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        actor_name: 'orchestrator',
+        status: 'completed',
+        prompt: 'decide',
+        output: '{"actions":[]}',
+        cost_usd: 0.15,
+      })
+      assert.equal(orchRun.agent_id, null)
+      assert.equal(orchRun.actor_type, 'orchestrator')
+      assert.equal(orchRun.actor_name, 'orchestrator')
+
+      const workerRun = db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: a.id,
+        actor_type: 'agent',
+        actor_name: 'builder',
+        status: 'running',
+        prompt: 'build',
+        cost_usd: 0.85,
+        max_turns_override: 15,
+        max_cost_override_usd: 3.5,
+      })
+      assert.equal(workerRun.max_turns_override, 15)
+      assert.equal(workerRun.max_cost_override_usd, 3.5)
+
+      assert.equal(db.countOrchestratorRunsForTask(t.id), 1)
+      assert.ok(Math.abs(db.getTaskTotalCostUsd(t.id) - 1.0) < 1e-9)
+
+      // Deleting agent cascades worker run but leaves orchestrator run intact
+      db.deleteAgent(a.id)
+      assert.equal(db.getRun(workerRun.id), null)
+      assert.ok(db.getRun(orchRun.id))
+
+      // failRunningRunsOnStartup marks running runs as failed
+      const stale = db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        status: 'running',
+        prompt: 'in-flight',
+      })
+      const failed = db.failRunningRunsOnStartup()
+      assert.equal(failed.length, 1)
+      assert.equal(failed[0].id, stale.id)
+      assert.equal(failed[0].status, 'failed')
+      assert.match(failed[0].error, /Server restarted/i)
+      assert.equal(db.getRun(stale.id).status, 'failed')
+      assert.equal(db.getRun(orchRun.id).status, 'completed')
+    })
+  })
+
+  it('supports guardrail approval kinds and findPendingGuardrailApproval', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'GuardrailProj', path: '/tmp/guardrail' })
+      const t = db.createTask({ project_id: p.id, title: 'Guarded task' })
+
+      assert.equal(db.findPendingGuardrailApproval(t.id, 'guardrail_budget'), null)
+      const budgetAp = db.createApproval({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        agent_name: 'orchestrator',
+        kind: 'guardrail_budget',
+        title: 'Budget reached',
+        brief: 'Raise cap',
+      })
+      const wakesAp = db.createApproval({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        agent_name: 'orchestrator',
+        kind: 'guardrail_wakes',
+        title: 'Wake cap reached',
+        brief: 'Reset wakes',
+      })
+
+      assert.equal(budgetAp.kind, 'guardrail_budget')
+      assert.equal(budgetAp.agent_id, null)
+      assert.equal(db.findPendingGuardrailApproval(t.id, 'guardrail_budget').id, budgetAp.id)
+      assert.equal(db.findPendingGuardrailApproval(t.id, 'guardrail_wakes').id, wakesAp.id)
+
+      db.decideApproval(budgetAp.id, { status: 'rejected', decision_note: 'Keep paused' })
+      assert.equal(db.findPendingGuardrailApproval(t.id, 'guardrail_budget'), null)
+      assert.equal(db.findPendingGuardrailApproval(t.id, 'guardrail_wakes').id, wakesAp.id)
+    })
+  })
+
+  it('supports final_orchestrator_review, orchestrator gate, and waiting_orchestrator workflow status', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'WfOrch', path: '/tmp/wforch' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+
+      const wf = db.createWorkflow({
+        project_id: p.id,
+        name: 'Feature Flow',
+        final_orchestrator_review: true,
+        steps: [
+          { agent: 'researcher', gate: 'auto' },
+          { agent: 'reviewer', gate: 'orchestrator' },
+        ],
+      })
+      assert.equal(wf.final_orchestrator_review, true)
+      assert.equal(wf.steps[1].gate, 'orchestrator')
+
+      // Legacy 'lead' gate is rejected
+      assert.throws(
+        () =>
+          db.createWorkflow({
+            project_id: p.id,
+            name: 'Legacy Lead Flow',
+            steps: [{ agent: 'reviewer', gate: 'lead' }],
+          }),
+        (err) => err.statusCode === 400,
+      )
+
+      const tw = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: t1.id,
+        workflow_id: wf.id,
+        name: wf.name,
+        final_orchestrator_review: true,
+        status: 'waiting_orchestrator',
+        steps: [
+          { agent: 'researcher', gate: 'auto', status: 'completed', attempts: 1 },
+          { agent: 'reviewer', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 },
+        ],
+      })
+      assert.equal(tw.status, 'waiting_orchestrator')
+      assert.equal(tw.final_orchestrator_review, true)
+      assert.deepEqual(
+        db.listWaitingOrchestratorWorkflows().map((w) => w.id),
+        [tw.id],
+      )
+      assert.equal(db.getTaskWorkflow(t1.id).id, tw.id)
+
+      // Unique active index blocks a second active workflow while first is waiting_orchestrator
+      assert.throws(
+        () =>
+          db.createTaskWorkflow({
+            project_id: p.id,
+            task_id: t1.id,
+            name: 'Duplicate',
+            steps: [{ agent: 'builder', gate: 'auto' }],
+          }),
+        (err) => err.statusCode === 409,
+      )
+
+      // Another task can have its own workflow cleanly
+      const tw2 = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: t2.id,
+        name: 'Other',
+        final_orchestrator_review: false,
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+      assert.equal(tw2.final_orchestrator_review, false)
     })
   })
 })

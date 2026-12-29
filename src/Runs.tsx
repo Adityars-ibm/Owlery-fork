@@ -177,12 +177,31 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
         <div className="runs-list">
           {sortedRuns.map((run) => {
             const expanded = expandedIds.has(run.id);
-            const agent = agentMap.get(run.agent_id);
+            const isOrchestrator = run.actor_type === 'orchestrator' || !run.agent_id;
+            const agent = run.agent_id ? agentMap.get(run.agent_id) : undefined;
+            const actorLabel = isOrchestrator
+              ? run.actor_name || 'orchestrator'
+              : agent?.name ?? run.agent_id?.slice(0, 8) ?? 'agent';
             const canCancel = run.status === 'queued' || run.status === 'running';
             const canRetry =
-              Boolean(onRetryRun) && (run.status === 'failed' || run.status === 'cancelled');
+              !isOrchestrator &&
+              Boolean(onRetryRun) &&
+              (run.status === 'failed' || run.status === 'cancelled');
             const isCancelling = cancellingId === run.id;
             const isRetrying = retryingId === run.id;
+            let formattedActions: string | null = null;
+            if (isOrchestrator && run.output) {
+              try {
+                const parsed = JSON.parse(run.output) as { actions?: Array<{ type: string }> };
+                if (Array.isArray(parsed.actions)) {
+                  formattedActions = parsed.actions
+                    .map((a, idx) => `${idx + 1}. ${a.type}: ${JSON.stringify(a)}`)
+                    .join('\n');
+                }
+              } catch {
+                formattedActions = null;
+              }
+            }
 
             return (
               <div key={run.id} className="card run-card">
@@ -202,8 +221,12 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                     </span>
 
                     <span className="run-agent">
-                      @{agent?.name ?? run.agent_id.slice(0, 8)}
+                      {isOrchestrator ? actorLabel : `@${actorLabel}`}
                     </span>
+
+                    {isOrchestrator && (
+                      <span className="badge badge-info badge-mono">orchestrator</span>
+                    )}
 
                     <span className={`badge badge-status badge-${run.status}`}>
                       <StatusIcon status={run.status} />
@@ -266,6 +289,13 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                       <span>started: {formatTime(run.started_at)}</span>
                       {run.finished_at && <span>finished: {formatTime(run.finished_at)}</span>}
                       {run.trigger_message_id && <span>trigger msg: {run.trigger_message_id}</span>}
+                      {run.max_turns_override !== null && run.max_turns_override !== undefined && (
+                        <span>max_turns override: {run.max_turns_override}</span>
+                      )}
+                      {run.max_cost_override_usd !== null &&
+                        run.max_cost_override_usd !== undefined && (
+                          <span>max_cost override: ${run.max_cost_override_usd.toFixed(2)}</span>
+                        )}
                     </div>
 
                     <div>
@@ -275,8 +305,10 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
 
                     {run.output && (
                       <div>
-                        <div className="run-detail-label">Output</div>
-                        <pre className="run-pre">{run.output}</pre>
+                        <div className="run-detail-label">
+                          {formattedActions ? 'Orchestrator Actions' : 'Output'}
+                        </div>
+                        <pre className="run-pre">{formattedActions ?? run.output}</pre>
                       </div>
                     )}
 

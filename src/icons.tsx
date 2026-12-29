@@ -62,6 +62,7 @@ export function AgentIcon({ name, size = ICON_SIZE.sm, className }: AgentIconPro
       return <Hammer size={size} strokeWidth={ICON_STROKE} className={className} />;
     case 'reviewer':
       return <ShieldCheck size={size} strokeWidth={ICON_STROKE} className={className} />;
+    case 'orchestrator':
     case 'lead':
       return <Users size={size} strokeWidth={ICON_STROKE} className={className} />;
     default:

@@ -42,7 +42,7 @@ const ACTIVE_WORKFLOW_STATUSES = new Set([
   'running',
   'paused',
   'waiting_approval',
-  'waiting_lead',
+  'waiting_orchestrator',
 ])
 
 export interface CreateAppOptions {
@@ -497,6 +497,10 @@ export function createApp(options: CreateAppOptions = {}) {
         name: body.name,
         path: body.path,
         description: typeof body.description === 'string' ? body.description : '',
+        github_issues_repo:
+          body.github_issues_repo === null || typeof body.github_issues_repo === 'string'
+            ? body.github_issues_repo
+            : undefined,
       })
       emit({ type: 'project.created', projectId: project.id, payload: project })
       sendJson(res, 201, project)
@@ -504,6 +508,24 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     let params = matchPath(pathname, '/api/projects/:id')
+    if (params && method === 'PATCH') {
+      const body = await readJsonBody(req)
+      const updated = db.updateProject(params.id, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        github_issues_repo:
+          body.github_issues_repo === null || typeof body.github_issues_repo === 'string'
+            ? body.github_issues_repo
+            : undefined,
+      })
+      if (!updated) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      emit({ type: 'project.updated', projectId: updated.id, payload: updated })
+      sendJson(res, 200, updated)
+      return
+    }
     if (params && method === 'DELETE') {
       const deleted = db.deleteProject(params.id)
       if (!deleted) {
@@ -552,6 +574,11 @@ export function createApp(options: CreateAppOptions = {}) {
           description: typeof body.description === 'string' ? body.description : '',
           scope: typeof body.scope === 'string' ? body.scope : '',
           source_url: sourceUrl,
+          max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+          max_consecutive_wakes: parseOptionalInt(
+            body.max_consecutive_wakes,
+            'max_consecutive_wakes',
+          ) ?? undefined,
         })
         const prUrl =
           typeof body.pr_url === 'string' && body.pr_url.trim() ? body.pr_url.trim() : null
@@ -617,6 +644,11 @@ export function createApp(options: CreateAppOptions = {}) {
               : typeof body.source_url === 'string'
                 ? body.source_url.trim() || null
                 : undefined,
+          max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+          max_consecutive_wakes: parseOptionalInt(
+            body.max_consecutive_wakes,
+            'max_consecutive_wakes',
+          ) ?? undefined,
         })
         if (!updated) {
           sendError(res, 404, 'Task not found')
@@ -674,11 +706,13 @@ export function createApp(options: CreateAppOptions = {}) {
         removeTaskWorktree(project.path, existing.worktree_path)
       }
       db.deleteTaskSessionsForTask(existing.id)
+      db.consumePendingNoticesForTask(existing.id)
       const closed_at = new Date().toISOString()
       const updated = db.updateTask(existing.id, {
         status: 'done',
         closed_at,
         worktree_path: null,
+        orchestrator_session_id: null,
       })!
 
       const summary = typeof body.summary === 'string' ? body.summary.trim() : ''
@@ -712,6 +746,85 @@ export function createApp(options: CreateAppOptions = {}) {
       return
     }
 
+    // Orchestrator session reset
+    params = matchPath(pathname, '/api/tasks/:taskId/orchestrator-session')
+    if (params && method === 'DELETE') {
+      const updated = await bus.resetOrchestratorSession(params.taskId)
+      sendJson(res, 200, { ok: true, task: enrichTask(updated) })
+      return
+    }
+
+    // Task Memories (task-scoped working memory)
+    params = matchPath(pathname, '/api/tasks/:taskId/memories')
+    if (params) {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.listTaskMemories(task.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body.key !== 'string' || !body.key.trim()) {
+          sendError(res, 400, 'key is required')
+          return
+        }
+        if (typeof body.content !== 'string') {
+          sendError(res, 400, 'content is required')
+          return
+        }
+        const rawSource = typeof body.source_type === 'string' ? body.source_type.trim() : 'user'
+        if (rawSource !== 'user' && rawSource !== 'worker' && rawSource !== 'orchestrator') {
+          sendError(res, 400, 'source_type must be user, worker, or orchestrator')
+          return
+        }
+        const sourceName =
+          typeof body.source_name === 'string' && body.source_name.trim()
+            ? body.source_name.trim()
+            : rawSource
+        const memory = db.upsertTaskMemory({
+          project_id: task.project_id,
+          task_id: task.id,
+          key: body.key,
+          content: body.content,
+          source_type: rawSource,
+          source_name: sourceName,
+        })
+        emit({ type: 'task_memory.updated', projectId: task.project_id, payload: memory })
+        sendJson(res, 201, memory)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/memories/:key')
+    if (params && method === 'DELETE') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const key = params.key
+      if (!/^[a-zA-Z0-9:._-]{1,128}$/.test(key)) {
+        sendError(res, 400, 'Invalid task memory key')
+        return
+      }
+      const deleted = db.deleteTaskMemory(task.id, key)
+      if (!deleted) {
+        sendError(res, 404, 'Task memory not found')
+        return
+      }
+      emit({
+        type: 'task_memory.deleted',
+        projectId: task.project_id,
+        payload: { task_id: task.id, key },
+      })
+      sendJson(res, 200, { ok: true, task_id: task.id, key })
+      return
+    }
+
     // Workflows (project templates)
     params = matchPath(pathname, '/api/projects/:id/workflows')
     if (params) {
@@ -734,12 +847,7 @@ export function createApp(options: CreateAppOptions = {}) {
           project_id: project.id,
           name: body.name,
           description: typeof body.description === 'string' ? body.description : '',
-          lead_agent:
-            body.lead_agent === null
-              ? null
-              : typeof body.lead_agent === 'string'
-                ? body.lead_agent
-                : null,
+          final_orchestrator_review: Boolean(body.final_orchestrator_review),
           max_loops: parseMaxLoops(body.max_loops),
           max_cost_usd:
             body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
@@ -760,14 +868,10 @@ export function createApp(options: CreateAppOptions = {}) {
         const updated = db.updateWorkflow(params.workflowId, {
           name: typeof body.name === 'string' ? body.name : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
-          lead_agent:
-            body.lead_agent === undefined
+          final_orchestrator_review:
+            body.final_orchestrator_review === undefined
               ? undefined
-              : body.lead_agent === null
-                ? null
-                : typeof body.lead_agent === 'string'
-                  ? body.lead_agent
-                  : null,
+              : Boolean(body.final_orchestrator_review),
           max_loops: parseMaxLoops(body.max_loops),
           max_cost_usd:
             body.max_cost_usd === undefined
@@ -812,7 +916,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const available = Boolean(options.ghExecFn) || checkGhAvailable(options.ghBin)
       if (!available) {
-        sendJson(res, 200, { available: false, items: [] })
+        sendJson(res, 200, { available: false, items: [], repo: project.github_issues_repo })
         return
       }
       const rawAssignee = parsedUrl.searchParams.get('assignee')
@@ -824,14 +928,16 @@ export function createApp(options: CreateAppOptions = {}) {
         const items = await listGitHubIssues(project.path, {
           assignee,
           state,
+          repo: project.github_issues_repo,
           ghBin: options.ghBin,
           execFn: options.ghExecFn,
         })
-        sendJson(res, 200, { available: true, items })
+        sendJson(res, 200, { available: true, items, repo: project.github_issues_repo })
       } catch (err) {
         sendJson(res, 200, {
           available: true,
           items: [],
+          repo: project.github_issues_repo,
           error: err instanceof Error ? err.message : String(err),
         })
       }
@@ -937,8 +1043,7 @@ export function createApp(options: CreateAppOptions = {}) {
         let workflowId: string | null = null
         let name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : ''
         let description = typeof body.description === 'string' ? body.description : ''
-        let leadAgent: string | null =
-          typeof body.lead_agent === 'string' ? body.lead_agent : null
+        let finalOrchestratorReview = Boolean(body.final_orchestrator_review)
         let maxLoops: number | undefined = parseMaxLoops(body.max_loops)
         let maxCostUsd: number | null =
           body.max_cost_usd === undefined || body.max_cost_usd === null || body.max_cost_usd === ''
@@ -955,9 +1060,10 @@ export function createApp(options: CreateAppOptions = {}) {
           workflowId = template.id
           name = name || template.name
           description = description || template.description
-          leadAgent = body.lead_agent !== undefined
-            ? (typeof body.lead_agent === 'string' ? body.lead_agent : null)
-            : template.lead_agent
+          finalOrchestratorReview =
+            body.final_orchestrator_review !== undefined
+              ? Boolean(body.final_orchestrator_review)
+              : template.final_orchestrator_review
           maxLoops = maxLoops !== undefined ? maxLoops : template.max_loops
           maxCostUsd = body.max_cost_usd !== undefined ? maxCostUsd : template.max_cost_usd
           stepDefs = template.steps
@@ -971,7 +1077,7 @@ export function createApp(options: CreateAppOptions = {}) {
             project_id: task.project_id,
             name,
             description,
-            lead_agent: leadAgent,
+            final_orchestrator_review: finalOrchestratorReview,
             max_loops: maxLoops,
             max_cost_usd: maxCostUsd,
             steps: stepDefs,
@@ -986,7 +1092,7 @@ export function createApp(options: CreateAppOptions = {}) {
           task_id: task.id,
           workflow_id: workflowId,
           name,
-          lead_agent: leadAgent,
+          final_orchestrator_review: finalOrchestratorReview,
           max_loops: maxLoops,
           max_cost_usd: maxCostUsd,
           steps: stepDefs,
@@ -1262,7 +1368,20 @@ export function createApp(options: CreateAppOptions = {}) {
           hop_count,
         })
         emit({ type: 'message.created', projectId: project.id, payload: message })
-        bus.dispatchMessage(message)
+        if (taskId) {
+          // Only user messages in open Task Rooms route to the Task Orchestrator; no @mention dispatch
+          const task = db.getTask(taskId)
+          if (author_type === 'user' && task && task.status === 'open') {
+            bus.enqueueTaskOrchestratorNotice(
+              taskId,
+              'user_message',
+              { messageId: message.id, body: message.body },
+              { resetConsecutiveWakes: true },
+            )
+          }
+        } else {
+          bus.dispatchMessage(message)
+        }
         sendJson(res, 201, message)
         return
       }
@@ -1439,6 +1558,46 @@ export function createApp(options: CreateAppOptions = {}) {
       const trimmedNote = typeof body.note === 'string' ? body.note.trim() : ''
       const isWorkflowApproval =
         existing.workflow_step_index !== null && existing.task_id !== null
+      const isGuardrailApproval =
+        (existing.kind === 'guardrail_budget' || existing.kind === 'guardrail_wakes') &&
+        existing.task_id !== null
+
+      if (isGuardrailApproval && existing.task_id && body.decision === 'approved') {
+        const task = db.getTask(existing.task_id)
+        if (!task || task.status === 'done') {
+          sendError(res, 409, 'Task is already completed or deleted')
+          return
+        }
+        if (existing.kind === 'guardrail_budget') {
+          const isUnlimited = body.unlimited === true
+          const newCeiling =
+            body.new_max_cost_usd !== undefined && body.new_max_cost_usd !== null && body.new_max_cost_usd !== ''
+              ? Number(body.new_max_cost_usd)
+              : null
+          const currentSpend = db.getTaskTotalCostUsd(task.id)
+          if (!isUnlimited) {
+            if (newCeiling === null || !Number.isFinite(newCeiling) || newCeiling <= currentSpend) {
+              sendError(
+                res,
+                400,
+                `Approving a budget guardrail requires unlimited: true or new_max_cost_usd greater than current spend ($${currentSpend.toFixed(2)})`,
+              )
+              return
+            }
+          }
+          const updatedTask = db.updateTask(task.id, {
+            max_cost_usd: isUnlimited ? null : newCeiling,
+          })
+          if (updatedTask) {
+            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
+          }
+        } else if (existing.kind === 'guardrail_wakes') {
+          const updatedTask = db.updateTask(task.id, { consecutive_wakes: 0 })
+          if (updatedTask) {
+            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
+          }
+        }
+      }
 
       if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
         const wf = db.getTaskWorkflow(existing.task_id)
@@ -1467,7 +1626,55 @@ export function createApp(options: CreateAppOptions = {}) {
       emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
 
       let message
-      if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
+      if (isGuardrailApproval && existing.task_id) {
+        if (body.decision === 'approved') {
+          const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
+          const detail =
+            existing.kind === 'guardrail_budget'
+              ? body.unlimited === true
+                ? ' (switched to unlimited budget)'
+                : ` (raised ceiling to $${Number(body.new_max_cost_usd).toFixed(2)})`
+              : ' (wake counter reset to 0)'
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Approved "${existing.title}"${detail}${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.enqueueTaskOrchestratorNotice(
+            existing.task_id,
+            'approval_decided',
+            {
+              approvalId: existing.id,
+              kind: existing.kind,
+              title: existing.title,
+              status: 'approved',
+              decisionNote: trimmedNote || null,
+            },
+            { resetConsecutiveWakes: true },
+          )
+        } else {
+          // Rejecting a guardrail keeps dispatch paused without waking Orchestrator
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Rejected "${existing.title}". Dispatch remains paused.`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+        }
+      } else if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
         if (body.decision === 'approved') {
           const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
           message = db.createMessage({
@@ -1511,6 +1718,76 @@ export function createApp(options: CreateAppOptions = {}) {
           })
           emit({ type: 'message.created', projectId: existing.project_id, payload: message })
           bus.pauseTaskWorkflow(existing.task_id, 'Approval rejected')
+        }
+      } else if (existing.task_id) {
+        // Non-workflow Task Room approvals (both Orchestrator ask_user and worker owlery ask) route to Orchestrator queue
+        if (body.decision === 'approved') {
+          const noteSuffix = trimmedNote ? `\n\nUser note: ${trimmedNote}` : ''
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Approved "${existing.title}"${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.enqueueTaskOrchestratorNotice(
+            existing.task_id,
+            'approval_decided',
+            {
+              approvalId: existing.id,
+              kind: existing.kind,
+              title: existing.title,
+              brief: existing.brief,
+              nextAgent: existing.next_agent,
+              nextPrompt: existing.next_prompt,
+              status: 'approved',
+              decisionNote: trimmedNote || null,
+            },
+            { resetConsecutiveWakes: true },
+          )
+        } else if (trimmedNote) {
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Changes requested on "${existing.title}": ${trimmedNote}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.enqueueTaskOrchestratorNotice(
+            existing.task_id,
+            'approval_decided',
+            {
+              approvalId: existing.id,
+              kind: existing.kind,
+              title: existing.title,
+              status: 'rejected',
+              decisionNote: trimmedNote,
+            },
+            { resetConsecutiveWakes: true },
+          )
+        } else {
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Rejected "${existing.title}".`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
         }
       } else if (body.decision === 'approved') {
         const target = existing.next_agent?.replace(/^@+/, '').trim() || existing.agent_name

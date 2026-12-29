@@ -29,6 +29,7 @@ import { ICON_SIZE, ICON_STROKE } from './icons';
 interface GitHubImportModalProps {
   projectId: string;
   projectName: string;
+  githubIssuesRepo?: string | null;
   workflows: Workflow[];
   agents: Agent[];
   onClose: () => void;
@@ -93,6 +94,7 @@ function reviewDecisionLabel(decision: string | null): { text: string; cls: stri
 export function GitHubImportModal({
   projectId,
   projectName,
+  githubIssuesRepo,
   workflows,
   agents,
   onClose,
@@ -306,6 +308,11 @@ export function GitHubImportModal({
               Import from GitHub
             </h2>
             <span className="field-hint">{projectName}</span>
+            {tab === 'issues' && githubIssuesRepo && (
+              <span className="gh-import-repo-badge" title={`Issues fetched from ${githubIssuesRepo}`}>
+                Issues repo: {githubIssuesRepo}
+              </span>
+            )}
           </div>
           <button
             type="button"

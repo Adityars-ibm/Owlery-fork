@@ -47,7 +47,7 @@ interface WorkflowStepDraft extends WorkflowStepDef {
 interface WorkflowFormState {
   name: string;
   description: string;
-  lead_agent: string;
+  final_orchestrator_review: boolean;
   max_loops: string;
   max_cost_usd: string;
   steps: WorkflowStepDraft[];
@@ -77,7 +77,7 @@ function makeEmptyForm(agents: Agent[]): WorkflowFormState {
   return {
     name: '',
     description: '',
-    lead_agent: '',
+    final_orchestrator_review: false,
     max_loops: '2',
     max_cost_usd: '',
     steps: [makeStepDraft({ agent: defaultAgent, instruction: '', gate: 'auto' })],
@@ -102,8 +102,8 @@ function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
       return 'Needs You';
-    case 'lead':
-      return 'Lead';
+    case 'orchestrator':
+      return 'Orchestrator';
     default:
       return 'Auto';
   }
@@ -113,7 +113,7 @@ function GateIcon({ gate }: { gate: WorkflowStepGate }) {
   switch (gate) {
     case 'approval':
       return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
-    case 'lead':
+    case 'orchestrator':
       return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     default:
       return <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
@@ -131,7 +131,6 @@ export function Workflows({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [form, setForm] = useState<WorkflowFormState>(() => makeEmptyForm(agents));
-  const [customLead, setCustomLead] = useState(false);
   const [saving, setSaving] = useState(false);
   const [addingStarters, setAddingStarters] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -147,19 +146,16 @@ export function Workflows({
   }, [workflows]);
 
   const formMissingAgents = useMemo(
-    () => findMissingWorkflowAgents(form.steps, form.lead_agent || null, agents),
-    [form.steps, form.lead_agent, agents]
+    () => findMissingWorkflowAgents(form.steps, agents),
+    [form.steps, agents]
   );
 
   const applyTemplate = (tpl: WorkflowTemplate) => {
     setSelectedTemplateId(tpl.id);
-    setCustomLead(
-      Boolean(tpl.lead_agent && !agentNameSet.has(tpl.lead_agent.toLowerCase()))
-    );
     setForm({
       name: tpl.name,
       description: tpl.description,
-      lead_agent: tpl.lead_agent ?? '',
+      final_orchestrator_review: tpl.final_orchestrator_review,
       max_loops: String(tpl.max_loops),
       max_cost_usd: tpl.max_cost_usd !== null ? String(tpl.max_cost_usd) : '',
       steps: tpl.steps.map((s) => makeStepDraft(s)),
@@ -172,7 +168,6 @@ export function Workflows({
       applyTemplate(template);
     } else {
       setSelectedTemplateId(null);
-      setCustomLead(false);
       setForm(makeEmptyForm(agents));
     }
     setShowForm(true);
@@ -181,13 +176,10 @@ export function Workflows({
   const openEditForm = (wf: Workflow) => {
     setEditingId(wf.id);
     setSelectedTemplateId(null);
-    setCustomLead(
-      Boolean(wf.lead_agent && !agentNameSet.has(wf.lead_agent.toLowerCase()))
-    );
     setForm({
       name: wf.name,
       description: wf.description,
-      lead_agent: wf.lead_agent ?? '',
+      final_orchestrator_review: Boolean(wf.final_orchestrator_review),
       max_loops: String(wf.max_loops),
       max_cost_usd: wf.max_cost_usd !== null ? String(wf.max_cost_usd) : '',
       steps:
@@ -202,7 +194,6 @@ export function Workflows({
     setShowForm(false);
     setEditingId(null);
     setSelectedTemplateId(null);
-    setCustomLead(false);
     setForm(makeEmptyForm(agents));
   };
 
@@ -217,7 +208,7 @@ export function Workflows({
         await createWorkflow(projectId, {
           name: tpl.name,
           description: tpl.description,
-          lead_agent: tpl.lead_agent,
+          final_orchestrator_review: tpl.final_orchestrator_review,
           max_loops: tpl.max_loops,
           max_cost_usd: tpl.max_cost_usd,
           steps: tpl.steps.map((s) => ({
@@ -287,7 +278,7 @@ export function Workflows({
     const payload = {
       name,
       description: form.description.trim(),
-      lead_agent: form.lead_agent.trim() ? form.lead_agent.trim() : null,
+      final_orchestrator_review: form.final_orchestrator_review,
       max_loops: parseMaxLoops(form.max_loops),
       max_cost_usd: parseOptionalFloat(form.max_cost_usd),
       steps: cleanSteps,
@@ -426,56 +417,20 @@ export function Workflows({
             </div>
 
             <div className="field">
-              <label className="field-label" htmlFor="wf-lead">
-                Lead Agent <span className="field-hint">(optional)</span>
+              <label className="field-label" htmlFor="wf-final-orch">
+                Final Orchestrator Review
               </label>
-              {customLead ? (
-                <div className="wf-agent-custom-row">
-                  <input
-                    id="wf-lead"
-                    className="input input-mono"
-                    placeholder="e.g. lead"
-                    value={form.lead_agent}
-                    onChange={(e) => setForm((f) => ({ ...f, lead_agent: e.target.value }))}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => {
-                      setCustomLead(false);
-                      setForm((f) => ({ ...f, lead_agent: '' }));
-                    }}
-                  >
-                    List
-                  </button>
-                </div>
-              ) : (
-                <select
-                  id="wf-lead"
-                  className="select"
-                  value={form.lead_agent}
-                  onChange={(e) => {
-                    if (e.target.value === '__custom__') {
-                      setCustomLead(true);
-                      return;
-                    }
-                    setForm((f) => ({ ...f, lead_agent: e.target.value }));
-                  }}
-                >
-                  <option value="">None (no lead)</option>
-                  {agents.map((a) => (
-                    <option key={a.id} value={a.name}>
-                      @{a.name}
-                    </option>
-                  ))}
-                  {form.lead_agent && !agentNameSet.has(form.lead_agent.toLowerCase()) && (
-                    <option value={form.lead_agent}>
-                      @{form.lead_agent} (missing)
-                    </option>
-                  )}
-                  <option value="__custom__">Custom agent name...</option>
-                </select>
-              )}
+              <label className="checkbox-row" htmlFor="wf-final-orch">
+                <input
+                  id="wf-final-orch"
+                  type="checkbox"
+                  checked={form.final_orchestrator_review}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, final_orchestrator_review: e.target.checked }))
+                  }
+                />
+                <span>Run built-in Task Orchestrator review after final step</span>
+              </label>
             </div>
           </div>
 
@@ -610,7 +565,7 @@ export function Workflows({
                       >
                         <option value="auto">Auto</option>
                         <option value="approval">Needs You</option>
-                        <option value="lead">Lead</option>
+                        <option value="orchestrator">Orchestrator</option>
                       </select>
 
                       <div className="wf-step-row-controls">
@@ -744,7 +699,7 @@ export function Workflows({
 
           <div className="template-grid empty">
             {WORKFLOW_TEMPLATES.map((tpl) => {
-              const missing = findMissingWorkflowAgents(tpl.steps, tpl.lead_agent, agents);
+              const missing = findMissingWorkflowAgents(tpl.steps, agents);
               return (
                 <button
                   key={tpl.id}
@@ -781,10 +736,10 @@ export function Workflows({
                     ))}
                   </div>
                   <div className="template-card-meta">
-                    {tpl.lead_agent && (
+                    {tpl.final_orchestrator_review && (
                       <span className="wf-lead-badge">
                         <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Lead: @{tpl.lead_agent}
+                        Orchestrator Review
                       </span>
                     )}
                     <span className="template-card-limit">loops: {tpl.max_loops}</span>
@@ -803,7 +758,7 @@ export function Workflows({
       ) : (
         <div className="wf-grid">
           {workflows.map((wf) => {
-            const missing = findMissingWorkflowAgents(wf.steps, wf.lead_agent, agents);
+            const missing = findMissingWorkflowAgents(wf.steps, agents);
             const isBusy = busyId === wf.id;
 
             return (
@@ -826,10 +781,10 @@ export function Workflows({
                 {wf.description && <p className="wf-card-desc">{wf.description}</p>}
 
                 <div className="wf-card-badges">
-                  {wf.lead_agent && (
+                  {wf.final_orchestrator_review && (
                     <span className="wf-lead-badge">
                       <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      Lead: @{wf.lead_agent}
+                      Orchestrator Review
                     </span>
                   )}
                   {missing.length > 0 && (

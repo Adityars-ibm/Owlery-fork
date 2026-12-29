@@ -64,7 +64,7 @@ console.log(`  Web UI:     ${WEB_URL}`)
 
 const api = spawn(
   process.execPath,
-  ['--experimental-strip-types', 'server/index.ts'],
+  ['--watch', '--experimental-strip-types', 'server/index.ts'],
   {
     stdio: 'inherit',
     env: {

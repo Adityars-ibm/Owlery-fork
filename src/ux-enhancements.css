@@ -377,6 +377,31 @@
   margin-left: auto;
 }
 
+/* Guardrail approval controls (budget ceiling / unlimited toggle) */
+.approval-guardrail-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+}
+
+.approval-guardrail-controls .checkbox-row {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.approval-guardrail-controls .input {
+  width: 190px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
 @media (max-width: 820px) {
   .inline-approvals-strip {
     padding-left: 14px;

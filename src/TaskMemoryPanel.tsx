@@ -1,0 +1,232 @@
+import { useState, type FormEvent } from 'react';
+import { BookOpen, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import {
+  deleteTaskMemory,
+  upsertTaskMemory,
+  type TaskMemory,
+  type TaskMemorySourceType,
+} from './api';
+import { ICON_SIZE, ICON_STROKE } from './icons';
+
+interface TaskMemoryPanelProps {
+  taskId: string;
+  memories: TaskMemory[];
+  onRefresh: () => void;
+  onError: (err: unknown) => void;
+}
+
+function sourceBadgeClass(sourceType: TaskMemorySourceType): string {
+  switch (sourceType) {
+    case 'orchestrator':
+      return 'badge-info';
+    case 'worker':
+      return 'badge-warning';
+    default:
+      return 'badge-idle';
+  }
+}
+
+function formatTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function TaskMemoryPanel({
+  taskId,
+  memories,
+  onRefresh,
+  onError,
+}: TaskMemoryPanelProps) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [contentInput, setContentInput] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+
+  const openAdd = () => {
+    setEditingKey(null);
+    setKeyInput('');
+    setContentInput('');
+    setShowAdd(true);
+  };
+
+  const openEdit = (mem: TaskMemory) => {
+    setShowAdd(false);
+    setEditingKey(mem.key);
+    setKeyInput(mem.key);
+    setContentInput(mem.content);
+  };
+
+  const closeForm = () => {
+    setShowAdd(false);
+    setEditingKey(null);
+    setKeyInput('');
+    setContentInput('');
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    const key = keyInput.trim();
+    if (!key) return;
+    setSaving(true);
+    try {
+      await upsertTaskMemory(taskId, {
+        key,
+        content: contentInput,
+        source_type: 'user',
+        source_name: 'user',
+      });
+      closeForm();
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (key: string) => {
+    setDeletingKey(key);
+    try {
+      await deleteTaskMemory(taskId, key);
+      if (editingKey === key) closeForm();
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  return (
+    <div className="view-scroll">
+      <div className="view-toolbar">
+        <div className="view-subheading">
+          Task-scoped working memory shared between the Task Orchestrator and specialist workers.
+        </div>
+        <button type="button" className="btn btn-primary btn-sm" onClick={openAdd}>
+          <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+          Add Entry
+        </button>
+      </div>
+
+      {(showAdd || editingKey !== null) && (
+        <form className="card card-form form-grid" onSubmit={(e) => void handleSave(e)}>
+          <div className="card-form-header">
+            <h3 className="modal-title">
+              {editingKey !== null ? `Edit "${editingKey}"` : 'Add Task Memory'}
+            </h3>
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Close task memory form"
+              onClick={closeForm}
+            >
+              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+            </button>
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="tm-key">
+              Key
+            </label>
+            <input
+              id="tm-key"
+              className="input input-mono"
+              placeholder="e.g. goal, decisions, open_risks"
+              value={keyInput}
+              disabled={editingKey !== null || saving}
+              onChange={(e) => setKeyInput(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="tm-content">
+              Content
+            </label>
+            <textarea
+              id="tm-content"
+              className="textarea"
+              rows={4}
+              placeholder="Concise task facts, decisions, or summaries..."
+              value={contentInput}
+              disabled={saving}
+              onChange={(e) => setContentInput(e.target.value)}
+              required
+            />
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="btn" onClick={closeForm} disabled={saving}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving || !keyInput.trim()}>
+              {saving && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
+              Save
+            </button>
+          </div>
+        </form>
+      )}
+
+      {memories.length === 0 ? (
+        <div className="empty-state empty-state-compact">
+          <div className="empty-state-icon">
+            <BookOpen size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
+          </div>
+          <h3>No task memory yet</h3>
+          <p>
+            Worker completion summaries (<code>worker:&lt;agent&gt;:latest</code>) and Orchestrator
+            notes appear here as the task runs.
+          </p>
+        </div>
+      ) : (
+        <div className="task-memory-list">
+          {memories.map((mem) => (
+            <article key={mem.id} className="card task-memory-card">
+              <div className="task-memory-header">
+                <div className="task-memory-key-group">
+                  <code className="task-memory-key">{mem.key}</code>
+                  <span className={`badge badge-mono ${sourceBadgeClass(mem.source_type)}`}>
+                    {mem.source_type}:{mem.source_name}
+                  </span>
+                </div>
+                <div className="task-memory-actions">
+                  <span className="task-timestamp">{formatTime(mem.updated_at)}</span>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    title="Edit entry"
+                    aria-label={`Edit ${mem.key}`}
+                    onClick={() => openEdit(mem)}
+                  >
+                    <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    title="Delete entry"
+                    aria-label={`Delete ${mem.key}`}
+                    disabled={deletingKey === mem.key}
+                    onClick={() => void handleDelete(mem.key)}
+                  >
+                    {deletingKey === mem.key ? (
+                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                    ) : (
+                      <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    )}
+                  </button>
+                </div>
+              </div>
+              <pre className="task-memory-content">{mem.content}</pre>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

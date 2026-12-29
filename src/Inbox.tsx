@@ -110,6 +110,8 @@ export function InboxView({
   onError,
 }: InboxViewProps) {
   const [notesById, setNotesById] = useState<Record<string, string>>({});
+  const [ceilingById, setCeilingById] = useState<Record<string, string>>({});
+  const [unlimitedById, setUnlimitedById] = useState<Record<string, boolean>>({});
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [decidingAction, setDecidingAction] = useState<'approved' | 'rejected' | null>(null);
 
@@ -142,9 +144,20 @@ export function InboxView({
     setDecidingAction(decision);
     try {
       const note = notesById[approval.id]?.trim();
+      const isBudgetGuardrail = approval.kind === 'guardrail_budget' && decision === 'approved';
+      const isUnlimited = Boolean(unlimitedById[approval.id]);
+      const rawCeiling = ceilingById[approval.id]?.trim();
+      const parsedCeiling = rawCeiling ? Number.parseFloat(rawCeiling) : undefined;
       await decideApproval(approval.id, {
         decision,
         note: note || undefined,
+        ...(isBudgetGuardrail
+          ? isUnlimited
+            ? { unlimited: true }
+            : parsedCeiling !== undefined && Number.isFinite(parsedCeiling)
+              ? { new_max_cost_usd: parsedCeiling }
+              : {}
+          : {}),
       });
       setNotesById((prev) => {
         const next = { ...prev };
@@ -221,21 +234,58 @@ export function InboxView({
 
         {isPending ? (
           <>
-            <div className="approval-handoff-inline">
-              <span className="approval-handoff-label">
-                On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              </span>
-              <span className="mention-chip">@{targetName}</span>
-              {item.next_event && (
-                <span className="badge-event">
-                  <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  {item.next_event}
+            {item.kind === 'guardrail_budget' ? (
+              <div className="approval-guardrail-controls">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(unlimitedById[item.id])}
+                    onChange={(e) =>
+                      setUnlimitedById((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                    }
+                  />
+                  <span>Switch task budget to unlimited</span>
+                </label>
+                {!unlimitedById[item.id] && (
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="1"
+                    className="input input-sm"
+                    placeholder="New ceiling (USD), e.g. 40"
+                    value={ceilingById[item.id] ?? ''}
+                    onChange={(e) =>
+                      setCeilingById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                    }
+                  />
+                )}
+              </div>
+            ) : item.kind === 'guardrail_wakes' ? (
+              <div className="approval-handoff-inline">
+                <span className="approval-handoff-label">
+                  On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 </span>
-              )}
-              {item.next_prompt && (
-                <span className="approval-handoff-prompt">· {item.next_prompt}</span>
-              )}
-            </div>
+                <span className="approval-handoff-prompt">
+                  Resets consecutive wake counter to 0 and resumes the Task Orchestrator.
+                </span>
+              </div>
+            ) : (
+              <div className="approval-handoff-inline">
+                <span className="approval-handoff-label">
+                  On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                </span>
+                <span className="mention-chip">@{targetName}</span>
+                {item.next_event && (
+                  <span className="badge-event">
+                    <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    {item.next_event}
+                  </span>
+                )}
+                {item.next_prompt && (
+                  <span className="approval-handoff-prompt">· {item.next_prompt}</span>
+                )}
+              </div>
+            )}
 
             <div className="approval-decision">
               <textarea

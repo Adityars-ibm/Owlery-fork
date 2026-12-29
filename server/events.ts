@@ -1,18 +1,31 @@
 import type {
   Agent,
+  ApprovalKind,
   Message,
   MessageChannel,
+  OrchestratorNotice,
+  OrchestratorNoticeKind,
   OwleryDb,
   Run,
   Task,
   TaskWorkflow,
   TaskWorkflowStepState,
 } from './db.ts'
-import { buildContinuationPrompt, buildPrompt } from './bob.ts'
-import type { BobRunner, WorkflowContext } from './bob.ts'
+import {
+  buildContinuationPrompt,
+  buildOrchestratorContinuationPrompt,
+  buildOrchestratorPrompt,
+  buildPrompt,
+  parseOrchestratorActions,
+} from './bob.ts'
+import type { ActiveWorkerSnapshot, BobRunner, OrchestratorAction, WorkflowContext } from './bob.ts'
 import { createTaskWorktree } from './worktree.ts'
 
 const PR_URL_RE = /https:\/\/github\.com\/[^\s)\]>]+\/pull\/\d+/i
+const ORCHESTRATOR_ROTATE_EVERY_TURNS = 20
+const MAX_REPORT_CHARS = 4096
+const FALLBACK_REPORT_TAIL_CHARS = 1500
+const ORCHESTRATOR_TURN_MAX_COST_USD = 1.0
 
 export interface SseEvent {
   type: string
@@ -38,6 +51,17 @@ interface QueuedTask {
   promptOverride: string | null
   hopCount: number
   workflowContext?: WorkflowContext | null
+  maxTurnsOverride?: number | null
+  maxCostOverrideUsd?: number | null
+  reservedBudgetUsd?: number | null
+}
+
+interface ActiveWorkerMeta {
+  agentId: string
+  agentName: string
+  runId: string
+  startedAt: string
+  promptSummary: string
 }
 
 interface HttpError extends Error {
@@ -54,6 +78,10 @@ function makeLaneKey(agentId: string, taskId: string | null): string {
   return `${taskId ?? 'project'}:${agentId}`
 }
 
+function makeOrchestratorLaneKey(taskId: string): string {
+  return `${taskId}:orchestrator`
+}
+
 function normalizeText(value: string): string {
   return value.trim().replace(/\s+/g, ' ')
 }
@@ -62,6 +90,39 @@ function truncateSummary(text: string, maxLen = 280): string {
   const cleaned = text.trim().replace(/\s+/g, ' ')
   if (!cleaned) return ''
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned
+}
+
+function extractWorkerReport(
+  status: 'completed' | 'failed' | 'cancelled',
+  output: string,
+  error: string | null,
+  costUsd: number,
+  prUrl: string | null,
+): string {
+  const trimmed = output.trim()
+  if (status === 'failed' && !trimmed) {
+    return `Status: failed — ${error || 'Unknown error'}`
+  }
+
+  const reportMatch = trimmed.match(/(?:^|\r?\n)##\s+Report\b[^\r\n]*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/i)
+  if (reportMatch && reportMatch[1].trim()) {
+    const body = reportMatch[1].trim()
+    const header = `Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`
+    const full = `${header}\n${body}`
+    return full.length > MAX_REPORT_CHARS ? `${full.slice(0, MAX_REPORT_CHARS)}… [truncated]` : full
+  }
+
+  const tail =
+    trimmed.length > FALLBACK_REPORT_TAIL_CHARS
+      ? `…${trimmed.slice(trimmed.length - FALLBACK_REPORT_TAIL_CHARS)}`
+      : trimmed
+  const parts = [`Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`]
+  if (error) parts.push(`Error: ${error}`)
+  if (tail) parts.push(tail)
+  const combined = parts.join('\n')
+  return combined.length > MAX_REPORT_CHARS
+    ? `${combined.slice(0, MAX_REPORT_CHARS)}… [truncated]`
+    : combined
 }
 
 function formatStepsSummary(steps: TaskWorkflowStepState[], currentIndex: number): string {
@@ -112,9 +173,69 @@ export function createEventBus(options: EventBusOptions) {
   const runningKeys = new Set<string>()
   const activeRunIdByKey = new Map<string, string>()
   const activeCountByAgent = new Map<string, number>()
+  const activeWorkersByTask = new Map<string, Map<string, ActiveWorkerMeta>>()
   const workerPromises = new Set<Promise<void>>()
-  const activeLeadRunByWorkflowId = new Map<string, string>()
-  const handledLeadRunIds = new Set<string>()
+  const orchestratorRunningTasks = new Set<string>()
+  const orchestratorPendingRetrigger = new Set<string>()
+  const activeOrchestratorRunIdByTask = new Map<string, string>()
+  const orchestratorPromises = new Set<Promise<void>>()
+  const orchestratorCancelledRunIds = new Set<string>()
+  const reservedCostByRunId = new Map<string, { taskId: string; reservedUsd: number }>()
+
+  function getReservedTaskCost(taskId: string): number {
+    let total = 0
+    for (const entry of reservedCostByRunId.values()) {
+      if (entry.taskId === taskId) {
+        total += entry.reservedUsd
+      }
+    }
+    return total
+  }
+
+  function reserveBudget(runId: string, taskId: string, amountUsd: number): void {
+    if (amountUsd > 0 && Number.isFinite(amountUsd)) {
+      reservedCostByRunId.set(runId, { taskId, reservedUsd: amountUsd })
+    }
+  }
+
+  function releaseBudget(runId: string): void {
+    reservedCostByRunId.delete(runId)
+  }
+
+  function getAvailableTaskBudget(task: Task): number {
+    if (task.max_cost_usd === null) return Infinity
+    const spent = db.getTaskTotalCostUsd(task.id)
+    const reserved = getReservedTaskCost(task.id)
+    return Math.max(0, task.max_cost_usd - spent - reserved)
+  }
+
+  function setActiveWorker(taskId: string, meta: ActiveWorkerMeta): void {
+    const map = activeWorkersByTask.get(taskId) ?? new Map<string, ActiveWorkerMeta>()
+    map.set(meta.agentId, meta)
+    activeWorkersByTask.set(taskId, map)
+  }
+
+  function clearActiveWorker(taskId: string, agentId: string, runId: string): void {
+    const map = activeWorkersByTask.get(taskId)
+    if (!map) return
+    if (map.get(agentId)?.runId === runId) {
+      map.delete(agentId)
+    }
+    if (map.size === 0) {
+      activeWorkersByTask.delete(taskId)
+    }
+  }
+
+  function getActiveWorkerSnapshots(taskId: string): ActiveWorkerSnapshot[] {
+    const map = activeWorkersByTask.get(taskId)
+    if (!map) return []
+    return Array.from(map.values()).map((w) => ({
+      agent: w.agentName,
+      runId: w.runId,
+      startedAt: w.startedAt,
+      promptSummary: w.promptSummary,
+    }))
+  }
 
   function enrichTask(task: Task) {
     return {
@@ -149,37 +270,101 @@ export function createEventBus(options: EventBusOptions) {
     return msg
   }
 
-  function markLeadRunHandled(workflowId: string): void {
-    const leadRunId = activeLeadRunByWorkflowId.get(workflowId)
-    if (leadRunId) {
-      handledLeadRunIds.add(leadRunId)
-      activeLeadRunByWorkflowId.delete(workflowId)
-    }
+  function postOrchestratorMessage(
+    projectId: string,
+    taskId: string,
+    body: string,
+    channel: MessageChannel,
+  ): Message {
+    const msg = db.createMessage({
+      project_id: projectId,
+      task_id: taskId,
+      author_type: 'agent',
+      author_name: 'orchestrator',
+      body,
+      channel,
+      event_type: null,
+      mentions: [],
+      hop_count: 0,
+    })
+    emit({ type: 'message.created', projectId, payload: msg })
+    return msg
   }
 
-  function isBudgetExceeded(wf: TaskWorkflow, taskId: string): { exceeded: boolean; totalCost: number } {
-    if (wf.max_cost_usd === null) return { exceeded: false, totalCost: 0 }
+  function ensureGuardrailApproval(
+    task: Task,
+    kind: Exclude<ApprovalKind, 'standard'>,
+    title: string,
+    brief: string,
+  ): void {
+    const existing = db.findPendingGuardrailApproval(task.id, kind)
+    if (existing) return
+    const approval = db.createApproval({
+      project_id: task.project_id,
+      task_id: task.id,
+      agent_id: null,
+      agent_name: 'orchestrator',
+      kind,
+      title,
+      brief,
+      next_agent: null,
+      next_prompt: null,
+      next_event: null,
+    })
+    emit({ type: 'approval.created', projectId: task.project_id, payload: approval })
+    postSystemMessage(
+      task.project_id,
+      task.id,
+      `Needs your approval: **${approval.title}** (from orchestrator). Review in the Needs You inbox.`,
+      'user',
+    )
+  }
+
+  function isBudgetExceeded(wf: TaskWorkflow, taskId: string): { exceeded: boolean; totalCost: number; cap: number } {
+    const task = db.getTask(taskId)
     const totalCost = db.getTaskTotalCostUsd(taskId)
-    return { exceeded: totalCost >= wf.max_cost_usd, totalCost }
+    const caps: number[] = []
+    if (task?.max_cost_usd !== null && task?.max_cost_usd !== undefined) {
+      caps.push(task.max_cost_usd)
+    }
+    if (wf.max_cost_usd !== null && wf.max_cost_usd !== undefined) {
+      caps.push(wf.max_cost_usd)
+    }
+    if (caps.length === 0) return { exceeded: false, totalCost, cap: 0 }
+    const cap = Math.min(...caps)
+    return { exceeded: totalCost >= cap, totalCost, cap }
   }
 
-  function pauseForBudgetCap(wf: TaskWorkflow, totalCost: number): TaskWorkflow {
-    const cap = wf.max_cost_usd ?? 0
-    const reason = `Paused: reached budget cap ($${totalCost.toFixed(2)} / $${cap.toFixed(2)})`
+  function pauseForBudgetCap(wf: TaskWorkflow, totalCost: number, cap?: number): TaskWorkflow {
+    const effectiveCap = cap ?? wf.max_cost_usd ?? 0
+    const reason = `Paused: reached budget cap ($${totalCost.toFixed(2)} / $${effectiveCap.toFixed(2)})`
     const updated =
       db.updateTaskWorkflow(wf.id, {
         status: 'paused',
         last_error: reason,
       }) ?? wf
     emitTaskWorkflow(updated)
-    postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: budget cap reached ($${totalCost.toFixed(2)} / $${cap.toFixed(2)}).`)
+    const task = db.getTask(wf.task_id)
+    if (task && task.max_cost_usd !== null && totalCost >= task.max_cost_usd) {
+      ensureGuardrailApproval(
+        task,
+        'guardrail_budget',
+        `Task budget ceiling reached ($${totalCost.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
+        `Workflow **${wf.name}** paused because total task spend hit the configured ceiling of **$${task.max_cost_usd.toFixed(2)}**.\n\n- **Raise ceiling** to allow additional spend.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+      )
+    } else {
+      postSystemMessage(
+        wf.project_id,
+        wf.task_id,
+        `Workflow "${wf.name}" paused: budget cap reached ($${totalCost.toFixed(2)} / $${effectiveCap.toFixed(2)}).`,
+      )
+    }
     return updated
   }
 
   function buildWorkflowContext(
     wf: TaskWorkflow,
     stepIndex: number,
-    isLeadReview: boolean,
     isFinalReview = false,
     reviewNote?: string | null,
   ): WorkflowContext {
@@ -193,13 +378,13 @@ export function createEventBus(options: EventBusOptions) {
       stepAgent: step?.agent ?? '',
       stepInstruction: step?.instruction,
       gate: step?.gate ?? 'auto',
-      leadAgent: wf.lead_agent,
-      isLeadReview,
+      finalOrchestratorReview: wf.final_orchestrator_review,
       isFinalReview,
       loopCount: wf.loop_count,
       maxLoops: wf.max_loops,
       stepsSummary: formatStepsSummary(wf.steps, safeIdx),
       reviewNote: reviewNote ?? null,
+      status: wf.status,
     }
   }
 
@@ -211,6 +396,485 @@ export function createEventBus(options: EventBusOptions) {
     return wf
   }
 
+  function enqueueTaskOrchestratorNotice(
+    taskId: string,
+    kind: OrchestratorNoticeKind,
+    payload: Record<string, unknown> = {},
+    opts?: { resetConsecutiveWakes?: boolean },
+  ): OrchestratorNotice {
+    const task = db.getTask(taskId)
+    if (!task) {
+      throw makeHttpError('Task not found', 404)
+    }
+    if (opts?.resetConsecutiveWakes && task.consecutive_wakes !== 0) {
+      const updated = db.updateTask(task.id, { consecutive_wakes: 0 })
+      if (updated) {
+        emit({ type: 'task.updated', projectId: task.project_id, payload: enrichTask(updated) })
+      }
+    }
+    const notice = db.enqueueOrchestratorNotice({
+      project_id: task.project_id,
+      task_id: task.id,
+      kind,
+      payload,
+    })
+    scheduleOrchestrator(task.id)
+    return notice
+  }
+
+  function scheduleOrchestrator(taskId: string): void {
+    if (orchestratorRunningTasks.has(taskId)) {
+      orchestratorPendingRetrigger.add(taskId)
+      return
+    }
+    orchestratorRunningTasks.add(taskId)
+    const p = drainOrchestratorQueue(taskId).finally(() => {
+      orchestratorRunningTasks.delete(taskId)
+      activeOrchestratorRunIdByTask.delete(taskId)
+      orchestratorPromises.delete(p)
+      if (orchestratorPendingRetrigger.delete(taskId)) {
+        const remaining = db.listUnconsumedOrchestratorNotices(taskId)
+        if (remaining.length > 0) {
+          scheduleOrchestrator(taskId)
+        }
+      }
+    })
+    orchestratorPromises.add(p)
+  }
+
+  async function drainOrchestratorQueue(taskId: string): Promise<void> {
+    while (true) {
+      const notices = db.listUnconsumedOrchestratorNotices(taskId)
+      if (notices.length === 0) break
+
+      const task = db.getTask(taskId)
+      const project = task ? db.getProject(task.project_id) : null
+      if (!task || !project || task.status === 'done') {
+        db.consumePendingNoticesForTask(taskId)
+        break
+      }
+
+      const noticeIds = notices.map((n) => n.id)
+      const hasUserTrigger = notices.some(
+        (n) => n.kind === 'user_message' || n.kind === 'approval_decided',
+      )
+
+      // Check actual spent budget before waking Orchestrator (ignore in-flight worker
+      // reservations so the Orchestrator can always wake to steer/cancel/pause them).
+      if (task.max_cost_usd !== null) {
+        const spent = db.getTaskTotalCostUsd(task.id)
+        if (spent >= task.max_cost_usd) {
+          ensureGuardrailApproval(
+            task,
+            'guardrail_budget',
+            `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
+            `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${task.max_cost_usd.toFixed(2)}**.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+          )
+          break
+        }
+      }
+
+      // Check consecutive wake cap on automated wakes
+      let activeTask = task
+      if (!hasUserTrigger) {
+        if (activeTask.consecutive_wakes >= activeTask.max_consecutive_wakes) {
+          ensureGuardrailApproval(
+            activeTask,
+            'guardrail_wakes',
+            `Consecutive wake cap reached (${activeTask.consecutive_wakes}/${activeTask.max_consecutive_wakes})`,
+            `The Task Orchestrator reached **${activeTask.consecutive_wakes}** consecutive automated wakes without user input.\n\n- **Approve & Continue** resets the wake counter to \`0\` and resumes processing pending notices.\n- **Reject** leaves dispatch paused.`,
+          )
+          break
+        }
+        activeTask =
+          db.updateTask(activeTask.id, { consecutive_wakes: activeTask.consecutive_wakes + 1 }) ??
+          activeTask
+        emit({ type: 'task.updated', projectId: project.id, payload: enrichTask(activeTask) })
+      } else if (activeTask.consecutive_wakes !== 0) {
+        activeTask = db.updateTask(activeTask.id, { consecutive_wakes: 0 }) ?? activeTask
+        emit({ type: 'task.updated', projectId: project.id, payload: enrichTask(activeTask) })
+      }
+
+      // Filter stale worker_finished notices for runs that were cancelled by Orchestrator
+      const filteredNotices = notices.filter((n) => {
+        if (n.kind !== 'worker_finished') return true
+        const runId = typeof n.payload.runId === 'string' ? n.payload.runId : null
+        if (runId && orchestratorCancelledRunIds.has(runId)) return false
+        return true
+      })
+      if (filteredNotices.length === 0) {
+        db.markOrchestratorNoticesConsumed(noticeIds)
+        continue
+      }
+
+      const projectAgents = db.listAgents(project.id)
+      const sessionMap = new Map(
+        db.listTaskSessions(activeTask.id).map((s) => [s.agent_id, s.bob_session_id]),
+      )
+      const availableAgents = projectAgents.map((a) => ({
+        ...a,
+        hasTaskSession: sessionMap.has(a.id),
+      }))
+      const activeWorkers = getActiveWorkerSnapshots(activeTask.id)
+      const taskMemories = db.listTaskMemories(activeTask.id)
+      const wf = db.getTaskWorkflow(activeTask.id)
+      const workflowContext = wf
+        ? buildWorkflowContext(wf, wf.current_step_index, wf.steps.every((s) => s.status === 'completed' || s.status === 'skipped'))
+        : null
+      const recentMessages = db.listMessages(project.id, 15, undefined, activeTask.id)
+
+      // Rotate Orchestrator session every 20 turns
+      const priorOrchTurns = db.countOrchestratorRunsForTask(activeTask.id)
+      let resumeSessionId = activeTask.orchestrator_session_id?.trim() || null
+      if (resumeSessionId && priorOrchTurns > 0 && priorOrchTurns % ORCHESTRATOR_ROTATE_EVERY_TURNS === 0) {
+        resumeSessionId = null
+        activeTask = db.updateTask(activeTask.id, { orchestrator_session_id: null }) ?? activeTask
+        emit({ type: 'task.updated', projectId: project.id, payload: enrichTask(activeTask) })
+      }
+
+      const buildBaseInput = (repairError?: string | null) => ({
+        project,
+        task: activeTask,
+        availableAgents,
+        activeWorkers,
+        taskMemories,
+        workflowContext,
+        recentMessages,
+        pendingNotices: filteredNotices,
+        repairError: repairError ?? null,
+      })
+
+      const fullPrompt = buildOrchestratorPrompt(buildBaseInput())
+      const turnPrompt = resumeSessionId
+        ? buildOrchestratorContinuationPrompt(buildBaseInput())
+        : fullPrompt
+
+      const run = db.createRun({
+        project_id: project.id,
+        task_id: activeTask.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        actor_name: 'orchestrator',
+        status: 'running',
+        prompt: turnPrompt,
+      })
+      activeOrchestratorRunIdByTask.set(activeTask.id, run.id)
+      emit({ type: 'run.created', projectId: project.id, payload: run })
+
+      const validationCtx = {
+        availableAgents: projectAgents.filter((a) => a.status !== 'paused').map((a) => a.name),
+        activeWorkerAgents: activeWorkers.map((w) => w.agent),
+        workflowStatus: wf?.status ?? null,
+        workflowStepCount: wf?.steps.length ?? 0,
+        workflowStepAgents: wf?.steps.map((s) => s.agent) ?? [],
+      }
+
+      const turnBudget =
+        activeTask.max_cost_usd === null
+          ? ORCHESTRATOR_TURN_MAX_COST_USD
+          : Math.min(
+              ORCHESTRATOR_TURN_MAX_COST_USD,
+              Math.max(0, activeTask.max_cost_usd - db.getTaskTotalCostUsd(activeTask.id)),
+            )
+
+      let totalCost = 0
+      let finalSessionId = resumeSessionId
+      let finalOutput = ''
+      let finalError: string | null = null
+      let actions: OrchestratorAction[] | null = null
+
+      try {
+        const emitActivity = (activity: string) => {
+          emit({
+            type: 'run.activity',
+            projectId: project.id,
+            payload: {
+              runId: run.id,
+              taskId: activeTask.id,
+              agentId: null,
+              agentName: 'orchestrator',
+              activity,
+            },
+          })
+        }
+
+        const attempt1 = await runner.runOrchestrator({
+          runId: run.id,
+          project,
+          task: activeTask,
+          prompt: turnPrompt,
+          fallbackPrompt: fullPrompt,
+          resumeSessionId,
+          maxCostUsd: turnBudget > 0 ? turnBudget : null,
+          onActivity: emitActivity,
+        })
+        totalCost += attempt1.costUsd
+        if (attempt1.usedFreshFallback) {
+          finalSessionId = attempt1.sessionId
+        } else if (attempt1.sessionId) {
+          finalSessionId = attempt1.sessionId
+        }
+
+        if (attempt1.status === 'cancelled') {
+          const cancelled = db.updateRun(run.id, {
+            status: 'cancelled',
+            cost_usd: totalCost,
+            finished_at: new Date().toISOString(),
+          })
+          if (cancelled) emit({ type: 'run.updated', projectId: project.id, payload: cancelled })
+          db.markOrchestratorNoticesConsumed(noticeIds)
+          continue
+        }
+
+        if (attempt1.status === 'failed') {
+          finalError = attempt1.error || 'Orchestrator run failed'
+        } else {
+          finalOutput = attempt1.output
+          const parsed1 = parseOrchestratorActions(attempt1.output, validationCtx)
+          if (parsed1.ok) {
+            actions = parsed1.actions
+          } else {
+            // 1 in-session self-repair retry (updates same runs row; does not double-increment wakes)
+            const repairPrompt = finalSessionId
+              ? buildOrchestratorContinuationPrompt(buildBaseInput(parsed1.error))
+              : buildOrchestratorPrompt(buildBaseInput(parsed1.error))
+            const attempt2 = await runner.runOrchestrator({
+              runId: run.id,
+              project,
+              task: activeTask,
+              prompt: repairPrompt,
+              fallbackPrompt: buildOrchestratorPrompt(buildBaseInput(parsed1.error)),
+              resumeSessionId: finalSessionId,
+              maxCostUsd: turnBudget > 0 ? turnBudget : null,
+              onActivity: emitActivity,
+            })
+            totalCost += attempt2.costUsd
+            if (attempt2.usedFreshFallback) {
+              finalSessionId = attempt2.sessionId
+            } else if (attempt2.sessionId) {
+              finalSessionId = attempt2.sessionId
+            }
+            if (attempt2.status === 'completed') {
+              finalOutput = attempt2.output
+              const parsed2 = parseOrchestratorActions(attempt2.output, validationCtx)
+              if (parsed2.ok) {
+                actions = parsed2.actions
+              } else if (finalSessionId) {
+                // 1 fresh-session fallback seeded from SQLite state
+                const freshPrompt = buildOrchestratorPrompt(buildBaseInput(parsed2.error))
+                const attempt3 = await runner.runOrchestrator({
+                  runId: run.id,
+                  project,
+                  task: activeTask,
+                  prompt: freshPrompt,
+                  fallbackPrompt: freshPrompt,
+                  resumeSessionId: null,
+                  maxCostUsd: turnBudget > 0 ? turnBudget : null,
+                  onActivity: emitActivity,
+                })
+                totalCost += attempt3.costUsd
+                finalSessionId = attempt3.sessionId
+                if (attempt3.status === 'completed') {
+                  finalOutput = attempt3.output
+                  const parsed3 = parseOrchestratorActions(attempt3.output, validationCtx)
+                  if (parsed3.ok) {
+                    actions = parsed3.actions
+                  } else {
+                    finalError = `Orchestrator JSON validation failed after retry and fresh fallback: ${parsed3.error}`
+                  }
+                } else {
+                  finalError = attempt3.error || 'Fresh fallback Orchestrator run failed'
+                }
+              } else {
+                finalError = `Orchestrator JSON validation failed after retry: ${parsed2.error}`
+              }
+            } else {
+              finalError = attempt2.error || `Orchestrator repair failed after: ${parsed1.error}`
+            }
+          }
+        }
+      } finally {
+        activeOrchestratorRunIdByTask.delete(activeTask.id)
+      }
+
+      if (finalSessionId !== activeTask.orchestrator_session_id) {
+        activeTask =
+          db.updateTask(activeTask.id, { orchestrator_session_id: finalSessionId }) ?? activeTask
+        emit({ type: 'task.updated', projectId: project.id, payload: enrichTask(activeTask) })
+      }
+
+      if (!actions) {
+        const failed = db.updateRun(run.id, {
+          status: 'failed',
+          output: finalOutput,
+          error: finalError || 'Orchestrator failed to produce valid actions',
+          cost_usd: totalCost,
+          finished_at: new Date().toISOString(),
+        })
+        if (failed) emit({ type: 'run.updated', projectId: project.id, payload: failed })
+        postSystemMessage(
+          project.id,
+          activeTask.id,
+          `Orchestrator paused due to error: ${finalError || 'Invalid response'}`,
+          'user',
+        )
+        db.markOrchestratorNoticesConsumed(noticeIds)
+        break
+      }
+
+      const completed = db.updateRun(run.id, {
+        status: 'completed',
+        output: JSON.stringify({ actions }),
+        cost_usd: totalCost,
+        finished_at: new Date().toISOString(),
+      })
+      if (completed) emit({ type: 'run.updated', projectId: project.id, payload: completed })
+
+      await executeOrchestratorActions(activeTask, project.id, actions)
+      db.markOrchestratorNoticesConsumed(noticeIds)
+    }
+  }
+
+  async function executeOrchestratorActions(
+    task: Task,
+    projectId: string,
+    actions: OrchestratorAction[],
+  ): Promise<void> {
+    const freshTask = db.getTask(task.id) ?? task
+    const delegateActions = actions.filter(
+      (a): a is Extract<OrchestratorAction, { type: 'delegate' }> => a.type === 'delegate',
+    )
+
+    // Pre-validate budget for all delegate actions in batch before side-effecting actions like reply_user
+    const plannedReservations = new Map<string, number>()
+    if (delegateActions.length > 0 && freshTask.max_cost_usd !== null) {
+      const available = getAvailableTaskBudget(freshTask)
+      if (available <= 0) {
+        const spent = db.getTaskTotalCostUsd(freshTask.id)
+        ensureGuardrailApproval(
+          freshTask,
+          'guardrail_budget',
+          `Task budget ceiling reached ($${spent.toFixed(2)} / $${freshTask.max_cost_usd.toFixed(2)})`,
+          `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${freshTask.max_cost_usd.toFixed(2)}** before launching ${delegateActions.map((d) => d.agent).join(', ')}.\n\n- **Raise ceiling** to continue.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+        )
+        return
+      }
+      const unpricedCount = delegateActions.filter((d) => d.max_cost_usd === undefined).length
+      const explicitTotal = delegateActions.reduce((sum, d) => sum + (d.max_cost_usd ?? 0), 0)
+      const remainingForUnpriced = Math.max(0, available - explicitTotal)
+      if (explicitTotal > available) {
+        ensureGuardrailApproval(
+          freshTask,
+          'guardrail_budget',
+          `Insufficient budget for parallel delegations ($${explicitTotal.toFixed(2)} requested / $${available.toFixed(2)} left)`,
+          `Requested parallel delegations require **$${explicitTotal.toFixed(2)}**, exceeding remaining budget **$${available.toFixed(2)}**.\n\n- **Raise ceiling** or **Switch to unlimited** to proceed.`,
+        )
+        return
+      }
+      const defaultShare = unpricedCount > 0 ? remainingForUnpriced / unpricedCount : 0
+      for (const d of delegateActions) {
+        const agent = db.getAgentByName(projectId, d.agent)
+        const cap = Math.min(d.max_cost_usd ?? agent?.max_cost_usd ?? defaultShare, available)
+        plannedReservations.set(d.agent.toLowerCase(), Math.max(0, cap))
+      }
+    }
+
+    for (const action of actions) {
+      if (action.type === 'update_task_memory') {
+        const mem = db.upsertTaskMemory({
+          project_id: projectId,
+          task_id: task.id,
+          key: action.key,
+          content: action.content,
+          source_type: 'orchestrator',
+          source_name: 'orchestrator',
+        })
+        emit({ type: 'task_memory.updated', projectId, payload: mem })
+      } else if (action.type === 'cancel') {
+        const agent = db.getAgentByName(projectId, action.agent)
+        if (!agent) continue
+        const laneKey = makeLaneKey(agent.id, task.id)
+        const activeRunId = activeRunIdByKey.get(laneKey)
+        if (activeRunId) {
+          orchestratorCancelledRunIds.add(activeRunId)
+          await runner.cancelRunAndWait(activeRunId)
+          postOrchestratorMessage(
+            projectId,
+            task.id,
+            `Cancelled @${agent.name}${action.reason ? `: ${action.reason}` : '.'}`,
+            'agents',
+          )
+        }
+      } else if (action.type === 'delegate') {
+        const agent = db.getAgentByName(projectId, action.agent)
+        if (!agent || agent.status === 'paused') continue
+        // Duplicate prompt check against active/queued runs on this (task, agent) lane
+        const normPrompt = normalizeText(action.prompt)
+        const laneKey = makeLaneKey(agent.id, task.id)
+        const queued = queues.get(laneKey) ?? []
+        const isDuplicateQueued = queued.some((q) => normalizeText(q.promptOverride ?? '') === normPrompt)
+        const activeMeta = activeWorkersByTask.get(task.id)?.get(agent.id)
+        const isDuplicateActive =
+          activeMeta && normalizeText(activeMeta.promptSummary) === normalizeText(truncateSummary(action.prompt, 220))
+        if (isDuplicateQueued || isDuplicateActive) {
+          postOrchestratorMessage(
+            projectId,
+            task.id,
+            `Skipped duplicate delegation to @${agent.name} (already active/queued).`,
+            'agents',
+          )
+          continue
+        }
+        const reservedUsd = plannedReservations.get(action.agent.toLowerCase()) ?? null
+        postOrchestratorMessage(
+          projectId,
+          task.id,
+          `Delegating to ${agent.name}: ${truncateSummary(action.prompt, 320)}`,
+          'agents',
+        )
+        enqueueTask(agent, null, action.prompt, 0, task.id, null, {
+          maxTurnsOverride: action.max_turns ?? null,
+          maxCostOverrideUsd: action.max_cost_usd ?? null,
+          reservedBudgetUsd: reservedUsd,
+        })
+      } else if (action.type === 'reply_user') {
+        postOrchestratorMessage(projectId, task.id, action.message, 'user')
+      } else if (action.type === 'complete') {
+        postOrchestratorMessage(projectId, task.id, action.summary, 'user')
+      } else if (action.type === 'ask_user') {
+        const approval = db.createApproval({
+          project_id: projectId,
+          task_id: task.id,
+          agent_id: null,
+          agent_name: 'orchestrator',
+          kind: 'standard',
+          title: action.title,
+          brief: action.brief,
+          next_agent: null,
+          next_prompt: null,
+          next_event: null,
+        })
+        emit({ type: 'approval.created', projectId, payload: approval })
+        postSystemMessage(
+          projectId,
+          task.id,
+          `Needs your approval: **${approval.title}** (from orchestrator). Review in the Needs You inbox.`,
+          'user',
+        )
+      } else if (action.type === 'wait') {
+        // Intentional no-op while active workers finish.
+      } else if (action.type === 'workflow_advance') {
+        advanceTaskWorkflow(task.id, action.note)
+      } else if (action.type === 'workflow_send_back') {
+        sendBackTaskWorkflow(task.id, action.target, action.feedback)
+      } else if (action.type === 'workflow_complete') {
+        completeTaskWorkflow(task.id, action.summary)
+      } else if (action.type === 'workflow_pause') {
+        pauseTaskWorkflow(task.id, action.reason)
+      }
+    }
+  }
+
   function dispatchWorkflowStep(
     wf: TaskWorkflow,
     stepIndex: number,
@@ -220,7 +884,7 @@ export function createEventBus(options: EventBusOptions) {
   ): TaskWorkflow {
     const budget = isBudgetExceeded(wf, wf.task_id)
     if (budget.exceeded) {
-      return pauseForBudgetCap(wf, budget.totalCost)
+      return pauseForBudgetCap(wf, budget.totalCost, budget.cap)
     }
 
     const task = db.getTask(wf.task_id)
@@ -265,7 +929,7 @@ export function createEventBus(options: EventBusOptions) {
         last_error: null,
       }) ?? wf
 
-    const wfCtx = buildWorkflowContext(updatedWf, stepIndex, false, false, reviewNote)
+    const wfCtx = buildWorkflowContext(updatedWf, stepIndex, false, reviewNote)
     const prevStep = stepIndex > 0 ? wf.steps[stepIndex - 1] : null
     const defaultPromptLines = [
       `Execute workflow step ${stepIndex + 1}/${wf.steps.length} for "${wf.name}".`,
@@ -287,7 +951,14 @@ export function createEventBus(options: EventBusOptions) {
       postSystemMessage(wf.project_id, wf.task_id, handoffNotice, 'agents')
     }
 
-    const run = enqueueTask(agent, null, finalPrompt, 0, wf.task_id, wfCtx)
+    const available = getAvailableTaskBudget(task)
+    const reservedUsd = Number.isFinite(available)
+      ? Math.min(agent.max_cost_usd ?? available, available)
+      : agent.max_cost_usd ?? null
+
+    const run = enqueueTask(agent, null, finalPrompt, 0, wf.task_id, wfCtx, {
+      reservedBudgetUsd: reservedUsd,
+    })
     const stepsWithRun: TaskWorkflowStepState[] = nextSteps.map((s, idx) =>
       idx === stepIndex ? { ...s, run_id: run.id } : s,
     )
@@ -302,7 +973,7 @@ export function createEventBus(options: EventBusOptions) {
   function finishWorkflowCompleted(wf: TaskWorkflow, summary?: string | null): TaskWorkflow {
     const now = new Date().toISOString()
     const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) => {
-      if (s.status === 'waiting_lead' || s.status === 'waiting_approval') {
+      if (s.status === 'waiting_orchestrator' || s.status === 'waiting_approval') {
         return {
           ...s,
           status: 'completed',
@@ -328,7 +999,7 @@ export function createEventBus(options: EventBusOptions) {
     return completed
   }
 
-  function dispatchLeadReview(
+  function dispatchOrchestratorWorkflowGate(
     wf: TaskWorkflow,
     stepIndex: number,
     isFinalReview: boolean,
@@ -336,43 +1007,12 @@ export function createEventBus(options: EventBusOptions) {
   ): TaskWorkflow {
     const budget = isBudgetExceeded(wf, wf.task_id)
     if (budget.exceeded) {
-      return pauseForBudgetCap(wf, budget.totalCost)
-    }
-
-    if (!wf.lead_agent) {
-      if (isFinalReview || stepIndex + 1 >= wf.steps.length) {
-        return finishWorkflowCompleted(wf, reviewNote)
-      }
-      const curStep = wf.steps[stepIndex]
-      const nextStep = wf.steps[stepIndex + 1]
-      return dispatchWorkflowStep(
-        wf,
-        stepIndex + 1,
-        null,
-        reviewNote,
-        `Workflow "${wf.name}": Step ${stepIndex + 1} (${curStep.agent}) → Step ${stepIndex + 2} (${nextStep.agent})`,
-      )
-    }
-
-    const leadAgent = db.getAgentByName(wf.project_id, wf.lead_agent)
-    if (!leadAgent || leadAgent.status === 'paused') {
-      const reason = !leadAgent
-        ? `Lead agent "${wf.lead_agent}" not found in project`
-        : `Lead agent "${wf.lead_agent}" is paused`
-      const paused =
-        db.updateTaskWorkflow(wf.id, {
-          status: 'paused',
-          current_step_index: stepIndex,
-          last_error: reason,
-        }) ?? wf
-      emitTaskWorkflow(paused)
-      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`)
-      return paused
+      return pauseForBudgetCap(wf, budget.totalCost, budget.cap)
     }
 
     const waitingWf =
       db.updateTaskWorkflow(wf.id, {
-        status: 'waiting_lead',
+        status: 'waiting_orchestrator',
         current_step_index: stepIndex,
         last_error: null,
       }) ?? wf
@@ -383,18 +1023,19 @@ export function createEventBus(options: EventBusOptions) {
       wf.project_id,
       wf.task_id,
       isFinalReview
-        ? `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Lead (${wf.lead_agent}) final review`
-        : `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Lead (${wf.lead_agent}) review`,
+        ? `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Orchestrator final review`
+        : `Workflow "${wf.name}": Step ${stepIndex + 1} (${stepAgent}) → Orchestrator review`,
       'agents',
     )
 
-    const wfCtx = buildWorkflowContext(waitingWf, stepIndex, true, isFinalReview, reviewNote)
-    const prompt = isFinalReview
-      ? `All steps in workflow "${wf.name}" have completed. Perform a final end-to-end review against the task scope, then run \`owlery workflow complete "<summary>"\`, \`owlery workflow send-back <target> "<feedback>"\`, or \`owlery workflow pause "<reason>"\`.`
-      : `Step ${stepIndex + 1} (${wf.steps[stepIndex]?.agent}) of workflow "${wf.name}" is ready for Lead review. Inspect the result and run \`owlery workflow advance ["note"]\`, \`owlery workflow send-back <target> "<feedback>"\`, \`owlery workflow complete "<summary>"\`, or \`owlery workflow pause "<reason>"\`.`
-
-    const run = enqueueTask(leadAgent, null, prompt, 0, wf.task_id, wfCtx)
-    activeLeadRunByWorkflowId.set(wf.id, run.id)
+    enqueueTaskOrchestratorNotice(wf.task_id, 'workflow_gate', {
+      workflowId: wf.id,
+      workflowName: wf.name,
+      stepIndex,
+      stepAgent,
+      isFinalReview,
+      reviewNote: reviewNote ?? null,
+    })
     return waitingWf
   }
 
@@ -475,6 +1116,11 @@ export function createEventBus(options: EventBusOptions) {
     hopCount: number,
     taskId: string | null,
     workflowContext?: WorkflowContext | null,
+    overrides?: {
+      maxTurnsOverride?: number | null
+      maxCostOverrideUsd?: number | null
+      reservedBudgetUsd?: number | null
+    },
   ): Run {
     const project = db.getProject(agent.project_id)
     if (!project) {
@@ -515,10 +1161,18 @@ export function createEventBus(options: EventBusOptions) {
       project_id: agent.project_id,
       task_id: taskId,
       agent_id: agent.id,
+      actor_type: 'agent',
+      actor_name: agent.name,
       trigger_message_id: triggerMessage?.id ?? null,
       status: 'queued',
       prompt,
+      max_turns_override: overrides?.maxTurnsOverride ?? null,
+      max_cost_override_usd: overrides?.maxCostOverrideUsd ?? null,
     })
+
+    if (taskId && overrides?.reservedBudgetUsd && overrides.reservedBudgetUsd > 0) {
+      reserveBudget(run.id, taskId, overrides.reservedBudgetUsd)
+    }
 
     emit({ type: 'run.created', projectId: agent.project_id, payload: run })
 
@@ -533,6 +1187,9 @@ export function createEventBus(options: EventBusOptions) {
       promptOverride,
       hopCount,
       workflowContext: workflowContext ?? null,
+      maxTurnsOverride: overrides?.maxTurnsOverride ?? null,
+      maxCostOverrideUsd: overrides?.maxCostOverrideUsd ?? null,
+      reservedBudgetUsd: overrides?.reservedBudgetUsd ?? null,
     })
     queues.set(laneKey, queue)
 
@@ -569,6 +1226,7 @@ export function createEventBus(options: EventBusOptions) {
 
       const existingRun = db.getRun(item.runId)
       if (!existingRun || existingRun.status === 'cancelled') {
+        releaseBudget(item.runId)
         continue
       }
 
@@ -576,6 +1234,7 @@ export function createEventBus(options: EventBusOptions) {
       const project = db.getProject(item.projectId)
       let task = item.taskId ? db.getTask(item.taskId) : null
       if (!agent || !project || (item.taskId && (!task || task.status === 'done'))) {
+        releaseBudget(item.runId)
         const cancelled = db.updateRun(item.runId, {
           status: 'cancelled',
           error: item.taskId && (!task || task.status === 'done')
@@ -610,9 +1269,26 @@ export function createEventBus(options: EventBusOptions) {
         }
       }
 
+      const existingTaskSession = item.taskId
+        ? db.getTaskSession(item.taskId, agent.id)
+        : null
       const resumeSessionId = item.taskId
-        ? (db.getTaskSession(item.taskId, agent.id)?.bob_session_id?.trim() || null)
+        ? (existingTaskSession?.bob_session_id?.trim() || null)
         : (agent.bob_session_id?.trim() || null)
+      const resumeCumulativeCostUsd = item.taskId
+        ? (existingTaskSession?.cumulative_cost_usd ?? 0)
+        : 0
+
+      // Compute effective run cap using task remaining budget if not already reserved
+      let effectiveRunCapUsd: number | null = item.maxCostOverrideUsd ?? agent.max_cost_usd ?? null
+      if (item.taskId && task) {
+        if (item.reservedBudgetUsd && item.reservedBudgetUsd > 0) {
+          effectiveRunCapUsd = item.reservedBudgetUsd
+        } else if (task.max_cost_usd !== null) {
+          const available = getAvailableTaskBudget(task)
+          effectiveRunCapUsd = Math.min(effectiveRunCapUsd ?? available, available)
+        }
+      }
 
       // Rebuild prompt right before execution so the agent sees the latest board & memories.
       const promptInput = {
@@ -643,6 +1319,15 @@ export function createEventBus(options: EventBusOptions) {
       const taskLabel = task ? task.title : 'project'
       const startedAt = new Date().toISOString()
       activeRunIdByKey.set(laneKey, item.runId)
+      if (item.taskId) {
+        setActiveWorker(item.taskId, {
+          agentId: agent.id,
+          agentName: agent.name,
+          runId: item.runId,
+          startedAt,
+          promptSummary: truncateSummary(item.promptOverride ?? item.triggerMessage?.body ?? '', 220),
+        })
+      }
       const startedRun = db.updateRun(item.runId, {
         status: 'running',
         prompt: freshPrompt,
@@ -674,6 +1359,9 @@ export function createEventBus(options: EventBusOptions) {
           prompt: freshPrompt,
           fallbackPrompt,
           resumeSessionId,
+          resumeCumulativeCostUsd,
+          maxTurnsOverride: item.maxTurnsOverride ?? null,
+          effectiveRunCapUsd,
           hopCount: item.hopCount,
           apiUrl: getApiUrl(),
           workflowContext: item.workflowContext ?? null,
@@ -705,7 +1393,11 @@ export function createEventBus(options: EventBusOptions) {
           },
         })
       } finally {
+        releaseBudget(item.runId)
         activeRunIdByKey.delete(laneKey)
+        if (item.taskId) {
+          clearActiveWorker(item.taskId, agent.id, item.runId)
+        }
         const nextCount = Math.max(0, (activeCountByAgent.get(agent.id) ?? 1) - 1)
         if (nextCount === 0) {
           activeCountByAgent.delete(agent.id)
@@ -714,6 +1406,7 @@ export function createEventBus(options: EventBusOptions) {
         }
       }
 
+      const wasCancelledByOrchestrator = orchestratorCancelledRunIds.has(item.runId)
       const finishedAt = new Date().toISOString()
       const durationSec = ((Date.parse(finishedAt) - Date.parse(startedAt)) / 1000).toFixed(1)
       if (result.status === 'completed') {
@@ -740,13 +1433,31 @@ export function createEventBus(options: EventBusOptions) {
       const latestAgent = db.getAgent(agent.id)
       let taskUpdated = false
 
-      if (item.taskId && result.sessionId) {
+      if (item.taskId) {
         const latestTask = db.getTask(item.taskId)
         if (latestTask && latestTask.status === 'open' && latestAgent) {
-          const existingSession = db.getTaskSession(item.taskId, agent.id)
-          if (existingSession?.bob_session_id !== result.sessionId) {
-            db.upsertTaskSession(item.taskId, agent.id, result.sessionId)
+          if (result.sessionId) {
+            const nextCumulative = result.usedFreshFallback
+              ? result.sessionCostUsd
+              : Math.max(resumeCumulativeCostUsd, result.sessionCostUsd)
+            db.upsertTaskSession(item.taskId, agent.id, result.sessionId, nextCumulative)
             taskUpdated = true
+          } else if (
+            result.status === 'failed' &&
+            resumeSessionId &&
+            result.costUsd === 0 &&
+            result.error?.includes('max-cost')
+          ) {
+            // Rotate worker session if cumulative --max-cost drift aborted at $0
+            db.deleteTaskSession(item.taskId, agent.id)
+            taskUpdated = true
+          } else if (existingTaskSession && result.sessionCostUsd > existingTaskSession.cumulative_cost_usd) {
+            db.updateTaskSessionCost(
+              item.taskId,
+              agent.id,
+              existingTaskSession.bob_session_id,
+              result.sessionCostUsd,
+            )
           }
         }
       }
@@ -768,9 +1479,11 @@ export function createEventBus(options: EventBusOptions) {
         }
       }
 
+      let capturedPrUrl: string | null = null
       if (item.taskId && result.status === 'completed' && result.output) {
         const prMatch = result.output.match(PR_URL_RE)
         if (prMatch) {
+          capturedPrUrl = prMatch[0]
           const latestTask = db.getTask(item.taskId)
           if (latestTask && latestTask.pr_url !== prMatch[0]) {
             db.updateTask(item.taskId, { pr_url: prMatch[0] })
@@ -790,15 +1503,44 @@ export function createEventBus(options: EventBusOptions) {
         }
       }
 
-      if (result.status === 'failed' && db.getProject(project.id)) {
+      const selfName = latestAgent?.name ?? agent.name
+      const selfLower = selfName.toLowerCase()
+
+      // Task Room: auto-capture worker:<agent>:latest into task_memories (skipped if cancelled by Orchestrator)
+      let extractedReport = ''
+      if (
+        item.taskId &&
+        !wasCancelledByOrchestrator &&
+        (result.status === 'completed' || result.status === 'failed') &&
+        db.getProject(project.id)
+      ) {
+        extractedReport = extractWorkerReport(
+          result.status,
+          result.output,
+          result.error,
+          result.costUsd,
+          capturedPrUrl,
+        )
+        const mem = db.upsertTaskMemory({
+          project_id: project.id,
+          task_id: item.taskId,
+          key: `worker:${selfLower}:latest`,
+          content: extractedReport,
+          source_type: 'worker',
+          source_name: selfName,
+        })
+        emit({ type: 'task_memory.updated', projectId: project.id, payload: mem })
+      }
+
+      if (result.status === 'failed' && !wasCancelledByOrchestrator && db.getProject(project.id)) {
         const failMsg = db.createMessage({
           project_id: project.id,
           task_id: item.taskId,
           thread_id: item.triggerMessage?.thread_id ?? null,
           author_type: 'system',
           author_name: 'owlery',
-          body: `Run failed for @${latestAgent?.name ?? agent.name}: ${result.error || 'Unknown error'} (see Runs tab for details)`,
-          channel: item.triggerMessage?.channel ?? 'user',
+          body: `Run failed for @${selfName}: ${result.error || 'Unknown error'} (see Runs tab for details)`,
+          channel: item.taskId ? 'agents' : (item.triggerMessage?.channel ?? 'user'),
           event_type: null,
           mentions: [],
           hop_count: item.hopCount,
@@ -808,27 +1550,15 @@ export function createEventBus(options: EventBusOptions) {
         const body = result.output.trim()
         const mentions = parseMentions(body)
         const projectAgents = db.listAgents(project.id)
-        const selfName = latestAgent?.name ?? agent.name
-        const selfLower = selfName.toLowerCase()
         const hasOtherAgentMention = mentions.some(
           (m) => m !== selfLower && projectAgents.some((a) => a.name.toLowerCase() === m),
         )
-        let replyChannel: MessageChannel
-        if (item.workflowContext) {
-          const wfCtx = item.workflowContext
-          const leadAlreadyActedPreview =
-            wfCtx.isLeadReview && handledLeadRunIds.has(item.runId)
-          const isFinalNoLeadStep =
-            !wfCtx.isLeadReview &&
-            !wfCtx.leadAgent &&
-            wfCtx.stepIndex === wfCtx.totalSteps - 1
-          const isUnhandledFinalLeadReview =
-            wfCtx.isLeadReview && Boolean(wfCtx.isFinalReview) && !leadAlreadyActedPreview
-          replyChannel = isFinalNoLeadStep || isUnhandledFinalLeadReview ? 'user' : 'agents'
-        } else {
-          replyChannel =
-            hasOtherAgentMention || item.triggerMessage?.channel === 'agents' ? 'agents' : 'user'
-        }
+        // In Task Rooms, worker outputs always post to Agent Chat so User Chat stays uncluttered
+        const replyChannel: MessageChannel = item.taskId
+          ? 'agents'
+          : hasOtherAgentMention || item.triggerMessage?.channel === 'agents'
+            ? 'agents'
+            : 'user'
 
         const runMessages = db
           .listMessages(project.id, undefined, undefined, item.taskId)
@@ -888,21 +1618,37 @@ export function createEventBus(options: EventBusOptions) {
             hop_count: item.hopCount + 1,
           })
           emit({ type: 'message.created', projectId: project.id, payload: replyMsg })
-          if (!item.workflowContext) {
+          // Only auto-dispatch @mentions in Project Rooms (task_id === null)
+          if (!item.taskId && !item.workflowContext) {
             dispatchMessage(replyMsg, notifiedPeers.size > 0 ? notifiedPeers : undefined)
           }
         }
       }
 
+      // Non-workflow Task Room worker finished -> notify Orchestrator
+      if (
+        item.taskId &&
+        !item.workflowContext &&
+        !wasCancelledByOrchestrator &&
+        (result.status === 'completed' || result.status === 'failed') &&
+        db.getProject(project.id)
+      ) {
+        const latestTask = db.getTask(item.taskId)
+        if (latestTask && latestTask.status === 'open') {
+          enqueueTaskOrchestratorNotice(item.taskId, 'worker_finished', {
+            agent: selfName,
+            runId: item.runId,
+            status: result.status,
+            costUsd: result.costUsd,
+            prUrl: capturedPrUrl,
+            summary: extractedReport,
+          })
+        }
+      }
+
+      // Workflow step transition
       if (item.workflowContext && item.taskId && db.getProject(project.id)) {
         const wfCtx = item.workflowContext
-        const wasLeadRun = wfCtx.isLeadReview
-        if (wasLeadRun) {
-          if (activeLeadRunByWorkflowId.get(wfCtx.workflowId) === item.runId) {
-            activeLeadRunByWorkflowId.delete(wfCtx.workflowId)
-          }
-        }
-        const leadAlreadyActed = wasLeadRun && handledLeadRunIds.delete(item.runId)
         const currentWf = db.getTaskWorkflowById(wfCtx.workflowId)
 
         if (!currentWf) {
@@ -916,42 +1662,6 @@ export function createEventBus(options: EventBusOptions) {
           continue
         }
 
-        if (wasLeadRun) {
-          if (leadAlreadyActed) {
-            continue
-          }
-          if (result.status === 'failed') {
-            const errMsg = result.error || 'Lead review failed'
-            const failedWf = db.updateTaskWorkflow(currentWf.id, {
-              status: 'failed',
-              last_error: errMsg,
-            })
-            if (failedWf) emitTaskWorkflow(failedWf)
-            postSystemMessage(
-              project.id,
-              item.taskId,
-              `Workflow "${currentWf.name}" Lead review failed: ${errMsg}`,
-            )
-            continue
-          }
-          if (result.status === 'cancelled') {
-            continue
-          }
-          const budget = isBudgetExceeded(currentWf, item.taskId)
-          if (budget.exceeded) {
-            pauseForBudgetCap(currentWf, budget.totalCost)
-            continue
-          }
-          emitTaskWorkflow(currentWf)
-          postSystemMessage(
-            project.id,
-            item.taskId,
-            `Lead @${latestAgent?.name ?? agent.name} finished reviewing workflow "${currentWf.name}" without calling a workflow command. Workflow remains \`waiting_lead\` — use \`owlery workflow advance\`, \`send-back\`, \`complete\`, or \`pause\`.`,
-          )
-          continue
-        }
-
-        // Regular workflow step finished. Ignore stale runs if workflow already moved on.
         const step = currentWf.steps[wfCtx.stepIndex]
         if (
           !step ||
@@ -997,7 +1707,7 @@ export function createEventBus(options: EventBusOptions) {
 
         const budget = isBudgetExceeded(savedWf, item.taskId)
         if (budget.exceeded) {
-          pauseForBudgetCap(savedWf, budget.totalCost)
+          pauseForBudgetCap(savedWf, budget.totalCost, budget.cap)
           continue
         }
 
@@ -1018,7 +1728,6 @@ export function createEventBus(options: EventBusOptions) {
           continue
         }
 
-        const selfName = latestAgent?.name ?? agent.name
         if (step.gate === 'approval') {
           const approvalSteps = completedSteps.map((s, idx) =>
             idx === wfCtx.stepIndex ? { ...s, status: 'waiting_approval' as const } : s,
@@ -1032,15 +1741,15 @@ export function createEventBus(options: EventBusOptions) {
           emitTaskWorkflow(waitingWf)
 
           const nextStep = savedWf.steps[wfCtx.stepIndex + 1]
-          const nextAgent = nextStep ? nextStep.agent : savedWf.lead_agent
           const approval = db.createApproval({
             project_id: project.id,
             task_id: item.taskId,
             agent_id: agent.id,
             agent_name: selfName,
+            kind: 'standard',
             title: `${savedWf.name}: Step ${wfCtx.stepIndex + 1} (${selfName}) approval`,
             brief: result.output.trim() || `Step ${wfCtx.stepIndex + 1} (${selfName}) completed and awaits approval.`,
-            next_agent: nextAgent ?? null,
+            next_agent: nextStep ? nextStep.agent : null,
             workflow_step_index: wfCtx.stepIndex,
           })
           emit({ type: 'approval.created', projectId: project.id, payload: approval })
@@ -1049,19 +1758,19 @@ export function createEventBus(options: EventBusOptions) {
             item.taskId,
             `Needs your approval: **${approval.title}** (from ${selfName}). Review in the Needs You inbox.`,
           )
-        } else if (step.gate === 'lead' && savedWf.lead_agent) {
-          const leadSteps = completedSteps.map((s, idx) =>
-            idx === wfCtx.stepIndex ? { ...s, status: 'waiting_lead' as const } : s,
+        } else if (step.gate === 'orchestrator') {
+          const orchSteps = completedSteps.map((s, idx) =>
+            idx === wfCtx.stepIndex ? { ...s, status: 'waiting_orchestrator' as const } : s,
           )
           const waitingWf =
             db.updateTaskWorkflow(savedWf.id, {
-              status: 'waiting_lead',
-              steps: leadSteps,
+              status: 'waiting_orchestrator',
+              steps: orchSteps,
               last_error: null,
             }) ?? savedWf
-          dispatchLeadReview(waitingWf, wfCtx.stepIndex, false)
+          dispatchOrchestratorWorkflowGate(waitingWf, wfCtx.stepIndex, false)
         } else {
-          // gate === 'auto' (or 'lead' with no lead_agent)
+          // gate === 'auto'
           if (wfCtx.stepIndex + 1 < savedWf.steps.length) {
             const nextStep = savedWf.steps[wfCtx.stepIndex + 1]
             dispatchWorkflowStep(
@@ -1071,8 +1780,8 @@ export function createEventBus(options: EventBusOptions) {
               null,
               `Workflow "${savedWf.name}": Step ${wfCtx.stepIndex + 1} (${selfName}) → Step ${wfCtx.stepIndex + 2} (${nextStep.agent})`,
             )
-          } else if (savedWf.lead_agent) {
-            dispatchLeadReview(savedWf, wfCtx.stepIndex, true)
+          } else if (savedWf.final_orchestrator_review) {
+            dispatchOrchestratorWorkflowGate(savedWf, wfCtx.stepIndex, true)
           } else {
             finishWorkflowCompleted(savedWf, summary || null)
           }
@@ -1082,9 +1791,9 @@ export function createEventBus(options: EventBusOptions) {
   }
 
   function dispatchMessage(message: Message, excludeAgentNames?: Set<string>): Run[] {
+    // Task Rooms never do direct @mention dispatch; messages route via the Task Orchestrator
     if (message.task_id) {
-      const task = db.getTask(message.task_id)
-      if (!task || task.status === 'done') return []
+      return []
     }
 
     const agents = db.listAgents(message.project_id)
@@ -1162,6 +1871,13 @@ export function createEventBus(options: EventBusOptions) {
     const existing = db.getRun(runId)
     if (!existing) return null
 
+    if (existing.actor_type === 'orchestrator' || !existing.agent_id) {
+      if (existing.status === 'running') {
+        runner.cancelRun(runId)
+      }
+      return existing
+    }
+
     if (existing.status === 'queued') {
       const laneKey = makeLaneKey(existing.agent_id, existing.task_id)
       const queue = queues.get(laneKey)
@@ -1173,6 +1889,7 @@ export function createEventBus(options: EventBusOptions) {
           queues.set(laneKey, nextQueue)
         }
       }
+      releaseBudget(runId)
       const updated = db.updateRun(runId, {
         status: 'cancelled',
         finished_at: new Date().toISOString(),
@@ -1195,6 +1912,9 @@ export function createEventBus(options: EventBusOptions) {
     const existing = db.getRun(runId)
     if (!existing) {
       throw makeHttpError('Run not found', 404)
+    }
+    if (existing.actor_type === 'orchestrator' || !existing.agent_id) {
+      throw makeHttpError('Orchestrator runs cannot be retried directly; send a message in the Task Room', 400)
     }
     const agent = db.getAgent(existing.agent_id)
     if (!agent) {
@@ -1222,6 +1942,18 @@ export function createEventBus(options: EventBusOptions) {
     return enqueueTask(agent, triggerMessage, promptOverride, hopCount, existing.task_id)
   }
 
+  async function resetOrchestratorSession(taskId: string): Promise<Task> {
+    const task = db.getTask(taskId)
+    if (!task) throw makeHttpError('Task not found', 404)
+    const activeRunId = activeOrchestratorRunIdByTask.get(taskId)
+    if (activeRunId) {
+      await runner.cancelRunAndWait(activeRunId)
+    }
+    const updated = db.updateTask(taskId, { orchestrator_session_id: null })!
+    emit({ type: 'task.updated', projectId: updated.project_id, payload: enrichTask(updated) })
+    return updated
+  }
+
   function cancelWorkflowActiveStepRun(wf: TaskWorkflow): void {
     const step = wf.steps[wf.current_step_index]
     if (step?.run_id) {
@@ -1242,7 +1974,6 @@ export function createEventBus(options: EventBusOptions) {
     if (wf.status === 'running') {
       throw makeHttpError('Workflow is already running', 409)
     }
-    markLeadRunHandled(wf.id)
     const resetSteps: TaskWorkflowStepState[] = wf.steps.map((s) => ({
       ...s,
       status: 'pending',
@@ -1267,7 +1998,6 @@ export function createEventBus(options: EventBusOptions) {
     if (wf.status === 'completed' || wf.status === 'cancelled' || wf.status === 'failed') {
       throw makeHttpError(`Cannot pause a ${wf.status} workflow`, 409)
     }
-    markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
     const cleanReason = reason?.trim() || 'Paused'
     const updated =
@@ -1293,14 +2023,14 @@ export function createEventBus(options: EventBusOptions) {
     }
     const allFinished = wf.steps.every((s) => s.status === 'completed' || s.status === 'skipped')
     if (allFinished) {
-      if (wf.lead_agent) {
-        return dispatchLeadReview(wf, wf.steps.length - 1, true)
+      if (wf.final_orchestrator_review) {
+        return dispatchOrchestratorWorkflowGate(wf, wf.steps.length - 1, true)
       }
       return finishWorkflowCompleted(wf)
     }
     const curStep = wf.steps[wf.current_step_index]
-    if (curStep?.status === 'waiting_lead' && wf.lead_agent) {
-      return dispatchLeadReview(wf, wf.current_step_index, false)
+    if (curStep?.status === 'waiting_orchestrator') {
+      return dispatchOrchestratorWorkflowGate(wf, wf.current_step_index, false)
     }
     return dispatchWorkflowStep(wf, wf.current_step_index, null, 'Resuming workflow step.')
   }
@@ -1321,7 +2051,6 @@ export function createEventBus(options: EventBusOptions) {
     }
     requireOpenTaskForWorkflow(taskId)
     const prevStatus = wf.status
-    markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
 
     const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
@@ -1354,8 +2083,8 @@ export function createEventBus(options: EventBusOptions) {
       )
     }
     // Last step
-    if (updatedWf.lead_agent && prevStatus === 'waiting_approval') {
-      return dispatchLeadReview(updatedWf, idx, true, cleanNote)
+    if (updatedWf.final_orchestrator_review && prevStatus === 'waiting_approval') {
+      return dispatchOrchestratorWorkflowGate(updatedWf, idx, true, cleanNote)
     }
     return finishWorkflowCompleted(updatedWf, cleanNote)
   }
@@ -1366,7 +2095,6 @@ export function createEventBus(options: EventBusOptions) {
       throw makeHttpError(`Cannot skip a step in a ${wf.status} workflow`, 409)
     }
     requireOpenTaskForWorkflow(taskId)
-    markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
 
     const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
@@ -1390,8 +2118,8 @@ export function createEventBus(options: EventBusOptions) {
         `Workflow "${updatedWf.name}": Step ${idx + 1} (${curStep.agent}) skipped → Step ${idx + 2} (${nextStep.agent})`,
       )
     }
-    if (updatedWf.lead_agent) {
-      return dispatchLeadReview(updatedWf, idx, true)
+    if (updatedWf.final_orchestrator_review) {
+      return dispatchOrchestratorWorkflowGate(updatedWf, idx, true)
     }
     return finishWorkflowCompleted(updatedWf)
   }
@@ -1411,7 +2139,6 @@ export function createEventBus(options: EventBusOptions) {
       throw makeHttpError('feedback is required', 400)
     }
     const targetIdx = resolveSendBackTarget(wf.steps, target)
-    markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
 
     if (wf.loop_count >= wf.max_loops) {
@@ -1467,7 +2194,6 @@ export function createEventBus(options: EventBusOptions) {
     if (wf.status === 'completed' || wf.status === 'cancelled') {
       throw makeHttpError(`Cannot complete a ${wf.status} workflow`, 409)
     }
-    markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
     return finishWorkflowCompleted(wf, summary ?? null)
   }
@@ -1481,12 +2207,6 @@ export function createEventBus(options: EventBusOptions) {
     if (wf.status === 'completed' || wf.status === 'cancelled' || wf.status === 'failed') {
       return wf
     }
-    const leadRunId = activeLeadRunByWorkflowId.get(wf.id)
-    if (leadRunId) {
-      handledLeadRunIds.add(leadRunId)
-      activeLeadRunByWorkflowId.delete(wf.id)
-      cancelRun(leadRunId)
-    }
     cancelWorkflowActiveStepRun(wf)
     const cancelled =
       db.updateTaskWorkflow(wf.id, {
@@ -1499,17 +2219,61 @@ export function createEventBus(options: EventBusOptions) {
     return cancelled
   }
 
+  function reconcileOnStartup(): void {
+    const staleRuns = db.failRunningRunsOnStartup()
+    for (const run of staleRuns) {
+      emit({ type: 'run.updated', projectId: run.project_id, payload: run })
+    }
+    const waitingWfs = db.listWaitingOrchestratorWorkflows()
+    for (const wf of waitingWfs) {
+      const existing = db.listUnconsumedOrchestratorNotices(wf.task_id)
+      const hasGate = existing.some((n) => n.kind === 'workflow_gate')
+      if (!hasGate) {
+        const isFinal = wf.steps.every((s) => s.status === 'completed' || s.status === 'skipped')
+        db.enqueueOrchestratorNotice({
+          project_id: wf.project_id,
+          task_id: wf.task_id,
+          kind: 'workflow_gate',
+          payload: {
+            workflowId: wf.id,
+            workflowName: wf.name,
+            stepIndex: wf.current_step_index,
+            stepAgent: wf.steps[wf.current_step_index]?.agent ?? '',
+            isFinalReview: isFinal,
+            reviewNote: 'Recovered after server restart',
+          },
+        })
+      }
+    }
+    const tasksToDrain = db.listTasksWithUnconsumedNotices()
+    for (const taskId of tasksToDrain) {
+      const task = db.getTask(taskId)
+      if (task && task.status === 'open') {
+        scheduleOrchestrator(taskId)
+      }
+    }
+  }
+
   async function waitForIdle(): Promise<void> {
-    while (workerPromises.size > 0 || queues.size > 0) {
-      const pending = Array.from(workerPromises)
+    while (
+      workerPromises.size > 0 ||
+      queues.size > 0 ||
+      orchestratorPromises.size > 0 ||
+      orchestratorRunningTasks.size > 0
+    ) {
+      const pending = [...workerPromises, ...orchestratorPromises]
       if (pending.length === 0) break
       await Promise.all(pending)
     }
   }
 
+  reconcileOnStartup()
+
   return {
     emit,
     dispatchMessage,
+    enqueueTaskOrchestratorNotice,
+    resetOrchestratorSession,
     wakeAgent,
     cancelRun,
     retryRun,
@@ -1524,6 +2288,10 @@ export function createEventBus(options: EventBusOptions) {
     cancelTaskWorkflow,
     getActiveRunIdForAgent: (agentId: string, taskId: string | null = null) =>
       activeRunIdByKey.get(makeLaneKey(agentId, taskId)) ?? null,
+    getActiveOrchestratorRunId: (taskId: string) =>
+      activeOrchestratorRunIdByTask.get(taskId) ?? null,
+    getOrchestratorLaneKey: makeOrchestratorLaneKey,
+    getReservedTaskCost,
   }
 }
 

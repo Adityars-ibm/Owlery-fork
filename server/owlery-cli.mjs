@@ -38,6 +38,8 @@ function parseArgs(argv) {
       i += 1
     } else if (arg === '--shared') {
       flags.shared = true
+    } else if (arg === '--task-memory') {
+      flags.taskMemory = true
     } else if (arg.startsWith('--event=')) {
       flags.event = arg.slice('--event='.length)
     } else if (arg.startsWith('--thread=')) {
@@ -156,11 +158,28 @@ async function main() {
     const [key, ...contentParts] = positionals
     const content = contentParts.join(' ')
     if (!key || !content) {
-      fail('Usage: owlery remember "<key>" "<content>" [--shared]')
+      fail('Usage: owlery remember "<key>" "<content>" [--shared|--task-memory [--task <id>]]')
+    }
+    if (flags.taskMemory) {
+      const taskId =
+        flags.task !== undefined
+          ? String(flags.task).trim() || null
+          : (process.env.OWLERY_TASK_ID || '').trim() || null
+      if (!taskId) {
+        fail('Missing OWLERY_TASK_ID environment variable (or pass --task <id>)')
+      }
+      const result = await postJson(`${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/memories`, {
+        key,
+        content,
+        source_type: 'worker',
+        source_name: agentName || 'worker',
+      })
+      console.log(JSON.stringify(result))
+      return
     }
     const isShared = Boolean(flags.shared)
     if (!isShared && !agentId) {
-      fail('Missing OWLERY_AGENT_ID environment variable (or pass --shared)')
+      fail('Missing OWLERY_AGENT_ID environment variable (or pass --shared or --task-memory)')
     }
 
     const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/memories`, {
@@ -213,7 +232,7 @@ async function main() {
   }
 
   if (command === 'workflow') {
-    const [sub, ...subArgs] = positionals
+    const [sub] = positionals
     const taskId =
       flags.task !== undefined
         ? String(flags.task).trim() || null
@@ -229,37 +248,8 @@ async function main() {
       console.log(JSON.stringify(result))
       return
     }
-    if (sub === 'advance') {
-      const note = subArgs.join(' ').trim()
-      const result = await postJson(`${base}/advance`, note ? { note } : {})
-      console.log(JSON.stringify(result))
-      return
-    }
-    if (sub === 'send-back') {
-      const [rawTarget, ...feedbackParts] = subArgs
-      const feedback = feedbackParts.join(' ').trim()
-      if (!rawTarget || !feedback) {
-        fail('Usage: owlery workflow send-back <stepIndexOrAgentName> "<feedback>" [--task <id>]')
-      }
-      const target = /^\d+$/.test(rawTarget) ? Number(rawTarget) : rawTarget
-      const result = await postJson(`${base}/send-back`, { target, feedback })
-      console.log(JSON.stringify(result))
-      return
-    }
-    if (sub === 'complete') {
-      const summary = subArgs.join(' ').trim()
-      const result = await postJson(`${base}/complete`, summary ? { summary } : {})
-      console.log(JSON.stringify(result))
-      return
-    }
-    if (sub === 'pause') {
-      const reason = subArgs.join(' ').trim()
-      const result = await postJson(`${base}/pause`, reason ? { reason } : {})
-      console.log(JSON.stringify(result))
-      return
-    }
 
-    fail('Usage: owlery workflow <status|advance|send-back|complete|pause> ... [--task <id>]')
+    fail('Usage: owlery workflow status [--task <id>] (workflow transitions are controlled by the Task Orchestrator)')
   }
 
   fail('Usage: owlery <post|remember|ask|workflow> ...')

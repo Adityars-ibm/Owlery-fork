@@ -4,7 +4,7 @@ export interface WorkflowTemplate {
   id: string;
   name: string;
   description: string;
-  lead_agent: string | null;
+  final_orchestrator_review: boolean;
   max_loops: number;
   max_cost_usd: number | null;
   steps: WorkflowStepDef[];
@@ -15,8 +15,8 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     id: 'feature-end-to-end',
     name: 'Feature End-to-End',
     description:
-      'Research the codebase, approve the architectural design, implement the feature, and finish with a Lead-gated review.',
-    lead_agent: 'lead',
+      'Research the codebase, approve the architectural design, implement the feature, and finish with an Orchestrator-gated review.',
+    final_orchestrator_review: true,
     max_loops: 2,
     max_cost_usd: null,
     steps: [
@@ -37,8 +37,8 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
       },
       {
         agent: 'reviewer',
-        instruction: 'Review the diff for bugs, edge cases, and test coverage, then report to Lead.',
-        gate: 'lead',
+        instruction: 'Review the diff for bugs, edge cases, and test coverage, then report to the Orchestrator.',
+        gate: 'orchestrator',
       },
     ],
   },
@@ -47,7 +47,7 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     name: 'Bug Fix Pipeline',
     description:
       'Investigate root cause, apply a minimal targeted fix with regression tests, and review before closing.',
-    lead_agent: 'lead',
+    final_orchestrator_review: true,
     max_loops: 2,
     max_cost_usd: null,
     steps: [
@@ -63,8 +63,8 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
       },
       {
         agent: 'reviewer',
-        instruction: 'Verify the fix addresses the root cause without regressions and report to Lead.',
-        gate: 'lead',
+        instruction: 'Verify the fix addresses the root cause without regressions and report to the Orchestrator.',
+        gate: 'orchestrator',
       },
     ],
   },
@@ -73,7 +73,7 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     name: 'PR Review & Fix',
     description:
       'Review an existing PR or branch, pause for your approval on findings, then address requested fixes.',
-    lead_agent: null,
+    final_orchestrator_review: false,
     max_loops: 1,
     max_cost_usd: null,
     steps: [
@@ -93,29 +93,22 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
 
 export function findMissingWorkflowAgents(
   steps: ReadonlyArray<{ agent: string }>,
-  leadAgent: string | null | undefined,
   agents: ReadonlyArray<{ name: string }>
 ): string[] {
   const existing = new Set(agents.map((a) => a.name.trim().toLowerCase()).filter(Boolean));
   const seen = new Set<string>();
   const missing: string[] = [];
 
-  const check = (raw: string | null | undefined) => {
-    if (!raw) return;
-    const trimmed = raw.trim();
-    if (!trimmed) return;
+  for (const step of steps) {
+    const trimmed = step.agent.trim();
+    if (!trimmed) continue;
     const key = trimmed.toLowerCase();
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     if (!existing.has(key)) {
       missing.push(trimmed);
     }
-  };
-
-  for (const step of steps) {
-    check(step.agent);
   }
-  check(leadAgent);
 
   return missing;
 }

@@ -129,6 +129,35 @@ describe('server/github.ts', () => {
 
       await listGitHubIssues('/tmp/repo', { assignee: '', execFn })
       assert.ok(!calls[1].args.includes('--assignee'))
+      assert.ok(!calls[1].args.includes('--repo'))
+    })
+
+    it('passes --repo when opts.repo is provided', async () => {
+      const calls = []
+      const execFn = async (file, args) => {
+        calls.push({ file, args })
+        return { stdout: '[]', stderr: '' }
+      }
+
+      await listGitHubIssues('/tmp/repo', {
+        repo: ' acme/central-issues ',
+        execFn,
+      })
+
+      assert.deepEqual(calls[0].args, [
+        'issue',
+        'list',
+        '--state',
+        'open',
+        '--limit',
+        '30',
+        '--json',
+        'number,title,body,url,state,author,labels,updatedAt',
+        '--assignee',
+        '@me',
+        '--repo',
+        'acme/central-issues',
+      ])
     })
   })
 

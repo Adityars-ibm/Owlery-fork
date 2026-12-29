@@ -27,78 +27,98 @@ This starts both services on localhost (no `.env` file required):
 ### First 60 Seconds
 1. Open `http://127.0.0.1:5173` and click **+ Add** under **Projects**.
 2. Pick a local repo using the native macOS **Finder** button or the inline **Browse** folder finder (with `.git` repo badges and search).
-3. Leave **Include starter team** checked to automatically create **Researcher**, **Architect**, **Builder**, **Reviewer**, and **Lead**.
+3. Leave **Include starter team** checked to automatically create the 4 specialist agents: **Researcher**, **Architect**, **Builder**, and **Reviewer** (every Task Room already has a built-in zero-tool **Task Orchestrator**).
 4. Click **+ New Task** in the sidebar to open a dedicated Task Room.
-5. Pick one of the 4 starter chips (**Review a PR**, **Research & Spec**, **Fix a bug**, **Coordinate with Lead**) or type `@` for autocomplete, and press **Enter** to send (`Shift+Enter` for a new line).
+5. Pick one of the starter chips (**Review a PR**, **Research & Spec**, **Fix a bug**) or just describe what you want — **no `@mention` needed** — and press **Enter** to send (`Shift+Enter` for a new line).
 
 ## How Owlery Works
 
 ### Task-First Chat Rooms
 Every piece of work lives in its own **Task Room** in the left sidebar — strictly isolated by `(project_id, task_id)` so unrelated tasks and projects never mix:
-- **Chat** — user-readable summaries, answers, and decisions (your messages aligned right, agent replies aligned left, system notices centered, formatted Markdown).
-- **Agent Chat** — internal agent-to-agent handoffs, technical notes, and events.
-- **Needs You** — pending approvals for this task (with amber badge counts).
-- **Runs** — execution history, prompts, outputs, errors, durations, and costs.
+- **Chat** — user-readable conversation with the built-in **Task Orchestrator** (your messages aligned right, Orchestrator replies and completion summaries aligned left, system/approval notices centered, formatted Markdown).
+- **Agent Chat** — internal delegations and specialist worker outputs (kept out of **User Chat** so it stays concise).
+- **Task Memory** — structured task-scoped working memory (curated Orchestrator keys and `worker:<agent>:latest` reports), with inline create/edit/delete controls.
+- **Needs You** — pending approvals and guardrail cards for this task (with amber badge counts).
+- **Runs** — execution history for both **Orchestrator** and specialist workers, including prompts, parsed action lists/outputs, per-delegation turn/cost overrides, errors, durations, and incremental costs.
 
-The Task Room header shows live status, **total task cost**, branch/worktree/Draft PR links, attached Bob sessions (with one-click reset), and **Complete & Offboard** (retires sessions, removes the local worktree while keeping the branch/PR, and optionally saves a summary into Project Memory).
+The Task Room header shows live status, **total task cost** against the configurable **cost ceiling** (`$20.00` default, with an **Unlimited** toggle), branch/worktree/Draft PR links, attached Bob sessions (including an **Orchestrator session reset** button), and **Complete & Offboard** (retires sessions, clears pending notices, removes the local worktree while keeping the branch/PR, and optionally saves a summary into Project Memory).
+
+### Built-in Zero-Tool Task Orchestrator
+- Every message you post in an open Task Room routes directly to that task's built-in **Task Orchestrator** — no `@mentions` required. (Project Rooms without a `task_id` keep direct `@mention` dispatch.)
+- The Orchestrator runs on a persistent Bob session per task (`tasks.orchestrator_session_id`, rotated every 20 turns) with **all built-in tool groups disabled**, `--disable-mcp`, `--disable-subagents`, `--max-turns 1`, and a runtime `tool_use` kill-guard so it can only coordinate and never execute workspace work.
+- It drains pending FIFO notices (`user_message`, `worker_finished`, `workflow_gate`, `approval_decided`) in chronological batches and returns strict typed JSON `actions[]`: `update_task_memory`, `delegate` (parallel fan-out with atomic budget reservation), `cancel` (awaits worker exit before re-delegating), `wait`, `reply_user`, `ask_user`, `complete`, and workflow actions (`workflow_advance`, `workflow_send_back`, `workflow_complete`, `workflow_pause`).
+- Guardrails pause automated dispatch and open a deduplicated **Needs You** card when a task hits its **budget ceiling** (`guardrail_budget`: raise ceiling or switch to **Unlimited**) or the default **12 consecutive automated wakes** without user input (`guardrail_wakes`: approve to reset to `0`). Rejecting a guardrail keeps dispatch paused.
+
+### Saved Workflows & Orchestrator Gates
+- Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, *PR Review & Fix*) or custom workflows to a Task Room.
+- Step gates support **`auto`** (server advances deterministically while enforcing budgets), **`approval`** (pauses for you in **Needs You**), and **`orchestrator`** (wakes the built-in Task Orchestrator at the gate and optional **Final Orchestrator Review**).
+- User messages sent while a workflow is active wake the Orchestrator immediately on its own serial lane so you can steer or pause mid-run.
 
 ### Persistent Per-Task Bob Sessions & Live Activity
 - Each `(task, agent)` pair keeps its own **`bob_session_id`** in `task_sessions`, so agents resume the right conversation (`bob run --resume <task-id>`) and can run **different tasks in parallel** without context pollution.
+- Resumed worker sessions track raw cumulative Bob spend (`task_sessions.cumulative_cost_usd`) to apply cost-offset `--max-cost` caps safely while storing **incremental** per-run cost in `runs.cost_usd`.
 - Resumed runs only send **delta messages** since that agent's last run (with strict char budgets and trigger deduplication); fresh runs stay compact and fall back automatically if a resumed session fails.
-- Runs stream via `bob run --format stream-json`, displaying live tool activity (`Reading ...`, `Editing ...`, `Running: ...`, `Writing response…`) right inside the `@agent working...` pill with an inline **Cancel (`×`)** button.
+- Runs stream via `bob run --format stream-json`, displaying live tool activity (`Reading ...`, `Editing ...`, `Running: ...`, `Writing response…`) right inside the working pill with an inline **Cancel (`×`)** button. Orchestrator JSON streams are suppressed from live chat bubbles.
 - Strict result validation catches `--max-cost` early stops, echoed prompts, and raw tool-output dumps so they never leak into chat.
 
 ### Lazy Per-Task Git Worktrees & Draft PRs
-- Read-only agents (`researcher`, `architect`, `reviewer`, `lead`) run directly inside your project folder.
+- Read-only agents (`researcher`, `architect`, `reviewer`) run directly inside your project folder.
 - When **`builder`** runs on a task without a worktree, Owlery **lazily creates** an isolated branch (`owlery/<slug>-<id>`) and worktree under `~/.owlery/worktrees/<repo>/<slug>-<id>`.
 - `builder` has Bob subagents enabled for parallelizable subtasks and is instructed to commit, push, and open a **draft PR** (`gh pr create --draft`). Any GitHub PR URL in its reply is auto-captured onto the Task Room header.
 
 ### Needs You Approval Inbox
-Agents can pause before waking the next teammate by submitting a brief to **Needs You** via `owlery ask`:
+The Task Orchestrator and specialist workers can pause for your input by submitting a brief to **Needs You** (via `ask_user` or `owlery ask`), and guardrails automatically create deduplicated approval cards:
 
 ![Owlery Needs You Inbox](docs/needs-you.png)
 
-- **Approve & Continue** wakes `--next <agent>` in the **same task** with the approved brief, prompt, event tag, and your optional feedback.
-- **Reject / Request Changes** with a note wakes the requesting agent to revise; without a note, records the rejection silently.
+- **Standard approvals** — in Task Rooms, approving or rejecting with feedback routes back to the Task Orchestrator (`approval_decided`). In Project Rooms, **Approve & Continue** wakes `--next <agent>`.
+- **Budget guardrail (`guardrail_budget`)** — raise the task cost ceiling above current spend or toggle **Unlimited** to resume.
+- **Wake guardrail (`guardrail_wakes`)** — **Approve & Continue** resets `consecutive_wakes` to `0` and resumes draining pending notices.
+- **Reject / Request Changes** — on guardrails, keeps dispatch paused without waking the Orchestrator; on standard approvals with a note, sends your feedback back for revision.
 
-### Project & Per-Agent Memory
-Memories are stored in SQLite and **strictly segregated by `project_id`**:
+### Project, Agent & Task Memory
+Memories are stored in SQLite across three distinct scopes:
+- **Task Memory (Per-Task Working Memory)** — isolated to a single Task Room (`task_memories`). Captures curated Orchestrator state plus automatic `worker:<agent>:latest` reports (`## Report` section extraction) and is viewable/editable in the **Task Memory** tab.
 - **Project Memory (Shared)** — injected into every agent on that project (architecture decisions, repo touchpoints, conventions).
 - **Agent Memory (Private)** — scoped to a single agent on that project (role-specific patterns and gotchas).
 
 ### Desktop Alerts & Smart Wakeups
 - Click **Alerts** in the sidebar footer to enable native browser/OS notifications when the tab is in the background (for **Needs You** approvals and completed/failed runs).
-- The chat composer shows a live **`Will wake:`** preview (with a warning if multiple `@mentions` will run in parallel) before you hit Enter.
-- `parseMentions` ignores `@` inside fenced code blocks, inline backticks, and email addresses.
+- In **Project Rooms** (no task attached), the composer shows a live **`Will wake:`** preview before you hit Enter, and `parseMentions` ignores `@` inside fenced code blocks, inline backticks, and email addresses. In **Task Rooms**, all user messages route directly to the built-in Task Orchestrator.
 
 ## Starter Team Profiles
 
+The starter team creates **4 specialist workers** (task coordination and workflow supervision are handled by the built-in zero-tool **Task Orchestrator**, so there is no separate `lead` agent):
+
 | Agent | Subscriptions | Default Max Turns | Role |
 | --- | --- | --- | --- |
-| `researcher` | `research`, `investigate` | `40` | Explores repos/docs, posts findings to Agent Chat, submits approval briefs via `owlery ask` |
-| `architect` | `design`, `architecture`, `spec` | `35` | Writes OpenSpecs/designs from approved briefs, saves shared decisions, hands off to `@builder` when approved |
-| `builder` | `task`, `bug`, `implement` | `50` | Works in an isolated git worktree with subagents enabled, runs tests, commits/pushes, opens draft PRs |
-| `reviewer` | `review-requested`, `pr-ready` | `35` | Posts structured 5-section Markdown PR reviews (Verdict, What Changed, Severity Findings, Tests & Edge Cases, Next Steps) |
-| `lead` | `plan`, `coordinate` | `30` | Breaks down open-ended goals, delegates one step at a time, summarizes back to the user |
+| `researcher` | `research`, `investigate` | `40` | Explores repos/docs (MCP enabled), saves findings/notes, ends with `## Report` for the Orchestrator |
+| `architect` | `design`, `architecture`, `spec` | `35` | Writes modular specs/designs, saves shared decisions, ends with `## Report` for the Orchestrator |
+| `builder` | `task`, `bug`, `implement` | `50` | Works in an isolated git worktree with subagents enabled, runs tests, commits/pushes, opens draft PRs, ends with `## Report` |
+| `reviewer` | `review-requested`, `pr-ready` | `35` | Posts structured Markdown PR reviews (Verdict, What Changed, Findings, Tests & Edge Cases, `## Report`) |
 
 ## `owlery` CLI Helper
 
-When Owlery invokes an agent, it injects `OWLERY_API_URL`, `OWLERY_PROJECT_ID`, `OWLERY_AGENT_ID`, `OWLERY_AGENT_NAME`, `OWLERY_TASK_ID`, and `OWLERY_HOP_COUNT`, and adds `owlery` to `PATH`:
+When Owlery invokes a specialist worker, it injects `OWLERY_API_URL`, `OWLERY_PROJECT_ID`, `OWLERY_AGENT_ID`, `OWLERY_AGENT_NAME`, `OWLERY_TASK_ID`, and `OWLERY_HOP_COUNT`, and adds `owlery` to `PATH` (the zero-tool Task Orchestrator does not invoke `owlery`):
 
 ```bash
 # Post to the User Board or Agent Board (auto-scoped to the active task)
 owlery post "Concise summary for the user" --board user
-owlery post "@reviewer Draft PR ready: https://github.com/org/repo/pull/42" --board agents --event review-requested
+owlery post "Draft PR ready: https://github.com/org/repo/pull/42" --board agents --event review-requested
 
-# Save private agent memory (default) or shared project memory (--shared)
+# Save private agent memory (default), shared project memory (--shared), or task-scoped working memory (--task-memory)
 owlery remember fragile-area "Parser assumes UTF-8 input"
 owlery remember conventions "Run npm test before committing" --shared
+owlery remember oauth-findings "Safari cookie SameSite mismatch" --task-memory
 
-# Request user approval in Needs You before waking the next agent
+# Request user approval in Needs You
 owlery ask "Approve caching spec" "Brief summary and trade-offs..." \
   --next architect \
   --next-prompt "Start writing the OpenSpec based on the approved research brief." \
   --event spec
+
+# Inspect attached workflow state (read-only; transitions are controlled by the Task Orchestrator)
+owlery workflow status
 ```
 
 ## Scripts

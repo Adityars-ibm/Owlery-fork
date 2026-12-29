@@ -8,6 +8,7 @@ import {
   ArrowUp,
   Bell,
   BellOff,
+  BookOpen,
   Bot,
   Brain,
   Check,
@@ -38,6 +39,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Terminal,
   Trash2,
   Workflow as WorkflowIcon,
@@ -64,12 +66,14 @@ import {
   listMessages,
   listProjects,
   listRuns,
+  listTaskMemories,
   listTaskWorkflows,
   listTasks,
   listWorkflows,
   pickFolder,
   postMessage,
   refreshTaskPrStatus,
+  resetOrchestratorSession,
   resetTaskSession,
   retryRun,
   subscribeEvents,
@@ -87,6 +91,7 @@ import {
   type SseEvent,
   type Task,
   type TaskGitStatus,
+  type TaskMemory,
   type TaskWorkflow,
   type TaskWorkflowStatus,
   type Workflow,
@@ -99,14 +104,16 @@ import { GitHubImportModal } from './GitHubImportModal';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { MemoryView } from './Memory';
+import { ProjectSettings } from './ProjectSettings';
 import { PrStatusBar } from './PrStatusBar';
 import { Runs } from './Runs';
+import { TaskMemoryPanel } from './TaskMemoryPanel';
 import { Workflows } from './Workflows';
 import { WorkflowStepper } from './WorkflowStepper';
 import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
 
-type MainMode = 'task' | 'agents' | 'memory' | 'workflows';
-type TaskTabKey = 'chat' | 'agent-chat' | 'inbox' | 'runs';
+type MainMode = 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
+type TaskTabKey = 'chat' | 'agent-chat' | 'task-memory' | 'inbox' | 'runs';
 type NewTaskWorkflowMode = 'none' | 'saved' | 'custom';
 
 interface DraftWorkflowStep {
@@ -148,7 +155,7 @@ function workflowDotColor(status: TaskWorkflowStatus): string | null {
     case 'running':
       return 'var(--info)';
     case 'waiting_approval':
-    case 'waiting_lead':
+    case 'waiting_orchestrator':
       return 'var(--accent)';
     case 'paused':
       return 'var(--warning)';
@@ -286,7 +293,7 @@ const ACTIVE_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
   'running',
   'paused',
   'waiting_approval',
-  'waiting_lead',
+  'waiting_orchestrator',
 ]);
 
 export function App() {
@@ -310,6 +317,7 @@ export function App() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
+  const [taskMemories, setTaskMemories] = useState<TaskMemory[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
   const [activityLogByRunId, setActivityLogByRunId] = useState<Record<string, string[]>>({});
@@ -353,7 +361,7 @@ export function App() {
   const [taskAutoStartWorkflow, setTaskAutoStartWorkflow] = useState(false);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
   const [customWfSteps, setCustomWfSteps] = useState<DraftWorkflowStep[]>([]);
-  const [customWfLeadAgent, setCustomWfLeadAgent] = useState('');
+  const [customWfFinalReview, setCustomWfFinalReview] = useState(false);
   const [customWfMaxLoops, setCustomWfMaxLoops] = useState('2');
   const [customWfMaxCost, setCustomWfMaxCost] = useState('');
   const [customWfSaveAsTemplate, setCustomWfSaveAsTemplate] = useState(false);
@@ -374,6 +382,10 @@ export function App() {
   const [showScopePopover, setShowScopePopover] = useState(false);
   const [draftScope, setDraftScope] = useState('');
   const [savingScope, setSavingScope] = useState(false);
+  const [showBudgetPopover, setShowBudgetPopover] = useState(false);
+  const [draftBudgetMax, setDraftBudgetMax] = useState('20');
+  const [draftBudgetUnlimited, setDraftBudgetUnlimited] = useState(false);
+  const [savingBudget, setSavingBudget] = useState(false);
   const [showAttachWorkflowPanel, setShowAttachWorkflowPanel] = useState(false);
   const [workflowHistory, setWorkflowHistory] = useState<TaskWorkflow[]>([]);
   const [prStatusByTaskId, setPrStatusByTaskId] = useState<Record<string, PrStatusSnapshot | null>>({});
@@ -391,6 +403,7 @@ export function App() {
   const [completingTask, setCompletingTask] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [resettingSessionKey, setResettingSessionKey] = useState<string | null>(null);
+  const [resettingOrchestratorSession, setResettingOrchestratorSession] = useState(false);
 
   const browseReqIdRef = useRef(0);
   const gitStatusReqIdRef = useRef(0);
@@ -398,9 +411,9 @@ export function App() {
   const gitChangesRef = useRef<HTMLDivElement | null>(null);
   const sessionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const scopePopoverRef = useRef<HTMLDivElement | null>(null);
+  const budgetPopoverRef = useRef<HTMLDivElement | null>(null);
   const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
   const taskTitleInputRef = useRef<HTMLInputElement | null>(null);
-  const taskInitialPromptRef = useRef<HTMLTextAreaElement | null>(null);
   const finderQueryDirtyRef = useRef(false);
   const prevSseConnectedRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
@@ -610,6 +623,7 @@ export function App() {
     setApprovals([]);
     setMessages([]);
     setMemories([]);
+    setTaskMemories([]);
     setRuns([]);
     setRunActivityByRunId({});
     setActivityLogByRunId({});
@@ -626,6 +640,8 @@ export function App() {
     setShowScopePopover(false);
     setDraftScope('');
     setSavingScope(false);
+    setShowBudgetPopover(false);
+    setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
     setWorkflowHistory([]);
     setPrStatusByTaskId({});
@@ -655,9 +671,31 @@ export function App() {
     setShowScopePopover(false);
     setDraftScope('');
     setSavingScope(false);
+    setShowBudgetPopover(false);
+    setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
     setWorkflowHistory([]);
+    setTaskMemories([]);
   }, [activeTaskId]);
+
+  const refreshTaskMemories = useCallback(async (taskId: string) => {
+    try {
+      const list = await listTaskMemories(taskId);
+      if (activeTaskIdRef.current === taskId) {
+        setTaskMemories(list);
+      }
+    } catch {
+      // Ignore task memory fetch errors so main UI stays responsive.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setTaskMemories([]);
+      return;
+    }
+    void refreshTaskMemories(activeTaskId);
+  }, [activeTaskId, refreshTaskMemories]);
 
   const refreshTaskWorkflowHistory = useCallback(async (taskId: string) => {
     try {
@@ -718,6 +756,17 @@ export function App() {
     document.addEventListener('mousedown', handlePointerDown);
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [showScopePopover]);
+
+  useEffect(() => {
+    if (!showBudgetPopover) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (budgetPopoverRef.current && !budgetPopoverRef.current.contains(e.target as Node)) {
+        setShowBudgetPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [showBudgetPopover]);
 
   // Subscribe to SSE updates, patch state directly from payloads, and coalesce fallback refetches.
   useEffect(() => {
@@ -782,9 +831,24 @@ export function App() {
         typeof candidate.id === 'string' &&
         typeof candidate.project_id === 'string' &&
         candidate.project_id === projectId &&
-        typeof candidate.agent_id === 'string' &&
+        (candidate.agent_id === null || typeof candidate.agent_id === 'string') &&
         typeof candidate.status === 'string' &&
         typeof candidate.started_at === 'string'
+      );
+    };
+
+    const isTaskMemoryForProject = (
+      payload: unknown,
+      projectId: string
+    ): payload is TaskMemory => {
+      if (!payload || typeof payload !== 'object') return false;
+      const candidate = payload as Partial<TaskMemory>;
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.task_id === 'string' &&
+        typeof candidate.key === 'string' &&
+        typeof candidate.content === 'string' &&
+        (candidate.project_id === undefined || candidate.project_id === projectId)
       );
     };
 
@@ -920,6 +984,8 @@ export function App() {
             id?: unknown;
             status?: unknown;
             agent_id?: unknown;
+            actor_type?: unknown;
+            actor_name?: unknown;
             error?: unknown;
             project_id?: unknown;
             task_id?: unknown;
@@ -938,14 +1004,18 @@ export function App() {
             Notification.permission === 'granted' &&
             document.hidden
           ) {
-            const agentName =
-              typeof p.agent_id === 'string'
-                ? agentsRef.current.find((a) => a.id === p.agent_id)?.name ?? 'Agent'
+            const isOrchestrator = p.actor_type === 'orchestrator' || p.agent_id === null;
+            const actorLabel = isOrchestrator
+              ? typeof p.actor_name === 'string' && p.actor_name
+                ? p.actor_name
+                : 'orchestrator'
+              : typeof p.agent_id === 'string'
+                ? `@${agentsRef.current.find((a) => a.id === p.agent_id)?.name ?? 'Agent'}`
                 : 'Agent';
             const bodyText =
               p.status === 'failed'
-                ? `@${agentName}: ${typeof p.error === 'string' && p.error ? p.error : 'Run failed'}`
-                : `@${agentName} finished its run.`;
+                ? `${actorLabel}: ${typeof p.error === 'string' && p.error ? p.error : 'Run failed'}`
+                : `${actorLabel} finished its run.`;
             try {
               const n = new Notification(`Owlery · Run ${p.status}`, { body: bodyText });
               n.onclick = () => {
@@ -1001,6 +1071,13 @@ export function App() {
           }
         }
 
+        if (type === 'project.updated' && ev.payload && typeof ev.payload === 'object') {
+          const incoming = ev.payload as Project;
+          if (typeof incoming.id === 'string' && incoming.id) {
+            setProjects((prev) => upsertById(prev, incoming));
+            return;
+          }
+        }
         if (type.includes('project')) {
           pending.add('projects');
           schedule();
@@ -1059,6 +1136,41 @@ export function App() {
           }
           pending.add('tasks');
           schedule();
+          return;
+        }
+
+        if (type === 'task_memory.updated') {
+          if (isTaskMemoryForProject(ev.payload, pid)) {
+            const incoming = ev.payload;
+            if (activeTaskIdRef.current === incoming.task_id) {
+              setTaskMemories((prev) => {
+                const idx = prev.findIndex((m) => m.id === incoming.id || m.key === incoming.key);
+                if (idx >= 0) {
+                  const next = prev.slice();
+                  next[idx] = incoming;
+                  return next;
+                }
+                return [incoming, ...prev];
+              });
+            }
+          } else if (activeTaskIdRef.current) {
+            void refreshTaskMemories(activeTaskIdRef.current);
+          }
+          return;
+        }
+
+        if (type === 'task_memory.deleted') {
+          if (ev.payload && typeof ev.payload === 'object') {
+            const p = ev.payload as { task_id?: unknown; key?: unknown };
+            if (typeof p.task_id === 'string' && typeof p.key === 'string') {
+              if (activeTaskIdRef.current === p.task_id) {
+                const deletedKey = p.key;
+                setTaskMemories((prev) => prev.filter((m) => m.key !== deletedKey));
+              }
+            } else if (activeTaskIdRef.current) {
+              void refreshTaskMemories(activeTaskIdRef.current);
+            }
+          }
           return;
         }
 
@@ -1241,6 +1353,9 @@ export function App() {
         setSseConnected(connected);
         if (connected && !wasConnected && activeProjectIdRef.current) {
           void refreshActiveProjectData(activeProjectIdRef.current);
+          if (activeTaskIdRef.current) {
+            void refreshTaskMemories(activeTaskIdRef.current);
+          }
         }
       }
     );
@@ -1262,6 +1377,7 @@ export function App() {
     refreshMessages,
     refreshProjects,
     refreshRuns,
+    refreshTaskMemories,
     refreshTaskWorkflowHistory,
   ]);
 
@@ -1403,12 +1519,21 @@ export function App() {
   );
 
   const handleDecideApprovalInline = useCallback(
-    async (approvalId: string, decision: 'approved' | 'rejected', note?: string) => {
+    async (
+      approvalId: string,
+      decision: 'approved' | 'rejected',
+      note?: string,
+      opts?: { new_max_cost_usd?: number; unlimited?: boolean }
+    ) => {
       const pid = activeProjectIdRef.current;
       try {
         const result = await decideApproval(approvalId, {
           decision,
           note: note?.trim() || undefined,
+          ...(opts?.unlimited !== undefined ? { unlimited: opts.unlimited } : {}),
+          ...(opts?.new_max_cost_usd !== undefined
+            ? { new_max_cost_usd: opts.new_max_cost_usd }
+            : {}),
         });
         if (pid && activeProjectIdRef.current === pid) {
           setApprovals((prev) => upsertById(prev, result.approval));
@@ -1419,12 +1544,13 @@ export function App() {
           );
           void refreshAgents(pid);
           void refreshRuns(pid);
+          void refreshTasks(pid);
         }
       } catch (err) {
         reportError(err);
       }
     },
-    [refreshAgents, refreshRuns, reportError]
+    [refreshAgents, refreshRuns, refreshTasks, reportError]
   );
 
   const runningAgentsCount = useMemo(
@@ -1639,7 +1765,7 @@ export function App() {
             await createWorkflow(created.id, {
               name: wfTpl.name,
               description: wfTpl.description,
-              lead_agent: wfTpl.lead_agent,
+              final_orchestrator_review: wfTpl.final_orchestrator_review,
               max_loops: wfTpl.max_loops,
               max_cost_usd: wfTpl.max_cost_usd,
               steps: wfTpl.steps.map((s) => ({ ...s })),
@@ -1680,7 +1806,7 @@ export function App() {
     setTaskAutoStartWorkflow(false);
     setSelectedWorkflowId('');
     setCustomWfSteps([]);
-    setCustomWfLeadAgent('');
+    setCustomWfFinalReview(false);
     setCustomWfMaxLoops('2');
     setCustomWfMaxCost('');
     setCustomWfSaveAsTemplate(false);
@@ -1765,18 +1891,6 @@ export function App() {
     [refreshTaskWorkflowHistory]
   );
 
-  const handleInsertTaskPromptMention = (agentName: string) => {
-    const tag = `@${agentName}`;
-    const escaped = agentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    setTaskInitialPrompt((prev) => {
-      const trimmedEnd = prev.trimEnd();
-      if (!trimmedEnd) return `${tag} `;
-      if (new RegExp(`(^|\\s)@${escaped}\\b`, 'i').test(trimmedEnd)) return prev;
-      return `${tag} ${prev.trimStart()}`;
-    });
-    window.setTimeout(() => taskInitialPromptRef.current?.focus(), 0);
-  };
-
   useEffect(() => {
     if (!showAddProject && !showNewTaskModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1825,7 +1939,7 @@ export function App() {
         : null;
     const saveAsTemplate = customWfSaveAsTemplate;
     const wfName = customWfName.trim() || `${title} workflow`;
-    const wfLeadAgent = customWfLeadAgent.trim() || null;
+    const wfFinalReview = customWfFinalReview;
 
     if (wfMode === 'saved' && !chosenWorkflowId) {
       reportError('Please select a saved workflow or switch to None / Custom.');
@@ -1877,7 +1991,7 @@ export function App() {
         try {
           const wf = await attachTaskWorkflow(created.id, {
             name: wfName,
-            lead_agent: wfLeadAgent,
+            final_orchestrator_review: wfFinalReview,
             max_loops: maxLoops,
             max_cost_usd: maxCostUsd,
             steps: validCustomSteps,
@@ -2033,6 +2147,7 @@ export function App() {
     }
     setShowSessionsPopover(false);
     setShowScopePopover(false);
+    setShowBudgetPopover(false);
     setShowGitChanges(true);
     void loadGitStatus(activeTask.id);
   };
@@ -2044,6 +2159,7 @@ export function App() {
     }
     setShowGitChanges(false);
     setShowScopePopover(false);
+    setShowBudgetPopover(false);
     setShowSessionsPopover(true);
   };
 
@@ -2055,8 +2171,47 @@ export function App() {
     }
     setShowGitChanges(false);
     setShowSessionsPopover(false);
+    setShowBudgetPopover(false);
     setDraftScope(activeTask.scope ?? '');
     setShowScopePopover(true);
+  };
+
+  const handleToggleBudgetPopover = () => {
+    if (!activeTask) return;
+    if (showBudgetPopover) {
+      setShowBudgetPopover(false);
+      return;
+    }
+    setShowGitChanges(false);
+    setShowSessionsPopover(false);
+    setShowScopePopover(false);
+    const currentMax = activeTask.max_cost_usd === undefined ? 20 : activeTask.max_cost_usd;
+    setDraftBudgetUnlimited(currentMax === null);
+    setDraftBudgetMax(currentMax === null ? '20' : String(currentMax));
+    setShowBudgetPopover(true);
+  };
+
+  const handleSaveBudget = async () => {
+    if (!activeTask || activeTask.status === 'done' || savingBudget) return;
+    let nextMaxCost: number | null = null;
+    if (!draftBudgetUnlimited) {
+      const parsed = Number.parseFloat(draftBudgetMax.trim());
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        reportError('Enter a positive USD cost ceiling or enable Unlimited.');
+        return;
+      }
+      nextMaxCost = parsed;
+    }
+    setSavingBudget(true);
+    try {
+      const updated = await updateTask(activeTask.id, { max_cost_usd: nextMaxCost });
+      handleTaskUpdated(updated);
+      setShowBudgetPopover(false);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingBudget(false);
+    }
   };
 
   const handleSaveScope = async () => {
@@ -2175,6 +2330,9 @@ export function App() {
         } else if (showAddProject && !creatingProject) {
           e.preventDefault();
           closeAddProjectModal();
+        } else if (showBudgetPopover && !savingBudget) {
+          e.preventDefault();
+          setShowBudgetPopover(false);
         } else if (showScopePopover && !savingScope) {
           e.preventDefault();
           setShowScopePopover(false);
@@ -2196,6 +2354,8 @@ export function App() {
     creatingTask,
     showAddProject,
     creatingProject,
+    showBudgetPopover,
+    savingBudget,
     showScopePopover,
     savingScope,
     showSessionsPopover,
@@ -2254,7 +2414,12 @@ export function App() {
     setResettingSessionKey(key);
     try {
       await resetTaskSession(taskId, agentId);
-      if (activeTask && activeTask.id === taskId && (activeTask.sessions?.length ?? 0) <= 1) {
+      if (
+        activeTask &&
+        activeTask.id === taskId &&
+        (activeTask.sessions?.length ?? 0) <= 1 &&
+        !activeTask.orchestrator_session_id
+      ) {
         setShowSessionsPopover(false);
       }
       void refreshTasks(activeProject.id);
@@ -2262,6 +2427,20 @@ export function App() {
       reportError(err);
     } finally {
       setResettingSessionKey(null);
+    }
+  };
+
+  const handleResetOrchestratorSession = async (taskId: string) => {
+    if (!activeProject || resettingOrchestratorSession) return;
+    setResettingOrchestratorSession(true);
+    try {
+      const result = await resetOrchestratorSession(taskId);
+      handleTaskUpdated(result.task);
+      void refreshRuns(activeProject.id);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setResettingOrchestratorSession(false);
     }
   };
 
@@ -2373,11 +2552,7 @@ export function App() {
 
   const selectedSavedWorkflowMissingAgents = useMemo(() => {
     if (!selectedSavedWorkflow) return [];
-    return findMissingWorkflowAgents(
-      selectedSavedWorkflow.steps,
-      selectedSavedWorkflow.lead_agent,
-      agents
-    );
+    return findMissingWorkflowAgents(selectedSavedWorkflow.steps, agents);
   }, [selectedSavedWorkflow, agents]);
 
   const customWorkflowValidStepCount = useMemo(
@@ -2643,6 +2818,14 @@ export function App() {
                     <span>Memory</span>
                     <span className="tab-count push-right">{memories.length}</span>
                   </button>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'settings' ? ' active' : ''}`}
+                    onClick={() => setMainMode('settings')}
+                  >
+                    <Settings size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Settings</span>
+                  </button>
                 </div>
               </div>
             </>
@@ -2842,6 +3025,34 @@ export function App() {
                 memories={memories}
                 agents={agents}
                 onRefresh={() => void refreshMemories(activeProject.id)}
+                onError={reportError}
+              />
+            </div>
+          </>
+        ) : mainMode === 'settings' ? (
+          <>
+            <header className="project-header">
+              <div className="project-header-top">
+                <div>
+                  <div className="header-breadcrumb">{activeProject.name}</div>
+                  <div className="project-title-row">
+                    <h1 className="project-title">Settings</h1>
+                    <span className="project-path" title={activeProject.path}>
+                      {activeProject.path}
+                    </span>
+                  </div>
+                  <p className="project-desc">
+                    Configure project details and GitHub issue import settings.
+                  </p>
+                </div>
+              </div>
+            </header>
+            <div className="view-container">
+              <ProjectSettings
+                project={activeProject}
+                onProjectUpdated={(updated) => {
+                  setProjects((prev) => upsertById(prev, updated));
+                }}
                 onError={reportError}
               />
             </div>
@@ -3059,7 +3270,7 @@ export function App() {
                         </div>
                       )}
                     </div>
-                    {activeTaskSessions.length > 0 && (
+                    {(activeTaskSessions.length > 0 || Boolean(activeTask.orchestrator_session_id)) && (
                       <div className="git-changes-wrap" ref={sessionsPopoverRef}>
                         <button
                           type="button"
@@ -3069,7 +3280,10 @@ export function App() {
                           onClick={handleToggleSessionsPopover}
                         >
                           <Radio size={11} />
-                          Sessions ({activeTaskSessions.length})
+                          Sessions (
+                          {activeTaskSessions.length +
+                            (activeTask.orchestrator_session_id ? 1 : 0)}
+                          )
                           <ChevronDown size={11} />
                         </button>
                         {showSessionsPopover && (
@@ -3081,7 +3295,10 @@ export function App() {
                             <div className="git-changes-header">
                               <span className="git-changes-title">
                                 <Radio size={12} />
-                                Attached Sessions ({activeTaskSessions.length})
+                                Attached Sessions (
+                                {activeTaskSessions.length +
+                                  (activeTask.orchestrator_session_id ? 1 : 0)}
+                                )
                               </span>
                               <button
                                 type="button"
@@ -3095,6 +3312,37 @@ export function App() {
                             </div>
                             <div className="git-changes-body">
                               <div className="sessions-popover-list">
+                                {activeTask.orchestrator_session_id && (
+                                  <span
+                                    className="task-session-pill task-session-orchestrator"
+                                    title={activeTask.orchestrator_session_id}
+                                  >
+                                    orchestrator
+                                    <button
+                                      type="button"
+                                      className="task-session-reset"
+                                      title="Reset the Task Orchestrator session on this task"
+                                      aria-label="Reset session for orchestrator"
+                                      disabled={resettingOrchestratorSession}
+                                      onClick={() =>
+                                        void handleResetOrchestratorSession(activeTask.id)
+                                      }
+                                    >
+                                      {resettingOrchestratorSession ? (
+                                        <Loader2
+                                          size={ICON_SIZE.xs}
+                                          strokeWidth={ICON_STROKE}
+                                          className="spin"
+                                        />
+                                      ) : (
+                                        <RotateCcw
+                                          size={ICON_SIZE.xs}
+                                          strokeWidth={ICON_STROKE}
+                                        />
+                                      )}
+                                    </button>
+                                  </span>
+                                )}
                                 {activeTaskSessions.map((session) => {
                                   const agent = agentMap.get(session.agent_id);
                                   const sKey = `${activeTask.id}:${session.agent_id}`;
@@ -3273,14 +3521,157 @@ export function App() {
                         onStartPrReviewWorkflow={handleStartPrReviewWorkflow}
                       />
                     )}
-                    {activeTaskCostUsd > 0 && (
-                      <span
-                        className="task-pill cost"
-                        title="Total spend across runs in this task"
+                    {activeTask.status === 'open' && activeTask.orchestrator_session_id && (
+                      <button
+                        type="button"
+                        className="task-pill task-orch-reset-btn"
+                        title={`Reset Task Orchestrator session (${activeTask.orchestrator_session_id})`}
+                        aria-label="Reset Orchestrator session"
+                        disabled={resettingOrchestratorSession}
+                        onClick={() => void handleResetOrchestratorSession(activeTask.id)}
                       >
-                        ${activeTaskCostUsd.toFixed(2)}
-                      </span>
+                        {resettingOrchestratorSession ? (
+                          <Loader2
+                            size={ICON_SIZE.xs}
+                            strokeWidth={ICON_STROKE}
+                            className="spin"
+                          />
+                        ) : (
+                          <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        Reset Orchestrator
+                      </button>
                     )}
+                    {(() => {
+                      const taskMaxCost =
+                        activeTask.max_cost_usd === undefined ? 20 : activeTask.max_cost_usd;
+                      const isUnlimited = taskMaxCost === null;
+                      const isAtLimit = !isUnlimited && activeTaskCostUsd >= taskMaxCost;
+                      return (
+                        <div className="git-changes-wrap" ref={budgetPopoverRef}>
+                          <button
+                            type="button"
+                            className={`task-pill cost task-budget-btn${showBudgetPopover ? ' active' : ''}${isUnlimited ? ' unlimited' : ''}${isAtLimit ? ' at-limit' : ''}`}
+                            aria-expanded={showBudgetPopover}
+                            title={
+                              isUnlimited
+                                ? 'Task budget is unlimited (click to configure ceiling)'
+                                : `Task spend $${activeTaskCostUsd.toFixed(2)} of $${taskMaxCost.toFixed(2)} ceiling (click to configure)`
+                            }
+                            onClick={handleToggleBudgetPopover}
+                          >
+                            ${activeTaskCostUsd.toFixed(2)} /{' '}
+                            {isUnlimited ? '∞' : `$${taskMaxCost.toFixed(2)}`}
+                          </button>
+                          {showBudgetPopover && (
+                            <div
+                              className="git-changes-popover budget-popover"
+                              role="dialog"
+                              aria-label="Task budget ceiling"
+                            >
+                              <div className="git-changes-header">
+                                <span className="git-changes-title">Task Budget Ceiling</span>
+                                <button
+                                  type="button"
+                                  className="btn-icon"
+                                  title="Close"
+                                  aria-label="Close task budget ceiling"
+                                  disabled={savingBudget}
+                                  onClick={() => setShowBudgetPopover(false)}
+                                >
+                                  <X size={13} />
+                                </button>
+                              </div>
+                              <div className="git-changes-body budget-popover-body">
+                                <div className="budget-popover-stats">
+                                  <span>
+                                    Spent: <strong>${activeTaskCostUsd.toFixed(2)}</strong>
+                                  </span>
+                                  <span>
+                                    Wakes:{' '}
+                                    <strong>
+                                      {activeTask.consecutive_wakes ?? 0} /{' '}
+                                      {activeTask.max_consecutive_wakes ?? 12}
+                                    </strong>
+                                  </span>
+                                </div>
+                                {activeTask.status === 'done' ? (
+                                  <div className="field-hint">
+                                    Ceiling:{' '}
+                                    {isUnlimited ? 'Unlimited' : `$${taskMaxCost.toFixed(2)}`}
+                                  </div>
+                                ) : (
+                                  <>
+                                    <label className="checkbox-row budget-unlimited-toggle">
+                                      <input
+                                        type="checkbox"
+                                        checked={draftBudgetUnlimited}
+                                        disabled={savingBudget}
+                                        onChange={(e) => setDraftBudgetUnlimited(e.target.checked)}
+                                      />
+                                      <span>Unlimited budget</span>
+                                    </label>
+                                    {!draftBudgetUnlimited && (
+                                      <div className="field" style={{ gap: 4 }}>
+                                        <label
+                                          className="field-label"
+                                          htmlFor="task-budget-ceiling-input"
+                                        >
+                                          Max cost (USD)
+                                        </label>
+                                        <input
+                                          id="task-budget-ceiling-input"
+                                          type="number"
+                                          min="0.01"
+                                          step="1"
+                                          className="input input-mono"
+                                          value={draftBudgetMax}
+                                          disabled={savingBudget}
+                                          onChange={(e) => setDraftBudgetMax(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              void handleSaveBudget();
+                                            }
+                                          }}
+                                        />
+                                      </div>
+                                    )}
+                                    <div className="scope-popover-footer">
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost"
+                                        disabled={savingBudget}
+                                        onClick={() => setShowBudgetPopover(false)}
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-primary"
+                                        disabled={savingBudget}
+                                        onClick={() => void handleSaveBudget()}
+                                      >
+                                        {savingBudget ? (
+                                          <Loader2
+                                            size={ICON_SIZE.xs}
+                                            strokeWidth={ICON_STROKE}
+                                            className="spin"
+                                          />
+                                        ) : (
+                                          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                                        )}
+                                        {savingBudget ? 'Saving...' : 'Save'}
+                                      </button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   {activeTask.description && (
                     <p className="project-desc">{activeTask.description}</p>
@@ -3420,6 +3811,15 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  className={`tab-btn${taskTab === 'task-memory' ? ' active' : ''}`}
+                  onClick={() => setTaskTab('task-memory')}
+                >
+                  <BookOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  Task Memory
+                  <span className="tab-count">{taskMemories.length}</span>
+                </button>
+                <button
+                  type="button"
                   className={`tab-btn${taskTab === 'inbox' ? ' active' : ''}`}
                   onClick={() => setTaskTab('inbox')}
                 >
@@ -3482,6 +3882,14 @@ export function App() {
                   onDecideApproval={handleDecideApprovalInline}
                   onOpenRuns={() => setTaskTab('runs')}
                   onRefresh={() => void refreshMessages(activeProject.id)}
+                  onError={reportError}
+                />
+              )}
+              {taskTab === 'task-memory' && (
+                <TaskMemoryPanel
+                  taskId={activeTask.id}
+                  memories={taskMemories}
+                  onRefresh={() => void refreshTaskMemories(activeTask.id)}
                   onError={reportError}
                 />
               )}
@@ -3737,7 +4145,7 @@ export function App() {
                   checked={includeStarterTeam}
                   onChange={(e) => setIncludeStarterTeam(e.target.checked)}
                 />
-                <span>Include starter team (Researcher, Architect, Builder, Reviewer, Lead)</span>
+                <span>Include starter team (Researcher, Architect, Builder, Reviewer)</span>
               </label>
             </div>
             <div className="modal-footer">
@@ -3938,9 +4346,9 @@ export function App() {
                               ))}
                             </div>
                             <div className="field-hint">
-                              {selectedSavedWorkflow.lead_agent
-                                ? `Lead: @${selectedSavedWorkflow.lead_agent}`
-                                : 'No lead agent'}
+                              {selectedSavedWorkflow.final_orchestrator_review
+                                ? 'Final Orchestrator review'
+                                : 'No final review'}
                               {` · Max loops: ${selectedSavedWorkflow.max_loops}`}
                               {selectedSavedWorkflow.max_cost_usd !== null
                                 ? ` · Budget: $${selectedSavedWorkflow.max_cost_usd.toFixed(2)}`
@@ -4031,7 +4439,7 @@ export function App() {
                           >
                             <option value="auto">auto</option>
                             <option value="approval">approval</option>
-                            <option value="lead">lead</option>
+                            <option value="orchestrator">orchestrator</option>
                           </select>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                             <button
@@ -4094,28 +4502,20 @@ export function App() {
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'minmax(140px, 1fr) 110px 120px',
+                        gridTemplateColumns: 'minmax(160px, 1fr) 110px 120px',
                         gap: 8,
+                        alignItems: 'end',
                       }}
                     >
-                      <div className="field" style={{ gap: 4 }}>
-                        <label className="field-label" htmlFor="custom-wf-lead">
-                          Lead agent
-                        </label>
-                        <select
-                          id="custom-wf-lead"
-                          className="select"
-                          value={customWfLeadAgent}
-                          onChange={(e) => setCustomWfLeadAgent(e.target.value)}
-                        >
-                          <option value="">None</option>
-                          {agents.map((a) => (
-                            <option key={a.id} value={a.name}>
-                              @{a.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      <label className="checkbox-row" htmlFor="custom-wf-final-review">
+                        <input
+                          id="custom-wf-final-review"
+                          type="checkbox"
+                          checked={customWfFinalReview}
+                          onChange={(e) => setCustomWfFinalReview(e.target.checked)}
+                        />
+                        <span>Final Orchestrator review</span>
+                      </label>
                       <div className="field" style={{ gap: 4 }}>
                         <label className="field-label" htmlFor="custom-wf-loops">
                           Max loops
@@ -4174,33 +4574,12 @@ export function App() {
                 <label className="field-label" htmlFor="new-task-prompt">
                   Initial prompt <span className="field-hint">(optional)</span>
                 </label>
-                {taskWorkflowMode === 'none' && agents.length > 0 && (
-                  <div className="new-task-agent-chips">
-                    {agents.map((agent) => (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        className="mention-chip-btn"
-                        disabled={agent.status === 'paused'}
-                        title={
-                          agent.status === 'paused'
-                            ? `@${agent.name} is paused`
-                            : `Tag @${agent.name} in initial prompt`
-                        }
-                        onClick={() => handleInsertTaskPromptMention(agent.name)}
-                      >
-                        @{agent.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
                 <textarea
-                  ref={taskInitialPromptRef}
                   id="new-task-prompt"
                   className="textarea new-task-prompt-textarea"
                   placeholder={
                     taskWorkflowMode === 'none'
-                      ? 'e.g. @builder Implement retry backoff with tests...'
+                      ? 'e.g. Implement retry backoff with tests...'
                       : 'Optional kickoff prompt passed directly to the workflow start...'
                   }
                   value={taskInitialPrompt}
@@ -4288,6 +4667,7 @@ export function App() {
         <GitHubImportModal
           projectId={activeProject.id}
           projectName={activeProject.name}
+          githubIssuesRepo={activeProject.github_issues_repo ?? null}
           workflows={workflows}
           agents={agents}
           onClose={() => setShowGitHubImport(false)}
