@@ -933,4 +933,294 @@ describe('server/db.ts', () => {
       assert.equal(tw2.final_orchestrator_review, false)
     })
   })
+
+  it('resetProjectData clears project records safely and isolates other projects', () => {
+    withTempDb((db) => {
+      assert.equal(db.resetProjectData('nonexistent'), null)
+
+      const p1 = db.createProject({ name: 'ResetMe', path: '/tmp/reset-me' })
+      const p2 = db.createProject({ name: 'KeepMe', path: '/tmp/keep-me' })
+
+      const a1 = db.createAgent({
+        project_id: p1.id,
+        name: 'builder',
+        role_prompt: 'Build',
+        status: 'running',
+        bob_session_id: 'bob-agent-1',
+      })
+      const a2 = db.createAgent({
+        project_id: p2.id,
+        name: 'builder',
+        role_prompt: 'Build',
+        status: 'running',
+        bob_session_id: 'bob-agent-2',
+      })
+
+      const wf1 = db.createWorkflow({
+        project_id: p1.id,
+        name: 'Flow 1',
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+      const wf2 = db.createWorkflow({
+        project_id: p2.id,
+        name: 'Flow 2',
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+
+      const t1 = db.createTask({ project_id: p1.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p2.id, title: 'Task 2' })
+
+      db.createTaskWorkflow({
+        project_id: p1.id,
+        task_id: t1.id,
+        workflow_id: wf1.id,
+        name: wf1.name,
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+      db.createTaskWorkflow({
+        project_id: p2.id,
+        task_id: t2.id,
+        workflow_id: wf2.id,
+        name: wf2.name,
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+
+      db.upsertTaskSession(t1.id, a1.id, 'sess-1', 1.2)
+      db.upsertTaskSession(t2.id, a2.id, 'sess-2', 2.3)
+
+      db.upsertTaskMemory({ project_id: p1.id, task_id: t1.id, key: 'k1', content: 'v1' })
+      db.upsertTaskMemory({ project_id: p2.id, task_id: t2.id, key: 'k2', content: 'v2' })
+
+      db.enqueueOrchestratorNotice({ project_id: p1.id, task_id: t1.id, kind: 'user_message', payload: {} })
+      db.enqueueOrchestratorNotice({ project_id: p2.id, task_id: t2.id, kind: 'user_message', payload: {} })
+
+      db.createMessage({ project_id: p1.id, task_id: t1.id, author_type: 'user', author_name: 'you', body: 'hi' })
+      db.createMessage({ project_id: p2.id, task_id: t2.id, author_type: 'user', author_name: 'you', body: 'keep' })
+
+      db.createRun({ project_id: p1.id, task_id: t1.id, agent_id: a1.id, status: 'completed', prompt: 'p' })
+      db.createRun({ project_id: p2.id, task_id: t2.id, agent_id: a2.id, status: 'completed', prompt: 'p' })
+
+      db.createApproval({ project_id: p1.id, task_id: t1.id, agent_id: a1.id, agent_name: 'builder', title: 'A1', brief: 'b1' })
+      db.createApproval({ project_id: p2.id, task_id: t2.id, agent_id: a2.id, agent_name: 'builder', title: 'A2', brief: 'b2' })
+
+      db.createMemory({ project_id: p1.id, key: 'm1', content: 'c1' })
+      db.createMemory({ project_id: p2.id, key: 'm2', content: 'c2' })
+
+      // Default reset keeps project, agents, and workflows while clearing activity and sessions
+      const res1 = db.resetProjectData(p1.id)
+      assert.ok(res1)
+      assert.equal(res1.project.id, p1.id)
+      assert.deepEqual(res1.deleted, {
+        tasks: 1,
+        task_workflows: 1,
+        task_sessions: 1,
+        task_memories: 1,
+        orchestrator_notices: 1,
+        messages: 1,
+        runs: 1,
+        approvals: 1,
+        memories: 1,
+        agents: 0,
+        workflows: 0,
+      })
+
+      assert.ok(db.getProject(p1.id))
+      assert.deepEqual(db.listTasks(p1.id), [])
+      assert.deepEqual(db.listMessages(p1.id), [])
+      assert.deepEqual(db.listRuns(p1.id), [])
+      assert.deepEqual(db.listApprovals(p1.id), [])
+      assert.deepEqual(db.listMemories(p1.id), [])
+      assert.deepEqual(db.listTaskSessions(t1.id), [])
+      assert.deepEqual(db.listTaskMemories(t1.id), [])
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(t1.id), [])
+      assert.equal(db.getTaskWorkflow(t1.id), null)
+
+      const resetAgent = db.getAgent(a1.id)
+      assert.ok(resetAgent)
+      assert.equal(resetAgent.status, 'idle')
+      assert.equal(resetAgent.bob_session_id, null)
+      assert.equal(db.listWorkflows(p1.id).length, 1)
+
+      // p2 is completely untouched
+      assert.equal(db.listTasks(p2.id).length, 1)
+      assert.equal(db.listMessages(p2.id).length, 1)
+      assert.equal(db.listRuns(p2.id).length, 1)
+      assert.equal(db.listApprovals(p2.id).length, 1)
+      assert.equal(db.listMemories(p2.id).length, 1)
+      assert.equal(db.listTaskSessions(t2.id).length, 1)
+      assert.equal(db.listTaskMemories(t2.id).length, 1)
+      assert.equal(db.listUnconsumedOrchestratorNotices(t2.id).length, 1)
+      assert.ok(db.getTaskWorkflow(t2.id))
+      assert.equal(db.getAgent(a2.id).status, 'running')
+      assert.equal(db.getAgent(a2.id).bob_session_id, 'bob-agent-2')
+
+      // Reset with includeAgentsAndWorkflows removes agents and workflows while keeping the project
+      const res2 = db.resetProjectData(p1.id, { includeAgentsAndWorkflows: true })
+      assert.ok(res2)
+      assert.equal(res2.deleted.agents, 1)
+      assert.equal(res2.deleted.workflows, 1)
+      assert.ok(db.getProject(p1.id))
+      assert.deepEqual(db.listAgents(p1.id), [])
+      assert.deepEqual(db.listWorkflows(p1.id), [])
+
+      // p2 agents and workflows remain intact
+      assert.equal(db.listAgents(p2.id).length, 1)
+      assert.equal(db.listWorkflows(p2.id).length, 1)
+    })
+  })
+
+  it('reconcileStaleStateOnStartup atomically cleans up running/queued runs, running agents, and running workflows', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'ReconcileProj', path: '/tmp/reconcile' })
+      const runningAgent = db.createAgent({
+        project_id: p.id,
+        name: 'builder',
+        role_prompt: 'Build',
+        status: 'running',
+      })
+      const pausedAgent = db.createAgent({
+        project_id: p.id,
+        name: 'reviewer',
+        role_prompt: 'Review',
+        status: 'paused',
+      })
+      const task = db.createTask({ project_id: p.id, title: 'In-flight task' })
+
+      const runningRun = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: runningAgent.id,
+        status: 'running',
+        prompt: 'r1',
+      })
+      const queuedRun = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: runningAgent.id,
+        status: 'queued',
+        prompt: 'r2',
+      })
+      const completedRun = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: runningAgent.id,
+        status: 'completed',
+        prompt: 'r3',
+      })
+
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Active Flow',
+        status: 'running',
+        current_step_index: 1,
+        steps: [
+          { agent: 'researcher', gate: 'auto', status: 'completed', attempts: 1 },
+          { agent: 'builder', gate: 'auto', status: 'running', attempts: 1 },
+          { agent: 'reviewer', gate: 'approval', status: 'pending', attempts: 0 },
+        ],
+      })
+
+      const result = db.reconcileStaleStateOnStartup()
+
+      assert.deepEqual(
+        result.runs.map((r) => r.id).sort(),
+        [runningRun.id, queuedRun.id].sort(),
+      )
+      for (const r of result.runs) {
+        assert.equal(r.status, 'failed')
+        assert.match(r.error, /Server restarted/i)
+        assert.ok(r.finished_at)
+        assert.equal(db.getRun(r.id).status, 'failed')
+      }
+      assert.equal(db.getRun(completedRun.id).status, 'completed')
+
+      assert.deepEqual(
+        result.agents.map((a) => a.id),
+        [runningAgent.id],
+      )
+      assert.equal(result.agents[0].status, 'idle')
+      assert.equal(db.getAgent(runningAgent.id).status, 'idle')
+      assert.equal(db.getAgent(pausedAgent.id).status, 'paused')
+
+      assert.deepEqual(
+        result.workflows.map((w) => w.id),
+        [wf.id],
+      )
+      assert.equal(result.workflows[0].status, 'paused')
+      assert.match(result.workflows[0].last_error, /Server restarted/i)
+      assert.equal(result.workflows[0].steps[0].status, 'completed')
+      assert.equal(result.workflows[0].steps[1].status, 'failed')
+      assert.equal(result.workflows[0].steps[2].status, 'pending')
+
+      const persistedWf = db.getTaskWorkflowById(wf.id)
+      assert.equal(persistedWf.status, 'paused')
+      assert.equal(persistedWf.steps[1].status, 'failed')
+    })
+  })
+
+  it('guards decideApproval against double-decide, supports linkApprovalToWorkflowStep, and deleteRunsForTask', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'ApprovalGuardProj', path: '/tmp/ap-guard' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+
+      const ap = db.createApproval({
+        project_id: p.id,
+        task_id: t1.id,
+        agent_id: a.id,
+        agent_name: 'builder',
+        title: 'Needs review',
+        brief: 'Brief',
+      })
+      assert.equal(ap.workflow_step_index, null)
+
+      const linked = db.linkApprovalToWorkflowStep(ap.id, 2)
+      assert.equal(linked.workflow_step_index, 2)
+      assert.equal(db.getApproval(ap.id).workflow_step_index, 2)
+      assert.equal(db.linkApprovalToWorkflowStep('missing-id', 0), null)
+      assert.throws(
+        () => db.linkApprovalToWorkflowStep(ap.id, -1),
+        (err) => err.statusCode === 400,
+      )
+
+      const first = db.decideApproval(ap.id, { status: 'approved', decision_note: 'ok' })
+      assert.equal(first.status, 'approved')
+      assert.equal(first.decision_note, 'ok')
+
+      const second = db.decideApproval(ap.id, { status: 'rejected', decision_note: 'too late' })
+      assert.equal(second, null)
+      assert.equal(db.getApproval(ap.id).status, 'approved')
+      assert.equal(db.getApproval(ap.id).decision_note, 'ok')
+
+      // deleteRunsForTask only removes runs belonging to that task
+      const r1 = db.createRun({
+        project_id: p.id,
+        task_id: t1.id,
+        agent_id: a.id,
+        status: 'completed',
+        prompt: 't1',
+      })
+      const r2 = db.createRun({
+        project_id: p.id,
+        task_id: t2.id,
+        agent_id: a.id,
+        status: 'completed',
+        prompt: 't2',
+      })
+      const rProj = db.createRun({
+        project_id: p.id,
+        task_id: null,
+        agent_id: a.id,
+        status: 'completed',
+        prompt: 'proj',
+      })
+
+      assert.equal(db.deleteRunsForTask(t1.id), 1)
+      assert.equal(db.getRun(r1.id), null)
+      assert.ok(db.getRun(r2.id))
+      assert.ok(db.getRun(rProj.id))
+    })
+  })
 })

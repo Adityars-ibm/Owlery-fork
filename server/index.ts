@@ -282,6 +282,10 @@ export function createApp(options: CreateAppOptions = {}) {
   const emit = (event: SseEvent): void => {
     const payload = `data: ${JSON.stringify(event)}\n\n`
     for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client)
+        continue
+      }
       try {
         client.write(payload)
       } catch {
@@ -344,6 +348,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
   const heartbeat = setInterval(() => {
     for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client)
+        continue
+      }
       try {
         client.write(': keepalive\n\n')
       } catch {
@@ -383,16 +391,22 @@ export function createApp(options: CreateAppOptions = {}) {
       res.setHeader('Cache-Control', 'no-cache, no-transform')
       res.setHeader('Connection', 'keep-alive')
       res.setHeader('X-Accel-Buffering', 'no')
-      res.flushHeaders()
-      res.write('data: {"type":"connected","projectId":null}\n\n')
-
-      sseClients.add(res)
       const cleanup = () => {
         sseClients.delete(res)
       }
       req.on('close', cleanup)
+      req.on('error', cleanup)
       res.on('close', cleanup)
       res.on('error', cleanup)
+      res.flushHeaders()
+      if (!res.writableEnded && !res.destroyed) {
+        sseClients.add(res)
+        try {
+          res.write('data: {"type":"connected","projectId":null}\n\n')
+        } catch {
+          cleanup()
+        }
+      }
       return
     }
 
@@ -527,13 +541,53 @@ export function createApp(options: CreateAppOptions = {}) {
       return
     }
     if (params && method === 'DELETE') {
-      const deleted = db.deleteProject(params.id)
-      if (!deleted) {
+      const existing = db.getProject(params.id)
+      if (!existing) {
         sendError(res, 404, 'Project not found')
         return
       }
-      emit({ type: 'project.deleted', projectId: params.id })
-      sendJson(res, 200, { ok: true, id: params.id })
+      await bus.cancelProjectRuns(existing.id)
+      for (const task of db.listTasks(existing.id)) {
+        if (task.worktree_path) {
+          removeTaskWorktree(existing.path, task.worktree_path)
+        }
+      }
+      db.deleteProject(existing.id)
+      emit({ type: 'project.deleted', projectId: existing.id })
+      sendJson(res, 200, { ok: true, id: existing.id })
+      return
+    }
+
+    params = matchPath(pathname, '/api/projects/:id/reset')
+    if (params && method === 'POST') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const body = await readJsonBody(req)
+      const includeAgentsAndWorkflows = Boolean(body.includeAgentsAndWorkflows)
+      await bus.cancelProjectRuns(project.id)
+      for (const task of db.listTasks(project.id)) {
+        if (task.worktree_path) {
+          removeTaskWorktree(project.path, task.worktree_path)
+        }
+      }
+      const result = db.resetProjectData(project.id, { includeAgentsAndWorkflows })
+      if (!result) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      emit({
+        type: 'project.reset',
+        projectId: project.id,
+        payload: {
+          id: project.id,
+          includeAgentsAndWorkflows,
+          deleted: result.deleted,
+        },
+      })
+      sendJson(res, 200, { ok: true, project: result.project, deleted: result.deleted })
       return
     }
 
@@ -618,6 +672,11 @@ export function createApp(options: CreateAppOptions = {}) {
     params = matchPath(pathname, '/api/tasks/:taskId')
     if (params) {
       if (method === 'PATCH') {
+        const existing = db.getTask(params.taskId)
+        if (!existing) {
+          sendError(res, 404, 'Task not found')
+          return
+        }
         const body = await readJsonBody(req)
         let status: TaskStatus | undefined
         if (body.status !== undefined) {
@@ -627,7 +686,10 @@ export function createApp(options: CreateAppOptions = {}) {
           }
           status = body.status
         }
-        const updated = db.updateTask(params.taskId, {
+        if (status === 'done' && existing.status !== 'done') {
+          await bus.cancelTaskRuns(existing.id)
+        }
+        const updated = db.updateTask(existing.id, {
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
           scope: typeof body.scope === 'string' ? body.scope : undefined,
@@ -665,10 +727,12 @@ export function createApp(options: CreateAppOptions = {}) {
           sendError(res, 404, 'Task not found')
           return
         }
+        await bus.cancelTaskRuns(existing.id)
         const project = db.getProject(existing.project_id)
         if (project && existing.worktree_path) {
           removeTaskWorktree(project.path, existing.worktree_path)
         }
+        db.deleteRunsForTask(existing.id)
         db.deleteTask(existing.id)
         emit({ type: 'task.deleted', projectId: existing.project_id, payload: { id: existing.id } })
         sendJson(res, 200, { ok: true, id: existing.id })
@@ -702,6 +766,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const project = db.getProject(existing.project_id)
       const body = await readJsonBody(req)
+      await bus.cancelTaskRuns(existing.id)
       if (project && existing.worktree_path) {
         removeTaskWorktree(project.path, existing.worktree_path)
       }
@@ -1112,6 +1177,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       if (method === 'DELETE') {
         bus.cancelTaskWorkflow(task.id, { silent: true })
+        await bus.cancelTaskRuns(task.id)
         db.deleteTaskWorkflow(task.id)
         emit({
           type: 'task_workflow.updated',
@@ -1121,6 +1187,22 @@ export function createApp(options: CreateAppOptions = {}) {
         sendJson(res, 200, { ok: true })
         return
       }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflow/cancel')
+    if (params && method === 'POST') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const cancelled = bus.cancelTaskWorkflow(task.id)
+      if (!cancelled) {
+        sendError(res, 404, 'No workflow found for this task')
+        return
+      }
+      sendJson(res, 200, cancelled)
+      return
     }
 
     params = matchPath(pathname, '/api/tasks/:taskId/workflow/start')
@@ -1222,11 +1304,20 @@ export function createApp(options: CreateAppOptions = {}) {
     params = matchPath(pathname, '/api/agents/:agentId')
     if (params) {
       if (method === 'PATCH') {
+        const existing = db.getAgent(params.agentId)
+        if (!existing) {
+          sendError(res, 404, 'Agent not found')
+          return
+        }
         const body = await readJsonBody(req)
         let status: AgentStatus | undefined
         if (body.status !== undefined) {
-          if (body.status !== 'idle' && body.status !== 'running' && body.status !== 'paused') {
-            sendError(res, 400, 'status must be idle, running, or paused')
+          if (body.status === 'running') {
+            sendError(res, 400, 'Agent status cannot be set to running manually')
+            return
+          }
+          if (body.status !== 'idle' && body.status !== 'paused') {
+            sendError(res, 400, 'status must be idle or paused')
             return
           }
           status = body.status
@@ -1242,7 +1333,10 @@ export function createApp(options: CreateAppOptions = {}) {
             return
           }
         }
-        const updated = db.updateAgent(params.agentId, {
+        if (status === 'paused') {
+          await bus.cancelAgentRuns(existing.id)
+        }
+        const updated = db.updateAgent(existing.id, {
           name: typeof body.name === 'string' ? body.name : undefined,
           role_prompt: typeof body.role_prompt === 'string' ? body.role_prompt : undefined,
           subscriptions: parseSubscriptions(body.subscriptions),
@@ -1266,6 +1360,7 @@ export function createApp(options: CreateAppOptions = {}) {
           sendError(res, 404, 'Agent not found')
           return
         }
+        await bus.cancelAgentRuns(existing.id)
         db.deleteAgent(existing.id)
         emit({ type: 'agent.deleted', projectId: existing.project_id, payload: { id: existing.id } })
         sendJson(res, 200, { ok: true, id: existing.id })
@@ -1541,6 +1636,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
     params = matchPath(pathname, '/api/approvals/:approvalId/decide')
     if (params && method === 'POST') {
+      const body = await readJsonBody(req)
       const existing = db.getApproval(params.approvalId)
       if (!existing) {
         sendError(res, 404, 'Approval not found')
@@ -1550,7 +1646,6 @@ export function createApp(options: CreateAppOptions = {}) {
         sendError(res, 409, `Approval is already ${existing.status}`)
         return
       }
-      const body = await readJsonBody(req)
       if (body.decision !== 'approved' && body.decision !== 'rejected') {
         sendError(res, 400, 'decision must be approved or rejected')
         return
@@ -1562,6 +1657,7 @@ export function createApp(options: CreateAppOptions = {}) {
         (existing.kind === 'guardrail_budget' || existing.kind === 'guardrail_wakes') &&
         existing.task_id !== null
 
+      let guardrailBudgetUpdate: number | null | undefined
       if (isGuardrailApproval && existing.task_id && body.decision === 'approved') {
         const task = db.getTask(existing.task_id)
         if (!task || task.status === 'done') {
@@ -1585,45 +1681,67 @@ export function createApp(options: CreateAppOptions = {}) {
               return
             }
           }
-          const updatedTask = db.updateTask(task.id, {
-            max_cost_usd: isUnlimited ? null : newCeiling,
-          })
-          if (updatedTask) {
-            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
-          }
-        } else if (existing.kind === 'guardrail_wakes') {
-          const updatedTask = db.updateTask(task.id, { consecutive_wakes: 0 })
-          if (updatedTask) {
-            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
-          }
+          guardrailBudgetUpdate = isUnlimited ? null : newCeiling
         }
       }
 
+      let workflowIsStale = false
       if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
         const wf = db.getTaskWorkflow(existing.task_id)
+        const task = db.getTask(existing.task_id)
         if (!wf) {
-          sendError(res, 409, 'Workflow no longer exists for this approval')
-          return
-        }
-        if (
+          if (body.decision === 'rejected') {
+            workflowIsStale = true
+          } else {
+            sendError(res, 409, 'Workflow no longer exists for this approval')
+            return
+          }
+        } else if (
           wf.status !== 'waiting_approval' ||
           wf.current_step_index !== existing.workflow_step_index
         ) {
-          sendError(res, 409, 'Approval is stale — workflow has already moved past this step')
-          return
-        }
-        const task = db.getTask(existing.task_id)
-        if (!task || task.status === 'done') {
-          sendError(res, 409, 'Task is already completed or deleted')
-          return
+          if (body.decision === 'rejected') {
+            workflowIsStale = true
+          } else {
+            sendError(res, 409, 'Approval is stale — workflow has already moved past this step')
+            return
+          }
+        } else if (!task || task.status === 'done') {
+          if (body.decision === 'rejected') {
+            workflowIsStale = true
+          } else {
+            sendError(res, 409, 'Task is already completed or deleted')
+            return
+          }
         }
       }
 
       const updated = db.decideApproval(existing.id, {
         status: body.decision,
         decision_note: trimmedNote || null,
-      })!
+      })
+      if (!updated) {
+        const latest = db.getApproval(existing.id)
+        sendError(res, 409, `Approval is already ${latest?.status ?? 'decided'}`)
+        return
+      }
       emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
+
+      if (isGuardrailApproval && existing.task_id && body.decision === 'approved') {
+        if (existing.kind === 'guardrail_budget') {
+          const updatedTask = db.updateTask(existing.task_id, {
+            max_cost_usd: guardrailBudgetUpdate ?? null,
+          })
+          if (updatedTask) {
+            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
+          }
+        } else if (existing.kind === 'guardrail_wakes') {
+          const updatedTask = db.updateTask(existing.task_id, { consecutive_wakes: 0 })
+          if (updatedTask) {
+            emit({ type: 'task.updated', projectId: updatedTask.project_id, payload: enrichTask(updatedTask) })
+          }
+        }
+      }
 
       let message
       if (isGuardrailApproval && existing.task_id) {
@@ -1647,18 +1765,29 @@ export function createApp(options: CreateAppOptions = {}) {
             hop_count: 0,
           })
           emit({ type: 'message.created', projectId: existing.project_id, payload: message })
-          bus.enqueueTaskOrchestratorNotice(
-            existing.task_id,
-            'approval_decided',
-            {
-              approvalId: existing.id,
-              kind: existing.kind,
-              title: existing.title,
-              status: 'approved',
-              decisionNote: trimmedNote || null,
-            },
-            { resetConsecutiveWakes: true },
-          )
+          const wf =
+            existing.kind === 'guardrail_budget' ? db.getTaskWorkflow(existing.task_id) : null
+          const workflowPausedForBudget =
+            wf !== null &&
+            wf.status === 'paused' &&
+            typeof wf.last_error === 'string' &&
+            wf.last_error.toLowerCase().includes('budget')
+          if (workflowPausedForBudget) {
+            bus.resumeTaskWorkflow(existing.task_id)
+          } else {
+            bus.enqueueTaskOrchestratorNotice(
+              existing.task_id,
+              'approval_decided',
+              {
+                approvalId: existing.id,
+                kind: existing.kind,
+                title: existing.title,
+                status: 'approved',
+                decisionNote: trimmedNote || null,
+              },
+              { resetConsecutiveWakes: true },
+            )
+          }
         } else {
           // Rejecting a guardrail keeps dispatch paused without waking Orchestrator
           message = db.createMessage({
@@ -1675,7 +1804,20 @@ export function createApp(options: CreateAppOptions = {}) {
           emit({ type: 'message.created', projectId: existing.project_id, payload: message })
         }
       } else if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
-        if (body.decision === 'approved') {
+        if (workflowIsStale) {
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Dismissed stale approval "${existing.title}".`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+        } else if (body.decision === 'approved') {
           const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
           message = db.createMessage({
             project_id: existing.project_id,
@@ -1892,24 +2034,31 @@ export function createApp(options: CreateAppOptions = {}) {
     })
   })
 
-  const close = async (): Promise<void> => {
-    prWatcher.stop()
-    clearInterval(heartbeat)
-    for (const client of sseClients) {
-      try {
-        client.end()
-      } catch {
-        // Ignore already-closed SSE sockets.
+  let closePromise: Promise<void> | null = null
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise
+    closePromise = (async () => {
+      await bus.shutdown()
+      prWatcher.stop()
+      clearInterval(heartbeat)
+      for (const client of sseClients) {
+        try {
+          client.end()
+        } catch {
+          // Ignore already-closed SSE sockets.
+        }
       }
-    }
-    sseClients.clear()
+      sseClients.clear()
 
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()))
-      })
-    }
-    db.close()
+      if (server.listening) {
+        server.closeAllConnections?.()
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()))
+        })
+      }
+      db.close()
+    })()
+    return closePromise
   }
 
   return {
@@ -1948,9 +2097,17 @@ const isMain =
 if (isMain) {
   startServer()
     .then((app) => {
-      const shutdown = async () => {
-        await app.close()
-        process.exit(0)
+      let shuttingDown = false
+      const shutdown = () => {
+        if (shuttingDown) return
+        shuttingDown = true
+        app
+          .close()
+          .then(() => process.exit(0))
+          .catch((err) => {
+            console.error('[owlery] Shutdown error:', err)
+            process.exit(1)
+          })
       }
       process.on('SIGINT', shutdown)
       process.on('SIGTERM', shutdown)

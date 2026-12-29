@@ -155,4 +155,34 @@ describe('server/worktree.ts', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('removeTaskWorktree fallback removes directory before pruning stale worktree metadata', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-prune-'))
+    const repoDir = path.join(tmpDir, 'repo')
+    const wtRoot = path.join(tmpDir, 'worktrees')
+
+    try {
+      initGitRepo(repoDir, true)
+      const { worktreePath } = createTaskWorktree(
+        repoDir,
+        'prune123-4567',
+        'Fallback Prune Test',
+        wtRoot,
+      )
+      assert.ok(worktreePath && fs.existsSync(worktreePath))
+
+      // Break the worktree's .git link so `git worktree remove --force` fails and triggers fallback
+      fs.rmSync(path.join(worktreePath, '.git'), { force: true })
+
+      removeTaskWorktree(repoDir, worktreePath)
+      assert.equal(fs.existsSync(worktreePath), false)
+
+      const worktreeList = execFileSync('git', ['-C', repoDir, 'worktree', 'list', '--porcelain'], {
+        encoding: 'utf8',
+      })
+      assert.equal(worktreeList.includes(worktreePath), false)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -65,17 +65,20 @@ function parseArgs(argv) {
 
 async function requestJson(url, method = 'GET', payload) {
   let response
+  let text
+  const rawTimeout = Number(process.env.OWLERY_CLI_TIMEOUT_MS)
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 30_000
   try {
     response = await fetch(url, {
       method,
       headers: payload !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
     })
+    text = await response.text()
   } catch (err) {
     fail(`Request failed: ${err instanceof Error ? err.message : String(err)}`)
   }
-
-  const text = await response.text()
   if (!response.ok) {
     let detail = text
     try {

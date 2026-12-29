@@ -1583,4 +1583,375 @@ describe('server/bob.ts', () => {
     assert.equal(await waitPromise, true)
     assert.equal((await runPromise).status, 'cancelled')
   })
+
+  it('spawns detached on non-win32 and uses process-group kill with fallback to child.kill', async () => {
+    let capturedOptions = null
+    let child = null
+    const killCalls = []
+    const origProcessKill = process.kill
+    process.kill = (pid, sig) => {
+      killCalls.push({ pid, sig })
+      if (pid === -424242) {
+        const err = new Error('ESRCH')
+        err.code = 'ESRCH'
+        throw err
+      }
+      return true
+    }
+
+    try {
+      const runner = createBobRunner({
+        spawnFn: (_cmd, _args, options) => {
+          capturedOptions = options
+          child = createFakeChild()
+          child.pid = 424242
+          return child
+        },
+      })
+
+      const p1 = runner.run({
+        runId: 'run-pg-fallback',
+        project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+        agent: {
+          id: 'a',
+          project_id: 'p',
+          name: 'builder',
+          role_prompt: 'Build',
+          subscriptions: [],
+          status: 'running',
+          max_turns: null,
+          max_cost_usd: null,
+          created_at: '',
+        },
+        prompt: 'work',
+        hopCount: 0,
+        apiUrl: 'http://127.0.0.1:8787',
+      })
+
+      assert.equal(capturedOptions.detached, process.platform !== 'win32')
+      runner.cancelRun('run-pg-fallback')
+
+      if (process.platform !== 'win32') {
+        assert.deepEqual(killCalls, [{ pid: -424242, sig: 'SIGTERM' }])
+      }
+      assert.deepEqual(child.signals, ['SIGTERM'])
+      child.emit('close', null, 'SIGTERM')
+      assert.equal((await p1).status, 'cancelled')
+    } finally {
+      process.kill = origProcessKill
+    }
+  })
+
+  it('resolves after exit drain grace timer even if close never fires', async () => {
+    const start = Date.now()
+    const runner = createBobRunner({
+      spawnFn: () => {
+        const child = createFakeChild()
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              status: 'completed',
+              last_message: 'Exited with lingering stdout',
+              stats: { session_costs: 0.01 },
+            }) + '\n',
+          )
+          // Emit exit without closing stdout/stderr or emitting close
+          child.emit('exit', 0, null)
+        })
+        return child
+      },
+    })
+
+    const res = await runner.run({
+      runId: 'run-drain-grace',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'go',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    const elapsed = Date.now() - start
+    assert.equal(res.status, 'completed')
+    assert.equal(res.output, 'Exited with lingering stdout')
+    assert.ok(elapsed >= 900, `expected drain grace delay >= 900ms, got ${elapsed}ms`)
+    assert.deepEqual(runner.getActiveRunIds(), [])
+  })
+
+  it('enforces wall-clock runTimeoutMs without retrying resumed fallback', async () => {
+    let calls = 0
+    let child = null
+    const runner = createBobRunner({
+      runTimeoutMs: 60,
+      idleTimeoutMs: 5000,
+      spawnFn: () => {
+        calls += 1
+        child = createFakeChild()
+        child.kill = (sig = 'SIGTERM') => {
+          child.signals.push(sig)
+          setImmediate(() => child.emit('close', null, sig))
+          return true
+        }
+        return child
+      },
+    })
+
+    const res = await runner.run({
+      runId: 'run-wall-timeout',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'hang',
+      fallbackPrompt: 'hang fresh',
+      resumeSessionId: 'sess-1',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    assert.equal(calls, 1)
+    assert.equal(res.status, 'failed')
+    assert.match(res.error, /wall-clock timeout/i)
+    assert.deepEqual(child.signals, ['SIGTERM'])
+  })
+
+  it('resets idleTimeoutMs on stdout/stderr data and fails when inactive', async () => {
+    let child = null
+    const runner = createBobRunner({
+      runTimeoutMs: 5000,
+      idleTimeoutMs: 80,
+      spawnFn: () => {
+        child = createFakeChild()
+        child.kill = (sig = 'SIGTERM') => {
+          child.signals.push(sig)
+          setImmediate(() => child.emit('close', null, sig))
+          return true
+        }
+        return child
+      },
+    })
+
+    const runPromise = runner.run({
+      runId: 'run-idle-timeout',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'chatty then quiet',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    // Keep alive past 80ms via stdout then stderr heartbeats
+    await new Promise((r) => setTimeout(r, 45))
+    child.stdout.write('tick\n')
+    await new Promise((r) => setTimeout(r, 45))
+    child.stderr.write('tock\n')
+    assert.deepEqual(child.signals, [])
+
+    // Now go silent until idle timeout triggers
+    const res = await runPromise
+    assert.equal(res.status, 'failed')
+    assert.match(res.error, /inactivity/i)
+    assert.deepEqual(child.signals, ['SIGTERM'])
+  })
+
+  it('uses cancelledRunIds tombstone to prevent fallback/reused runId spawns and prioritizes cancel over toolViolation', async () => {
+    let spawnCount = 0
+    let firstChild = null
+    const runner = createBobRunner({
+      spawnFn: () => {
+        spawnCount += 1
+        const c = createFakeChild()
+        if (spawnCount === 1) firstChild = c
+        return c
+      },
+    })
+
+    const orchTask = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'T',
+      description: '',
+      scope: '',
+      status: 'open',
+      branch_name: null,
+      worktree_path: null,
+      pr_url: null,
+      source_url: null,
+      orchestrator_session_id: 'orch-s1',
+      max_cost_usd: 10,
+      max_consecutive_wakes: 5,
+      consecutive_wakes: 0,
+      created_at: '',
+      closed_at: null,
+    }
+    const project = { id: 'p1', name: 'P', path: '/tmp', description: '', created_at: '' }
+
+    const runPromise = runner.runOrchestrator({
+      runId: 'orch-cancel-race',
+      project,
+      task: orchTask,
+      prompt: 'decide',
+      fallbackPrompt: 'decide fresh',
+      resumeSessionId: 'orch-s1',
+    })
+
+    // Trigger both toolViolation AND cancel before close; cancel must win
+    firstChild.stdout.write(JSON.stringify({ type: 'tool_use', tool_name: 'execute_command' }) + '\n')
+    runner.cancelRun('orch-cancel-race')
+    firstChild.stdout.end()
+    firstChild.emit('close', null, 'SIGTERM')
+
+    const res1 = await runPromise
+    assert.equal(res1.status, 'cancelled')
+    assert.equal(spawnCount, 1)
+
+    // Reusing the same cancelled runId must NOT spawn again
+    const res2 = await runner.runOrchestrator({
+      runId: 'orch-cancel-race',
+      project,
+      task: orchTask,
+      prompt: 'decide again',
+    })
+    assert.equal(res2.status, 'cancelled')
+    assert.equal(spawnCount, 1)
+  })
+
+  it('caps lineBuffer on newline-free stdout bursts and still parses subsequent JSON lines', async () => {
+    const activities = []
+    const runner = createBobRunner({
+      spawnFn: () => {
+        const child = createFakeChild()
+        setImmediate(() => {
+          child.stdout.write('x'.repeat(300 * 1024))
+          child.stdout.write('\n')
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_use',
+              tool_name: 'read_file',
+              parameters: { path: '/repo/README.md' },
+            }) + '\n',
+          )
+          child.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              status: 'completed',
+              last_message: 'ok after burst',
+              stats: { session_costs: 0.01 },
+            }) + '\n',
+          )
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+
+    const res = await runner.run({
+      runId: 'run-burst',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'burst',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      onActivity: (a) => activities.push(a),
+    })
+
+    assert.equal(res.status, 'completed')
+    assert.equal(res.output, 'ok after burst')
+    assert.deepEqual(activities, ['Reading README.md'])
+  })
+
+  it('cancelAllRunsAndWait cancels every active run and waits for all to exit', async () => {
+    const children = []
+    const runner = createBobRunner({
+      spawnFn: () => {
+        const child = createFakeChild()
+        children.push(child)
+        return child
+      },
+    })
+
+    const mkInput = (runId) => ({
+      runId,
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'busy',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    const p1 = runner.run(mkInput('all-1'))
+    const p2 = runner.run(mkInput('all-2'))
+    assert.equal(runner.getActiveRunIds().length, 2)
+
+    let done = false
+    const cancelAllPromise = runner.cancelAllRunsAndWait().then(() => {
+      done = true
+    })
+
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(done, false)
+    assert.deepEqual(children[0].signals, ['SIGTERM'])
+    assert.deepEqual(children[1].signals, ['SIGTERM'])
+
+    children[0].emit('close', null, 'SIGTERM')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(done, false)
+
+    children[1].emit('close', null, 'SIGTERM')
+    await cancelAllPromise
+    assert.equal(done, true)
+    assert.equal((await p1).status, 'cancelled')
+    assert.equal((await p2).status, 'cancelled')
+    assert.deepEqual(runner.getActiveRunIds(), [])
+  })
 })

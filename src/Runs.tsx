@@ -18,7 +18,7 @@ interface RunsProps {
   runs: Run[];
   agents: Agent[];
   onRetryRun?: (runId: string) => void | Promise<void>;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onError: (err: unknown) => void;
 }
 
@@ -122,12 +122,19 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
   const handleCancel = async (runId: string) => {
     setCancellingId(runId);
     try {
-      await cancelRun(runId);
-      onRefresh();
+      const updated = await cancelRun(runId);
+      await onRefresh();
+      if (updated.status === 'running' || updated.status === 'queued') {
+        onError(
+          new Error(
+            `Run ${runId.slice(0, 8)} could not be cancelled (status: ${updated.status}).`
+          )
+        );
+      }
     } catch (err) {
       onError(err);
     } finally {
-      setCancellingId(null);
+      setCancellingId((prev) => (prev === runId ? null : prev));
     }
   };
 

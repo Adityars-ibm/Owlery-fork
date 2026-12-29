@@ -629,5 +629,86 @@ describe('server/github.ts', () => {
         db.close()
       }
     })
+
+    it('pollAll catches db listing errors cleanly and honors stopped flag', async () => {
+      let listProjectsCalls = 0
+      const fakeDb = {
+        listProjects: () => {
+          listProjectsCalls += 1
+          throw new Error('database is closed')
+        },
+        listTasks: () => [],
+      }
+
+      const watcher = createPrWatcher({
+        db: fakeDb,
+        emit: () => {},
+        fetchPrStatusFn: async () => makeSnapshot(),
+      })
+
+      await assert.doesNotReject(() => watcher.pollAll())
+      assert.equal(listProjectsCalls, 1)
+
+      watcher.stop()
+      await assert.doesNotReject(() => watcher.pollAll())
+      assert.equal(listProjectsCalls, 1, 'stopped watcher must not iterate db')
+    })
+
+    it('ignores in-flight fetch results if task is closed or watcher is stopped', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task1 = db.createTask({
+        project_id: project.id,
+        title: 'Closed while polling',
+        pr_url: 'https://github.com/acme/owlery/pull/101',
+      })
+      const task2 = db.createTask({
+        project_id: project.id,
+        title: 'Stopped while polling',
+        pr_url: 'https://github.com/acme/owlery/pull/102',
+      })
+
+      let resolveFetch = null
+      const watcher = createPrWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        fetchPrStatusFn: async (_repoPath, prUrl) =>
+          new Promise((resolve) => {
+            resolveFetch = () =>
+              resolve(
+                makeSnapshot({
+                  url: prUrl,
+                  number: prUrl.endsWith('/101') ? 101 : 102,
+                  ciSummary: 'failing',
+                  failedChecks: [
+                    { name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+                  ],
+                }),
+              )
+          }),
+      })
+
+      try {
+        const refresh1 = watcher.refreshTask(task1.id)
+        db.updateTask(task1.id, { status: 'done' })
+        resolveFetch()
+        assert.equal(await refresh1, null)
+        assert.equal(watcher.getCachedStatus(task1.id), null)
+        assert.equal(events.length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, task1.id).length, 0)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+
+        const refresh2 = watcher.refreshTask(task2.id)
+        watcher.stop()
+        resolveFetch()
+        assert.equal(await refresh2, null)
+        assert.equal(watcher.getCachedStatus(task2.id), null)
+        assert.equal(events.length, 0)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
   })
 })

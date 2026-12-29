@@ -17,6 +17,7 @@ import {
   Play,
   Plus,
   SkipForward,
+  Square,
   Trash2,
   Unlink,
   UserCheck,
@@ -28,6 +29,7 @@ import {
 import {
   advanceTaskWorkflow,
   attachTaskWorkflow,
+  cancelTaskWorkflow,
   completeTaskWorkflow,
   detachTaskWorkflow,
   pauseTaskWorkflow,
@@ -286,12 +288,16 @@ export function WorkflowStepper({
 
   const runWorkflowAction = async (
     key: string,
-    fn: () => Promise<TaskWorkflow>
+    fn: () => Promise<TaskWorkflow>,
+    refreshAll = false
   ) => {
     setBusyAction(key);
     try {
       const updated = await fn();
       onWorkflowUpdated(updated);
+      if (refreshAll) {
+        onRefresh();
+      }
     } catch (err) {
       onError(err);
     } finally {
@@ -574,6 +580,29 @@ export function WorkflowStepper({
 
             <div className="wf-stepper-actions">
               {renderPrimaryAction()}
+              {!isViewingPastRun &&
+                !isDone &&
+                (workflow.status === 'running' ||
+                  workflow.status === 'waiting_approval' ||
+                  workflow.status === 'waiting_orchestrator' ||
+                  workflow.status === 'paused') && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger wf-strip-action-btn"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void runWorkflowAction('cancel', () => cancelTaskWorkflow(task.id), true)
+                    }
+                    title="Cancel this workflow and any active runs"
+                  >
+                    {busyAction === 'cancel' ? (
+                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                    ) : (
+                      <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    )}
+                    Cancel
+                  </button>
+                )}
               {!isViewingPastRun && isTerminalWorkflow && !isDone && !canShowAttachPanel && onOpenAttachPanel && (
                 <button
                   type="button"

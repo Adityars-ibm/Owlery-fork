@@ -1558,4 +1558,326 @@ describe('Owlery HTTP E2E flow', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('POST /api/projects/:id/reset clears project SQLite data, emits project.reset, and isolates other projects', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-reset-e2e-'))
+    const dbPath = path.join(dir, 'test.sqlite')
+    const app = createApp({ dbPath, port: 0, enablePrWatcher: false })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+    const sseAbort = new AbortController()
+    const sseEvents = []
+
+    try {
+      const sseRes = await fetch(`${baseUrl}/api/events`, { signal: sseAbort.signal })
+      const reader = sseRes.body.getReader()
+      const ssePump = (async () => {
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const parts = buf.split('\n\n')
+          buf = parts.pop() || ''
+          for (const part of parts) {
+            const line = part.split('\n').find((l) => l.startsWith('data: '))
+            if (line) {
+              try {
+                sseEvents.push(JSON.parse(line.slice(6)))
+              } catch {
+                // Ignore malformed chunks.
+              }
+            }
+          }
+        }
+      })().catch(() => {})
+
+      const missingRes = await requestJson(baseUrl, 'POST', '/api/projects/nonexistent/reset', {})
+      assert.equal(missingRes.status, 404)
+
+      const p1 = (await requestJson(baseUrl, 'POST', '/api/projects', { name: 'P1', path: dir })).json
+      const p2 = (await requestJson(baseUrl, 'POST', '/api/projects', { name: 'P2', path: dir })).json
+
+      const a1 = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${p1.id}/agents`, {
+          name: 'builder',
+          role_prompt: 'Build',
+        })
+      ).json
+      app.db.updateAgent(a1.id, { bob_session_id: 'bob-old-session', status: 'running' })
+
+      await requestJson(baseUrl, 'POST', `/api/projects/${p1.id}/workflows`, {
+        name: 'Default Flow',
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+
+      const t1 = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${p1.id}/tasks`, {
+          title: 'Task 1',
+          createWorktree: false,
+        })
+      ).json
+      const t2 = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${p2.id}/tasks`, {
+          title: 'Task 2',
+          createWorktree: false,
+        })
+      ).json
+
+      app.db.createMessage({ project_id: p1.id, task_id: t1.id, author_type: 'user', author_name: 'you', body: 'hi' })
+      app.db.createRun({ project_id: p1.id, task_id: t1.id, agent_id: a1.id, status: 'completed', prompt: 'run' })
+      app.db.createApproval({ project_id: p1.id, task_id: t1.id, agent_id: a1.id, agent_name: 'builder', title: 'Ap', brief: 'b' })
+      app.db.createMemory({ project_id: p1.id, key: 'note', content: 'old' })
+
+      app.db.createMessage({ project_id: p2.id, task_id: t2.id, author_type: 'user', author_name: 'you', body: 'keep' })
+      app.db.createMemory({ project_id: p2.id, key: 'keep', content: 'stay' })
+
+      const resetRes = await requestJson(baseUrl, 'POST', `/api/projects/${p1.id}/reset`, {})
+      assert.equal(resetRes.status, 200)
+      assert.equal(resetRes.json.ok, true)
+      assert.equal(resetRes.json.deleted.tasks, 1)
+      assert.equal(resetRes.json.deleted.messages, 1)
+      assert.equal(resetRes.json.deleted.runs, 1)
+      assert.equal(resetRes.json.deleted.approvals, 1)
+      assert.equal(resetRes.json.deleted.memories, 1)
+      assert.equal(resetRes.json.deleted.agents, 0)
+      assert.equal(resetRes.json.deleted.workflows, 0)
+
+      await new Promise((r) => setTimeout(r, 30))
+      assert.ok(sseEvents.some((e) => e.type === 'project.reset' && e.projectId === p1.id))
+
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/tasks`)).json, [])
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/messages`)).json, [])
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/runs`)).json, [])
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/approvals`)).json, [])
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/memories`)).json, [])
+
+      const p1Agents = (await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/agents`)).json
+      assert.equal(p1Agents.length, 1)
+      assert.equal(p1Agents[0].bob_session_id, null)
+      assert.equal(p1Agents[0].status, 'idle')
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/workflows`)).json.length, 1)
+
+      // p2 untouched
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/projects/${p2.id}/tasks`)).json.length, 1)
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/projects/${p2.id}/messages`)).json.length, 1)
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/projects/${p2.id}/memories`)).json.length, 1)
+
+      // Full reset including agents and workflows
+      const fullResetRes = await requestJson(baseUrl, 'POST', `/api/projects/${p1.id}/reset`, {
+        includeAgentsAndWorkflows: true,
+      })
+      assert.equal(fullResetRes.status, 200)
+      assert.equal(fullResetRes.json.deleted.agents, 1)
+      assert.equal(fullResetRes.json.deleted.workflows, 1)
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/agents`)).json, [])
+      assert.deepEqual((await requestJson(baseUrl, 'GET', `/api/projects/${p1.id}/workflows`)).json, [])
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/projects/${p2.id}/tasks`)).json.length, 1)
+
+      sseAbort.abort()
+      await ssePump
+    } finally {
+      sseAbort.abort()
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects manual agent running status, cancels workflows, avoids orphaned task runs on delete, dismisses stale workflow approvals on reject, and resumes budget-paused workflows', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-hardening-e2e-'))
+    const dbPath = path.join(dir, 'hardening.sqlite')
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+      spawnFn: () =>
+        makeFakeChild({
+          type: 'result',
+          status: 'completed',
+          last_message: 'Step finished',
+          stats: { session_costs: 0.05 },
+        }),
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const project = (
+        await requestJson(baseUrl, 'POST', '/api/projects', { name: 'Harden', path: dir })
+      ).json
+      const agent = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/agents`, {
+          name: 'builder',
+          role_prompt: 'Build.',
+        })
+      ).json
+
+      // 1. Reject manual PATCH status: 'running', allow Force Idle ('idle') and 'paused'
+      const manualRunning = await requestJson(baseUrl, 'PATCH', `/api/agents/${agent.id}`, {
+        status: 'running',
+      })
+      assert.equal(manualRunning.status, 400)
+      assert.match(manualRunning.json.error, /cannot be set to running/i)
+
+      app.db.updateAgent(agent.id, { status: 'running' })
+      const forceIdle = await requestJson(baseUrl, 'PATCH', `/api/agents/${agent.id}`, {
+        status: 'idle',
+      })
+      assert.equal(forceIdle.status, 200)
+      assert.equal(forceIdle.json.status, 'idle')
+
+      // 2. POST /api/tasks/:taskId/workflow/cancel returns 404 when missing, 200 when active
+      const missingTaskCancel = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/tasks/missing-task/workflow/cancel',
+      )
+      assert.equal(missingTaskCancel.status, 404)
+
+      const task1 = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+          title: 'Cancel flow task',
+          createWorktree: false,
+        })
+      ).json
+      const missingWfCancel = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/tasks/${task1.id}/workflow/cancel`,
+      )
+      assert.equal(missingWfCancel.status, 404)
+
+      const wf1 = (
+        await requestJson(baseUrl, 'POST', `/api/tasks/${task1.id}/workflow`, {
+          name: 'Cancellable Flow',
+          steps: [{ agent: 'builder', gate: 'approval' }],
+        })
+      ).json
+      assert.equal(wf1.status, 'idle')
+
+      const cancelRes = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/tasks/${task1.id}/workflow/cancel`,
+      )
+      assert.equal(cancelRes.status, 200)
+      assert.equal(cancelRes.json.status, 'cancelled')
+
+      // 3. Stale workflow approval: approving returns 409, rejecting dismisses cleanly (200)
+      const staleAp = app.db.createApproval({
+        project_id: project.id,
+        task_id: task1.id,
+        agent_id: agent.id,
+        agent_name: 'builder',
+        title: 'Stale gate',
+        brief: 'Already cancelled',
+        workflow_step_index: 0,
+      })
+      const approveStale = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/approvals/${staleAp.id}/decide`,
+        { decision: 'approved' },
+      )
+      assert.equal(approveStale.status, 409)
+
+      const rejectStale = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/approvals/${staleAp.id}/decide`,
+        { decision: 'rejected', note: 'Dismissing stale' },
+      )
+      assert.equal(rejectStale.status, 200)
+      assert.equal(rejectStale.json.approval.status, 'rejected')
+      assert.match(rejectStale.json.message.body, /Dismissed stale approval/i)
+
+      // 4. DELETE /api/tasks/:taskId deletes task runs so they do not leak into Project Room
+      app.db.createRun({
+        project_id: project.id,
+        task_id: task1.id,
+        agent_id: agent.id,
+        status: 'completed',
+        prompt: 'task-scoped run',
+      })
+      const projRun = app.db.createRun({
+        project_id: project.id,
+        task_id: null,
+        agent_id: agent.id,
+        status: 'completed',
+        prompt: 'project-scoped run',
+      })
+      const delTaskRes = await requestJson(baseUrl, 'DELETE', `/api/tasks/${task1.id}`)
+      assert.equal(delTaskRes.status, 200)
+
+      const projRuns = (
+        await requestJson(baseUrl, 'GET', `/api/projects/${project.id}/runs?taskId=none`)
+      ).json
+      assert.deepEqual(
+        projRuns.map((r) => r.id),
+        [projRun.id],
+      )
+
+      // 5. Approving guardrail_budget on a task whose workflow paused due to budget cap resumes it
+      const task2 = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+          title: 'Budget paused wf task',
+          max_cost_usd: 0.1,
+          createWorktree: false,
+        })
+      ).json
+      app.db.createRun({
+        project_id: project.id,
+        task_id: task2.id,
+        agent_id: agent.id,
+        status: 'completed',
+        prompt: 'expensive run',
+        cost_usd: 0.25,
+      })
+      const pausedWf = app.db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task2.id,
+        name: 'Budget Paused Flow',
+        status: 'paused',
+        current_step_index: 0,
+        last_error: 'Paused: reached budget cap ($0.25 / $0.10)',
+        steps: [{ agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 }],
+      })
+      const budgetAp = app.db.createApproval({
+        project_id: project.id,
+        task_id: task2.id,
+        agent_id: null,
+        agent_name: 'orchestrator',
+        kind: 'guardrail_budget',
+        title: 'Task budget ceiling reached',
+        brief: 'Raise cap to resume workflow',
+      })
+
+      const approveBudget = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/approvals/${budgetAp.id}/decide`,
+        { decision: 'approved', new_max_cost_usd: 2.0 },
+      )
+      assert.equal(approveBudget.status, 200)
+      await app.bus.waitForIdle()
+
+      const updatedTask2 = app.db.getTask(task2.id)
+      assert.equal(updatedTask2.max_cost_usd, 2.0)
+      const resumedWf = app.db.getTaskWorkflowById(pausedWf.id)
+      assert.equal(resumedWf.status, 'completed')
+
+      // 6. app.close() is re-entrancy safe
+      await Promise.all([app.close(), app.close()])
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

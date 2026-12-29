@@ -7,7 +7,12 @@ import { fileURLToPath } from 'node:url'
 import type { Agent, Memory, Message, OrchestratorNotice, Project, Task, TaskMemory } from './db.ts'
 
 const MAX_BUFFER_BYTES = 5 * 1024 * 1024
+const MAX_LINE_BUFFER_BYTES = 256 * 1024
 const SIGKILL_DELAY_MS = 3000
+const EXIT_DRAIN_GRACE_MS = 1000
+const DEFAULT_RUN_TIMEOUT_MS = 30 * 60 * 1000
+const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000
+const MAX_TOMBSTONES = 1000
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url))
 const OWLERY_CLI_PATH = path.join(SERVER_DIR, 'owlery-cli.mjs')
@@ -168,6 +173,8 @@ export type SpawnFn = (
 export interface BobRunnerOptions {
   spawnFn?: SpawnFn
   bobBin?: string
+  runTimeoutMs?: number
+  idleTimeoutMs?: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -966,13 +973,65 @@ function ensureShimDir(): string {
   fs.mkdirSync(shimDir, { recursive: true })
   const shimPath = path.join(shimDir, 'owlery')
   const script = `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(OWLERY_CLI_PATH)} "$@"\n`
-  fs.writeFileSync(shimPath, script, { encoding: 'utf8', mode: 0o755 })
   try {
-    fs.chmodSync(shimPath, 0o755)
+    if (fs.readFileSync(shimPath, 'utf8') === script) {
+      return shimDir
+    }
   } catch {
-    // Ignore chmod failures on filesystems that don't support POSIX modes.
+    // Missing or unreadable shim; write atomically below.
+  }
+  const tmpPath = path.join(
+    shimDir,
+    `.owlery.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`,
+  )
+  try {
+    fs.writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o755 })
+    try {
+      fs.chmodSync(tmpPath, 0o755)
+    } catch {
+      // Ignore chmod failures on filesystems that don't support POSIX modes.
+    }
+    fs.renameSync(tmpPath, shimPath)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath)
+    } catch {
+      // Ignore cleanup failures.
+    }
+    throw err
   }
   return shimDir
+}
+
+function resolveTimeoutMs(override: number | undefined, envVar: string, fallback: number): number {
+  if (override !== undefined && Number.isFinite(override) && override > 0) {
+    return override
+  }
+  const raw = process.env[envVar]
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+  return fallback
+}
+
+function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch {
+      // Fall back to direct child.kill if process group kill fails.
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Process may have already exited.
+  }
 }
 
 function isRawToolOutputOnly(trimmed: string): boolean {
@@ -1000,6 +1059,7 @@ interface ActiveProcess {
   child: ChildProcess
   cancelled: boolean
   toolViolation: boolean
+  timeoutError: string | null
   killTimer: NodeJS.Timeout | null
   exitPromise: Promise<void>
 }
@@ -1007,7 +1067,30 @@ interface ActiveProcess {
 export function createBobRunner(options: BobRunnerOptions = {}) {
   const spawnImpl: SpawnFn = options.spawnFn ?? spawn
   const bobBin = options.bobBin || process.env.OWLERY_BOB_BIN || 'bob'
+  const runTimeoutMs = resolveTimeoutMs(
+    options.runTimeoutMs,
+    'OWLERY_RUN_TIMEOUT_MS',
+    DEFAULT_RUN_TIMEOUT_MS,
+  )
+  const idleTimeoutMs = resolveTimeoutMs(
+    options.idleTimeoutMs,
+    'OWLERY_RUN_IDLE_TIMEOUT_MS',
+    DEFAULT_IDLE_TIMEOUT_MS,
+  )
   const active = new Map<string, ActiveProcess>()
+  const cancelledRunIds = new Set<string>()
+
+  function markRunCancelled(runId: string): void {
+    if (cancelledRunIds.has(runId)) {
+      cancelledRunIds.delete(runId)
+    }
+    cancelledRunIds.add(runId)
+    while (cancelledRunIds.size > MAX_TOMBSTONES) {
+      const oldest = cancelledRunIds.values().next().value
+      if (oldest === undefined) break
+      cancelledRunIds.delete(oldest)
+    }
+  }
 
   function buildArgs(opts: {
     workspacePath: string
@@ -1057,6 +1140,17 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     onActivity?: (activity: string) => void
     onDelta?: (text: string) => void
   }): Promise<RunAgentResult> {
+    if (cancelledRunIds.has(opts.runId)) {
+      return Promise.resolve({
+        status: 'cancelled',
+        output: '',
+        error: null,
+        costUsd: 0,
+        sessionCostUsd: opts.resumeSessionId ? opts.resumeCumulativeCostUsd : 0,
+        sessionId: opts.resumeSessionId,
+      })
+    }
+
     return new Promise<RunAgentResult>((resolve) => {
       let stdout = ''
       let stderr = ''
@@ -1065,6 +1159,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       let writingNotified = false
       let streamText = ''
       let settled = false
+      let finalized = false
+      let runTimer: NodeJS.Timeout | null = null
+      let idleTimer: NodeJS.Timeout | null = null
+      let drainTimer: NodeJS.Timeout | null = null
       let resolveExit: () => void = () => {}
       const exitPromise = new Promise<void>((r) => {
         resolveExit = r
@@ -1089,14 +1187,30 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         }
       }
 
+      let entry: ActiveProcess | null = null
+
       const finish = (result: RunAgentResult) => {
         if (settled) return
         settled = true
-        const entry = active.get(opts.runId)
-        if (entry?.killTimer) {
-          clearTimeout(entry.killTimer)
+        if (runTimer) {
+          clearTimeout(runTimer)
+          runTimer = null
         }
-        active.delete(opts.runId)
+        if (idleTimer) {
+          clearTimeout(idleTimer)
+          idleTimer = null
+        }
+        if (drainTimer) {
+          clearTimeout(drainTimer)
+          drainTimer = null
+        }
+        if (entry && active.get(opts.runId) === entry) {
+          if (entry.killTimer) {
+            clearTimeout(entry.killTimer)
+            entry.killTimer = null
+          }
+          active.delete(opts.runId)
+        }
         resolveExit()
         resolve(result)
       }
@@ -1107,6 +1221,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
           cwd: opts.workspacePath,
           env: opts.env,
           stdio: ['ignore', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
         })
       } catch (err) {
         finish({
@@ -1120,33 +1235,55 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         return
       }
 
-      const entry: ActiveProcess = {
+      entry = {
         child,
         cancelled: false,
         toolViolation: false,
+        timeoutError: null,
         killTimer: null,
         exitPromise,
       }
       active.set(opts.runId, entry)
 
-      const killForToolViolation = (toolName: string) => {
-        if (entry.toolViolation) return
-        entry.toolViolation = true
-        try {
-          entry.child.kill('SIGTERM')
-        } catch {
-          // Ignore.
-        }
-        if (!entry.killTimer) {
-          entry.killTimer = setTimeout(() => {
-            try {
-              entry.child.kill('SIGKILL')
-            } catch {
-              // Ignore.
-            }
+      const activeEntry = entry
+
+      const scheduleForceKill = () => {
+        if (!activeEntry.killTimer) {
+          activeEntry.killTimer = setTimeout(() => {
+            killProcessGroup(activeEntry.child, 'SIGKILL')
           }, SIGKILL_DELAY_MS)
-          entry.killTimer.unref()
+          activeEntry.killTimer.unref()
         }
+      }
+
+      const triggerTimeout = (message: string) => {
+        if (settled || finalized || activeEntry.cancelled || activeEntry.timeoutError) return
+        activeEntry.timeoutError = message
+        emitActivity(message)
+        killProcessGroup(activeEntry.child, 'SIGTERM')
+        scheduleForceKill()
+      }
+
+      const resetIdleTimer = () => {
+        if (settled || finalized) return
+        if (idleTimer) {
+          clearTimeout(idleTimer)
+        }
+        idleTimer = setTimeout(() => {
+          triggerTimeout(`Bob run timed out after ${idleTimeoutMs}ms of inactivity`)
+        }, idleTimeoutMs)
+      }
+
+      runTimer = setTimeout(() => {
+        triggerTimeout(`Bob run exceeded wall-clock timeout of ${runTimeoutMs}ms`)
+      }, runTimeoutMs)
+      resetIdleTimer()
+
+      const killForToolViolation = (toolName: string) => {
+        if (activeEntry.cancelled || activeEntry.toolViolation) return
+        activeEntry.toolViolation = true
+        killProcessGroup(activeEntry.child, 'SIGTERM')
+        scheduleForceKill()
         emitActivity(`Blocked forbidden tool: ${toolName}`)
       }
 
@@ -1185,23 +1322,28 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       }
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
+        resetIdleTimer()
         const text = chunk.toString()
         stdout = appendCapped(stdout, text, true)
         if (opts.onActivity || opts.onDelta || opts.forbidToolUse) {
           lineBuffer += text
           const lines = lineBuffer.split(/\r?\n/)
           lineBuffer = lines.pop() ?? ''
+          if (lineBuffer.length > MAX_LINE_BUFFER_BYTES) {
+            lineBuffer = ''
+          }
           for (const line of lines) {
             processStreamLine(line)
           }
         }
       })
       child.stderr?.on('data', (chunk: Buffer | string) => {
+        resetIdleTimer()
         stderr = appendCapped(stderr, chunk, false)
       })
 
       child.once('error', (err) => {
-        if (entry.cancelled) {
+        if (activeEntry.cancelled) {
           finish({
             status: 'cancelled',
             output: '',
@@ -1215,14 +1357,20 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         finish({
           status: 'failed',
           output: '',
-          error: err instanceof Error ? err.message : String(err),
+          error: activeEntry.timeoutError || (err instanceof Error ? err.message : String(err)),
           costUsd: 0,
           sessionCostUsd: opts.resumeSessionId ? opts.resumeCumulativeCostUsd : 0,
           sessionId: null,
         })
       })
 
-      child.once('close', (code, signal) => {
+      const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (finalized || settled) return
+        finalized = true
+        if (drainTimer) {
+          clearTimeout(drainTimer)
+          drainTimer = null
+        }
         if (lineBuffer.trim()) {
           processStreamLine(lineBuffer)
           lineBuffer = ''
@@ -1239,7 +1387,19 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
               : parsed.costUsd
             : 0
 
-        if (entry.toolViolation) {
+        if (activeEntry.cancelled) {
+          finish({
+            status: 'cancelled',
+            output: '',
+            error: null,
+            costUsd: incrementalCost,
+            sessionCostUsd: rawSessionCost,
+            sessionId: opts.resumeSessionId,
+          })
+          return
+        }
+
+        if (activeEntry.toolViolation) {
           finish({
             status: 'failed',
             output: '',
@@ -1251,14 +1411,14 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
           return
         }
 
-        if (entry.cancelled) {
+        if (activeEntry.timeoutError) {
           finish({
-            status: 'cancelled',
+            status: 'failed',
             output: '',
-            error: null,
+            error: activeEntry.timeoutError,
             costUsd: incrementalCost,
             sessionCostUsd: rawSessionCost,
-            sessionId: opts.resumeSessionId,
+            sessionId: null,
           })
           return
         }
@@ -1357,6 +1517,21 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
           sessionCostUsd: opts.resumeSessionId ? opts.resumeCumulativeCostUsd : 0,
           sessionId: null,
         })
+      }
+
+      child.once('exit', (code, signal) => {
+        if (finalized || settled) return
+        if (!drainTimer) {
+          drainTimer = setTimeout(() => {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            finalize(code, signal)
+          }, EXIT_DRAIN_GRACE_MS)
+        }
+      })
+
+      child.once('close', (code, signal) => {
+        finalize(code, signal)
       })
     })
   }
@@ -1435,7 +1610,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       onActivity: input.onActivity,
     })
 
-    if (resumeSessionId && firstResult.status === 'failed') {
+    if (resumeSessionId && firstResult.status === 'failed' && !cancelledRunIds.has(input.runId)) {
+      if (firstResult.error && /timed out|wall-clock timeout/i.test(firstResult.error)) {
+        return firstResult
+      }
       try {
         input.onActivity?.('Resumed orchestrator failed — retrying fresh…')
       } catch {
@@ -1498,7 +1676,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
 
     const resumeSessionId = input.resumeSessionId?.trim() || null
     const firstResult = await runOnce(input, input.prompt, resumeSessionId, env)
-    if (resumeSessionId && firstResult.status === 'failed') {
+    if (resumeSessionId && firstResult.status === 'failed' && !cancelledRunIds.has(input.runId)) {
+      if (firstResult.error && /timed out|wall-clock timeout/i.test(firstResult.error)) {
+        return firstResult
+      }
       try {
         input.onActivity?.('Resumed session failed — retrying fresh…')
       } catch {
@@ -1519,19 +1700,12 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
   function cancelRun(runId: string): boolean {
     const entry = active.get(runId)
     if (!entry) return false
+    markRunCancelled(runId)
     entry.cancelled = true
-    try {
-      entry.child.kill('SIGTERM')
-    } catch {
-      // Process may have already exited.
-    }
+    killProcessGroup(entry.child, 'SIGTERM')
     if (!entry.killTimer) {
       entry.killTimer = setTimeout(() => {
-        try {
-          entry.child.kill('SIGKILL')
-        } catch {
-          // Process may have already exited.
-        }
+        killProcessGroup(entry.child, 'SIGKILL')
       }, SIGKILL_DELAY_MS)
       entry.killTimer.unref()
     }
@@ -1547,11 +1721,22 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     return true
   }
 
+  async function cancelAllRunsAndWait(): Promise<void> {
+    const entries = Array.from(active.entries())
+    if (entries.length === 0) return
+    const exitPromises = entries.map(([, entry]) => entry.exitPromise)
+    for (const [runId] of entries) {
+      cancelRun(runId)
+    }
+    await Promise.all(exitPromises)
+  }
+
   return {
     run,
     runOrchestrator,
     cancelRun,
     cancelRunAndWait,
+    cancelAllRunsAndWait,
     getActiveRunIds: () => Array.from(active.keys()),
   }
 }

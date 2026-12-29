@@ -416,6 +416,10 @@ export function App() {
   const taskTitleInputRef = useRef<HTMLInputElement | null>(null);
   const finderQueryDirtyRef = useRef(false);
   const prevSseConnectedRef = useRef(false);
+  const hasSseConnectedOnceRef = useRef(false);
+  const hasSeenSseConnectedFrameRef = useRef(false);
+  const lastSseResyncAtRef = useRef(0);
+  const sseReconnectRef = useRef<(() => void) | null>(null);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeTaskIdRef = useRef<string | null>(activeTaskId);
@@ -554,6 +558,45 @@ export function App() {
         const list = await listRuns(projectId);
         if (activeProjectIdRef.current === projectId) {
           setRuns(list);
+          const runningIds = new Set(
+            list.filter((r) => r.status === 'running').map((r) => r.id)
+          );
+          setRunActivityByRunId((prev) => {
+            let changed = false;
+            const next: Record<string, string> = {};
+            for (const [id, val] of Object.entries(prev)) {
+              if (runningIds.has(id)) {
+                next[id] = val;
+              } else {
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setActivityLogByRunId((prev) => {
+            let changed = false;
+            const next: Record<string, string[]> = {};
+            for (const [id, val] of Object.entries(prev)) {
+              if (runningIds.has(id)) {
+                next[id] = val;
+              } else {
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setStreamingTextByRunId((prev) => {
+            let changed = false;
+            const next: Record<string, string> = {};
+            for (const [id, val] of Object.entries(prev)) {
+              if (runningIds.has(id)) {
+                next[id] = val;
+              } else {
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
       } catch (err) {
         reportError(err);
@@ -933,7 +976,28 @@ export function App() {
       });
     };
 
-    const unsubscribe = subscribeEvents(
+    const resyncOnReconnect = () => {
+      const now = Date.now();
+      if (now - lastSseResyncAtRef.current < 250) {
+        return;
+      }
+      lastSseResyncAtRef.current = now;
+      void refreshHealth();
+      const pid = activeProjectIdRef.current;
+      if (!pid) {
+        void refreshProjects();
+        return;
+      }
+      // refreshActiveProjectData calls refreshRuns which prunes stale streaming/activity maps.
+      void refreshActiveProjectData(pid);
+      const tid = activeTaskIdRef.current;
+      if (tid) {
+        void refreshTaskMemories(tid);
+        void refreshTaskWorkflowHistory(tid);
+      }
+    };
+
+    const subscription = subscribeEvents(
       (ev: SseEvent) => {
         const type = ev.type.toLowerCase();
         const pid = activeProjectIdRef.current;
@@ -995,6 +1059,14 @@ export function App() {
             (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled')
           ) {
             clearRunStreamingState(p.id);
+            if (
+              (!ev.projectId || ev.projectId === pid) &&
+              pid &&
+              agentsRef.current.some((a) => a.status === 'running')
+            ) {
+              pending.add('agents');
+              schedule();
+            }
           }
 
           if (
@@ -1071,6 +1143,19 @@ export function App() {
           }
         }
 
+        if (type === 'project.reset') {
+          if (pid && ev.projectId === pid) {
+            setActiveTaskId(null);
+            setTaskMemories([]);
+            setWorkflowHistory([]);
+            setRunActivityByRunId({});
+            setActivityLogByRunId({});
+            setStreamingTextByRunId({});
+            setPrStatusByTaskId({});
+            void refreshActiveProjectData(pid);
+          }
+          return;
+        }
         if (type === 'project.updated' && ev.payload && typeof ev.payload === 'object') {
           const incoming = ev.payload as Project;
           if (typeof incoming.id === 'string' && incoming.id) {
@@ -1351,20 +1436,32 @@ export function App() {
         const wasConnected = prevSseConnectedRef.current;
         prevSseConnectedRef.current = connected;
         setSseConnected(connected);
-        if (connected && !wasConnected && activeProjectIdRef.current) {
-          void refreshActiveProjectData(activeProjectIdRef.current);
-          if (activeTaskIdRef.current) {
-            void refreshTaskMemories(activeTaskIdRef.current);
+        if (connected) {
+          if (!wasConnected && hasSseConnectedOnceRef.current) {
+            resyncOnReconnect();
           }
+          hasSseConnectedOnceRef.current = true;
+        }
+      },
+      () => {
+        if (hasSeenSseConnectedFrameRef.current) {
+          resyncOnReconnect();
+        } else {
+          hasSeenSseConnectedFrameRef.current = true;
         }
       }
     );
 
+    sseReconnectRef.current = () => {
+      subscription.reconnect();
+    };
+
     return () => {
+      sseReconnectRef.current = null;
       if (timer !== null) {
         window.clearTimeout(timer);
       }
-      unsubscribe();
+      subscription.close();
     };
   }, [
     refreshActiveProjectData,
@@ -1487,14 +1584,42 @@ export function App() {
     [taskRuns]
   );
 
+  const handleForceSseReconnect = useCallback(() => {
+    sseReconnectRef.current?.();
+    void refreshHealth();
+    const pid = activeProjectIdRef.current;
+    if (!pid) {
+      void refreshProjects();
+      return;
+    }
+    void refreshActiveProjectData(pid);
+    const tid = activeTaskIdRef.current;
+    if (tid) {
+      void refreshTaskMemories(tid);
+      void refreshTaskWorkflowHistory(tid);
+    }
+  }, [
+    refreshHealth,
+    refreshProjects,
+    refreshActiveProjectData,
+    refreshTaskMemories,
+    refreshTaskWorkflowHistory,
+  ]);
+
   const handleCancelRun = useCallback(
     async (runId: string) => {
       const pid = activeProjectIdRef.current;
       try {
-        await cancelRun(runId);
+        const updated = await cancelRun(runId);
         if (pid && activeProjectIdRef.current === pid) {
-          void refreshRuns(pid);
-          void refreshAgents(pid);
+          await Promise.all([refreshRuns(pid), refreshAgents(pid)]);
+        }
+        if (updated.status === 'running' || updated.status === 'queued') {
+          reportError(
+            new Error(
+              `Run ${runId.slice(0, 8)} could not be cancelled (status: ${updated.status}).`
+            )
+          );
         }
       } catch (err) {
         reportError(err);
@@ -2833,7 +2958,12 @@ export function App() {
         </div>
 
         <div className="sidebar-footer">
-          <div className="status-row">
+          <button
+            type="button"
+            className="status-row status-row-btn"
+            onClick={handleForceSseReconnect}
+            title="Click to reconnect SSE stream and refresh active data"
+          >
             <span className="status-row-label">
               <Radio size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               SSE Stream
@@ -2842,7 +2972,7 @@ export function App() {
               <span className={`dot${sseConnected ? ' pulse' : ''}`} />
               {sseConnected ? 'Live' : 'Disconnected'}
             </span>
-          </div>
+          </button>
 
           <button
             type="button"
@@ -3052,6 +3182,19 @@ export function App() {
                 project={activeProject}
                 onProjectUpdated={(updated) => {
                   setProjects((prev) => upsertById(prev, updated));
+                }}
+                onProjectReset={() => {
+                  setActiveTaskId(null);
+                  setTaskMemories([]);
+                  setWorkflowHistory([]);
+                  setRunActivityByRunId({});
+                  setActivityLogByRunId({});
+                  setStreamingTextByRunId({});
+                  setPrStatusByTaskId({});
+                  void refreshActiveProjectData(activeProject.id);
+                }}
+                onProjectDeleted={() => {
+                  void refreshProjects();
                 }}
                 onError={reportError}
               />
@@ -3909,6 +4052,7 @@ export function App() {
                     void refreshMessages(activeProject.id);
                     void refreshAgents(activeProject.id);
                     void refreshRuns(activeProject.id);
+                    void refreshTasks(activeProject.id);
                   }}
                   onError={reportError}
                 />
@@ -3918,9 +4062,11 @@ export function App() {
                   runs={taskRuns}
                   agents={agents}
                   onRetryRun={handleRetryRun}
-                  onRefresh={() => {
-                    void refreshRuns(activeProject.id);
-                    void refreshAgents(activeProject.id);
+                  onRefresh={async () => {
+                    await Promise.all([
+                      refreshRuns(activeProject.id),
+                      refreshAgents(activeProject.id),
+                    ]);
                   }}
                   onError={reportError}
                 />

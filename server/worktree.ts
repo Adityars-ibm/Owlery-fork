@@ -3,10 +3,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+const GIT_EXEC_OPTIONS = {
+  timeout: 30_000,
+  maxBuffer: 10 * 1024 * 1024,
+} as const
+
 export function isGitRepo(repoPath: string): boolean {
   try {
     execFileSync('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree'], {
       stdio: 'ignore',
+      ...GIT_EXEC_OPTIONS,
     })
     return true
   } catch {
@@ -18,6 +24,7 @@ function hasHeadCommit(repoPath: string): boolean {
   try {
     execFileSync('git', ['-C', repoPath, 'rev-parse', '--verify', 'HEAD'], {
       stdio: 'ignore',
+      ...GIT_EXEC_OPTIONS,
     })
     return true
   } catch {
@@ -57,7 +64,7 @@ export function createTaskWorktree(
   execFileSync(
     'git',
     ['-C', repoPath, 'worktree', 'add', '-b', branchName, worktreePath, 'HEAD'],
-    { stdio: 'pipe' },
+    { stdio: 'pipe', ...GIT_EXEC_OPTIONS },
   )
 
   return { worktreePath, branchName }
@@ -69,18 +76,11 @@ export function removeTaskWorktree(repoPath: string, worktreePath: string | null
   try {
     execFileSync('git', ['-C', repoPath, 'worktree', 'remove', '--force', worktreePath], {
       stdio: 'ignore',
+      ...GIT_EXEC_OPTIONS,
     })
     return
   } catch {
-    // Fall back to prune + direct removal below.
-  }
-
-  try {
-    execFileSync('git', ['-C', repoPath, 'worktree', 'prune'], {
-      stdio: 'ignore',
-    })
-  } catch {
-    // Ignore prune errors if repo was already moved/deleted.
+    // Fall back to direct removal + prune below.
   }
 
   try {
@@ -89,6 +89,15 @@ export function removeTaskWorktree(repoPath: string, worktreePath: string | null
     }
   } catch {
     // Ignore best-effort cleanup errors.
+  }
+
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'prune'], {
+      stdio: 'ignore',
+      ...GIT_EXEC_OPTIONS,
+    })
+  } catch {
+    // Ignore prune errors if repo was already moved/deleted.
   }
 }
 
@@ -121,6 +130,7 @@ export function getWorktreeGitStatus(worktreePath: string | null): TaskGitStatus
     const rawBranch = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      ...GIT_EXEC_OPTIONS,
     }).trim()
     branch = rawBranch || null
   } catch {
@@ -132,6 +142,7 @@ export function getWorktreeGitStatus(worktreePath: string | null): TaskGitStatus
     const rawStatus = execFileSync('git', ['-C', worktreePath, 'status', '--porcelain'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      ...GIT_EXEC_OPTIONS,
     })
     changedFiles = rawStatus
       .split(/\r?\n/)
@@ -149,6 +160,7 @@ export function getWorktreeGitStatus(worktreePath: string | null): TaskGitStatus
     diffStat = execFileSync('git', ['-C', worktreePath, 'diff', '--stat'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      ...GIT_EXEC_OPTIONS,
     }).trim()
   } catch {
     diffStat = ''

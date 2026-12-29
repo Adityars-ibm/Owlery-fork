@@ -330,6 +330,24 @@ export interface UpdateProjectInput {
   github_issues_repo?: string | null
 }
 
+export interface ResetProjectOptions {
+  includeAgentsAndWorkflows?: boolean
+}
+
+export interface ResetProjectDeletedCounts {
+  tasks: number
+  task_workflows: number
+  task_sessions: number
+  task_memories: number
+  orchestrator_notices: number
+  messages: number
+  runs: number
+  approvals: number
+  memories: number
+  agents: number
+  workflows: number
+}
+
 export interface CreateAgentInput {
   project_id: string
   name: string
@@ -1020,6 +1038,7 @@ export function createDb(dbPath?: string) {
   const sqlite = new DatabaseSync(resolvedPath)
   sqlite.exec('PRAGMA foreign_keys = ON;')
   sqlite.exec('PRAGMA journal_mode = WAL;')
+  sqlite.exec('PRAGMA busy_timeout = 5000;')
 
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS projects (
@@ -1430,6 +1449,87 @@ export function createDb(dbPath?: string) {
   function deleteProject(id: string): boolean {
     const info = runSql('DELETE FROM projects WHERE id = ?', id)
     return Number(info.changes) > 0
+  }
+
+  function resetProjectData(
+    projectId: string,
+    options: ResetProjectOptions = {},
+  ): { project: Project; deleted: ResetProjectDeletedCounts } | null {
+    const project = getProject(projectId)
+    if (!project) return null
+
+    const includeAgentsAndWorkflows = Boolean(options.includeAgentsAndWorkflows)
+
+    sqlite.exec('BEGIN IMMEDIATE;')
+    try {
+      const taskSessions = Number(
+        runSql(
+          'DELETE FROM task_sessions WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)',
+          projectId,
+        ).changes,
+      )
+      const taskWorkflows = Number(
+        runSql('DELETE FROM task_workflows WHERE project_id = ?', projectId).changes,
+      )
+      const taskMemories = Number(
+        runSql('DELETE FROM task_memories WHERE project_id = ?', projectId).changes,
+      )
+      const orchestratorNotices = Number(
+        runSql('DELETE FROM orchestrator_notices WHERE project_id = ?', projectId).changes,
+      )
+      const approvals = Number(
+        runSql('DELETE FROM approvals WHERE project_id = ?', projectId).changes,
+      )
+      const runs = Number(
+        runSql('DELETE FROM runs WHERE project_id = ?', projectId).changes,
+      )
+      const messages = Number(
+        runSql('DELETE FROM messages WHERE project_id = ?', projectId).changes,
+      )
+      const memories = Number(
+        runSql('DELETE FROM memories WHERE project_id = ?', projectId).changes,
+      )
+      const tasks = Number(
+        runSql('DELETE FROM tasks WHERE project_id = ?', projectId).changes,
+      )
+
+      let workflows = 0
+      let agents = 0
+      if (includeAgentsAndWorkflows) {
+        workflows = Number(
+          runSql('DELETE FROM workflows WHERE project_id = ?', projectId).changes,
+        )
+        agents = Number(
+          runSql('DELETE FROM agents WHERE project_id = ?', projectId).changes,
+        )
+      } else {
+        runSql(
+          "UPDATE agents SET status = 'idle', bob_session_id = NULL WHERE project_id = ?",
+          projectId,
+        )
+      }
+
+      sqlite.exec('COMMIT;')
+      return {
+        project,
+        deleted: {
+          tasks,
+          task_workflows: taskWorkflows,
+          task_sessions: taskSessions,
+          task_memories: taskMemories,
+          orchestrator_notices: orchestratorNotices,
+          messages,
+          runs,
+          approvals,
+          memories,
+          agents,
+          workflows,
+        },
+      }
+    } catch (err) {
+      sqlite.exec('ROLLBACK;')
+      throw err
+    }
   }
 
   // Agents
@@ -2383,6 +2483,83 @@ export function createDb(dbPath?: string) {
     }))
   }
 
+  function reconcileStaleStateOnStartup(): {
+    runs: Run[]
+    agents: Agent[]
+    workflows: TaskWorkflow[]
+  } {
+    const now = new Date().toISOString()
+    const runError = 'Server restarted while run was in progress'
+    const wfError = 'Server restarted while workflow step was in progress'
+
+    sqlite.exec('BEGIN IMMEDIATE;')
+    try {
+      const staleRuns = allRows("SELECT * FROM runs WHERE status IN ('running', 'queued')").map(
+        toRun,
+      )
+      if (staleRuns.length > 0) {
+        runSql(
+          "UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE status IN ('running', 'queued')",
+          runError,
+          now,
+        )
+      }
+      const updatedRuns: Run[] = staleRuns.map((r) => ({
+        ...r,
+        status: 'failed' as const,
+        error: runError,
+        finished_at: now,
+      }))
+
+      const staleAgents = allRows("SELECT * FROM agents WHERE status = 'running'").map(toAgent)
+      if (staleAgents.length > 0) {
+        runSql("UPDATE agents SET status = 'idle' WHERE status = 'running'")
+      }
+      const updatedAgents: Agent[] = staleAgents.map((a) => ({
+        ...a,
+        status: 'idle' as const,
+      }))
+
+      const staleWorkflows = allRows("SELECT * FROM task_workflows WHERE status = 'running'").map(
+        toTaskWorkflow,
+      )
+      const updatedWorkflows: TaskWorkflow[] = staleWorkflows.map((wf) => {
+        const nextSteps: TaskWorkflowStepState[] = wf.steps.map((step) =>
+          step.status === 'running' ? { ...step, status: 'failed' as const } : step,
+        )
+        runSql(
+          "UPDATE task_workflows SET status = 'paused', last_error = ?, steps = ?, updated_at = ? WHERE id = ?",
+          wfError,
+          JSON.stringify(nextSteps),
+          now,
+          wf.id,
+        )
+        return {
+          ...wf,
+          status: 'paused' as const,
+          last_error: wfError,
+          steps: nextSteps,
+          updated_at: now,
+        }
+      })
+
+      sqlite.exec('COMMIT;')
+      return {
+        runs: updatedRuns,
+        agents: updatedAgents,
+        workflows: updatedWorkflows,
+      }
+    } catch (err) {
+      sqlite.exec('ROLLBACK;')
+      throw err
+    }
+  }
+
+  function deleteRunsForTask(taskId: string): number {
+    const info = runSql('DELETE FROM runs WHERE task_id = ?', taskId)
+    return Number(info.changes)
+  }
+
   // Approvals
   function listApprovals(projectId: string, status?: ApprovalStatus): Approval[] {
     if (status === 'pending' || status === 'approved' || status === 'rejected') {
@@ -2478,19 +2655,33 @@ export function createDb(dbPath?: string) {
     return row ? toApproval(row) : null
   }
 
+  function linkApprovalToWorkflowStep(approvalId: string, stepIndex: number): Approval | null {
+    if (!Number.isInteger(stepIndex) || stepIndex < 0) {
+      throw makeDbError('stepIndex must be a non-negative integer', 400)
+    }
+    const info = runSql(
+      'UPDATE approvals SET workflow_step_index = ? WHERE id = ?',
+      stepIndex,
+      approvalId,
+    )
+    if (Number(info.changes) === 0) return null
+    return getApproval(approvalId)
+  }
+
   function decideApproval(id: string, input: DecideApprovalInput): Approval | null {
     const existing = getApproval(id)
-    if (!existing) return null
+    if (!existing || existing.status !== 'pending') return null
     const decision_note = input.decision_note?.trim() || null
     const decided_at = new Date().toISOString()
 
-    runSql(
-      'UPDATE approvals SET status = ?, decision_note = ?, decided_at = ? WHERE id = ?',
+    const info = runSql(
+      "UPDATE approvals SET status = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
       input.status,
       decision_note,
       decided_at,
       id,
     )
+    if (Number(info.changes) === 0) return null
     return {
       ...existing,
       status: input.status,
@@ -2822,6 +3013,7 @@ export function createDb(dbPath?: string) {
     createProject,
     updateProject,
     deleteProject,
+    resetProjectData,
     listAgents,
     getAgent,
     getAgentByName,
@@ -2865,11 +3057,14 @@ export function createDb(dbPath?: string) {
     createRun,
     updateRun,
     countOrchestratorRunsForTask,
+    deleteRunsForTask,
     failRunningRunsOnStartup,
+    reconcileStaleStateOnStartup,
     listApprovals,
     getApproval,
     createApproval,
     findPendingGuardrailApproval,
+    linkApprovalToWorkflowStep,
     decideApproval,
     listWorkflows,
     getWorkflow,

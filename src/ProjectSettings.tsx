@@ -1,19 +1,49 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check } from 'lucide-react';
-import { updateProject, type Project } from './api';
+import { AlertTriangle, Check, RotateCcw, Trash2, X } from 'lucide-react';
+import {
+  deleteProject,
+  resetProject,
+  updateProject,
+  type Project,
+  type ResetProjectDeletedCounts,
+  type ResetProjectResult,
+} from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
 
 interface ProjectSettingsProps {
   project: Project;
   onProjectUpdated: (project: Project) => void;
+  onProjectReset: (result: ResetProjectResult) => void;
+  onProjectDeleted: (projectId: string) => void;
   onError: (err: unknown) => void;
 }
 
 type IssuesRepoMode = 'same' | 'custom';
+type DangerAction = 'reset' | 'delete' | null;
+
+function formatResetSummary(deleted: ResetProjectDeletedCounts): string {
+  const parts: string[] = [];
+  if (deleted.tasks > 0) parts.push(`${deleted.tasks} task${deleted.tasks === 1 ? '' : 's'}`);
+  if (deleted.messages > 0) parts.push(`${deleted.messages} message${deleted.messages === 1 ? '' : 's'}`);
+  if (deleted.runs > 0) parts.push(`${deleted.runs} run${deleted.runs === 1 ? '' : 's'}`);
+  if (deleted.approvals > 0) parts.push(`${deleted.approvals} approval${deleted.approvals === 1 ? '' : 's'}`);
+  if (deleted.memories > 0 || deleted.task_memories > 0) {
+    const totalMem = deleted.memories + deleted.task_memories;
+    parts.push(`${totalMem} memor${totalMem === 1 ? 'y' : 'ies'}`);
+  }
+  if (deleted.agents > 0) parts.push(`${deleted.agents} agent${deleted.agents === 1 ? '' : 's'}`);
+  if (deleted.workflows > 0) parts.push(`${deleted.workflows} workflow${deleted.workflows === 1 ? '' : 's'}`);
+  if (parts.length === 0) {
+    return 'Project database was already clean. Agent sessions and statuses were reset.';
+  }
+  return `Cleared ${parts.join(', ')}. Workspace files were not touched.`;
+}
 
 export function ProjectSettings({
   project,
   onProjectUpdated,
+  onProjectReset,
+  onProjectDeleted,
   onError,
 }: ProjectSettingsProps) {
   const [name, setName] = useState(project.name);
@@ -28,6 +58,12 @@ export function ProjectSettings({
   const [saved, setSaved] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
+  const [dangerAction, setDangerAction] = useState<DangerAction>(null);
+  const [includeAgentsAndWorkflows, setIncludeAgentsAndWorkflows] = useState(false);
+  const [confirmInput, setConfirmInput] = useState('');
+  const [dangerSubmitting, setDangerSubmitting] = useState(false);
+  const [resetSummary, setResetSummary] = useState<string | null>(null);
+
   useEffect(() => {
     setName(project.name);
     setDescription(project.description);
@@ -35,7 +71,22 @@ export function ProjectSettings({
     setCustomIssuesRepo(project.github_issues_repo ?? '');
     setValidationError(null);
     setSaved(false);
+    setDangerAction(null);
+    setIncludeAgentsAndWorkflows(false);
+    setConfirmInput('');
+    setResetSummary(null);
   }, [project.id, project.name, project.description, project.github_issues_repo]);
+
+  useEffect(() => {
+    if (!dangerAction) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !dangerSubmitting) {
+        setDangerAction(null);
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [dangerAction, dangerSubmitting]);
 
   const isDirty =
     name.trim() !== project.name ||
@@ -83,8 +134,48 @@ export function ProjectSettings({
     }
   };
 
+  const openDangerModal = (action: Exclude<DangerAction, null>) => {
+    setConfirmInput('');
+    setIncludeAgentsAndWorkflows(false);
+    setDangerAction(action);
+  };
+
+  const closeDangerModal = () => {
+    if (dangerSubmitting) return;
+    setDangerAction(null);
+    setConfirmInput('');
+  };
+
+  const confirmMatches = confirmInput.trim() === project.name;
+
+  const handleDangerConfirm = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!dangerAction || !confirmMatches || dangerSubmitting) return;
+
+    setDangerSubmitting(true);
+    try {
+      if (dangerAction === 'reset') {
+        const result = await resetProject(project.id, { includeAgentsAndWorkflows });
+        setDangerAction(null);
+        setConfirmInput('');
+        setResetSummary(formatResetSummary(result.deleted));
+        onProjectReset(result);
+      } else {
+        await deleteProject(project.id);
+        setDangerAction(null);
+        setConfirmInput('');
+        onProjectDeleted(project.id);
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      setDangerSubmitting(false);
+    }
+  };
+
   return (
-    <form className="settings-form" onSubmit={(e) => void handleSubmit(e)}>
+    <div className="settings-page">
+      <form className="settings-form" onSubmit={(e) => void handleSubmit(e)}>
       <section className="card settings-section">
         <div className="settings-section-header">
           <h2 className="settings-section-title">General</h2>
@@ -239,5 +330,178 @@ export function ProjectSettings({
         )}
       </div>
     </form>
+
+      {resetSummary && (
+        <div className="settings-reset-banner" role="status">
+          <Check size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+          <span>{resetSummary}</span>
+        </div>
+      )}
+
+      <section className="settings-danger-zone" aria-labelledby="settings-danger-zone-title">
+        <div className="settings-danger-header">
+          <h2 id="settings-danger-zone-title" className="settings-danger-title">
+            <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            Danger Zone
+          </h2>
+          <p className="field-hint">
+            Irreversible SQLite database actions for <strong>{project.name}</strong>. Your
+            workspace files at <code>{project.path}</code> are never modified.
+          </p>
+        </div>
+
+        <div className="settings-danger-row">
+          <div className="settings-danger-info">
+            <div className="settings-danger-row-title">Reset project data</div>
+            <p className="field-hint">
+              Cleans up this project&apos;s SQLite records (tasks, chat messages, runs, approvals,
+              memories, and agent sessions) so you can start from scratch without removing the
+              project or touching files on disk.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => openDangerModal('reset')}
+          >
+            <RotateCcw size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            Reset project…
+          </button>
+        </div>
+
+        <div className="settings-danger-row">
+          <div className="settings-danger-info">
+            <div className="settings-danger-row-title">Delete this project</div>
+            <p className="field-hint">
+              Permanently deletes this project and all of its SQLite database records without
+              touching files on disk.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => openDangerModal('delete')}
+          >
+            <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            Delete project…
+          </button>
+        </div>
+      </section>
+
+      {dangerAction && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              closeDangerModal();
+            }
+          }}
+        >
+          <div
+            className="modal-card settings-danger-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-danger-modal-title"
+          >
+            <div className="modal-header">
+              <h3 id="settings-danger-modal-title" className="settings-danger-title">
+                <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                {dangerAction === 'reset'
+                  ? `Reset "${project.name}"?`
+                  : `Delete "${project.name}"?`}
+              </h3>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={closeDangerModal}
+                aria-label="Close confirmation dialog"
+                disabled={dangerSubmitting}
+              >
+                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              </button>
+            </div>
+
+            <form className="modal-body settings-danger-modal-form" onSubmit={(e) => void handleDangerConfirm(e)}>
+              <p className="field-hint">
+                {dangerAction === 'reset'
+                  ? 'This will cancel any active runs, remove task git worktrees, and wipe the following records from owlery.sqlite:'
+                  : 'This will cancel any active runs, remove task git worktrees, and permanently remove this project and all its records from owlery.sqlite:'}
+              </p>
+
+              <ul className="settings-danger-confirm-list">
+                <li>Tasks, task workflows, and task sessions</li>
+                <li>Chat messages and agent chat history</li>
+                <li>Runs, pending approvals, and orchestrator notices</li>
+                <li>Project memories and task memories</li>
+                {dangerAction === 'delete' && <li>The project entry, agents, and saved workflows</li>}
+              </ul>
+
+              <p className="field-hint">
+                Main workspace files at <code>{project.path}</code> will not be deleted or modified.
+              </p>
+
+              {dangerAction === 'reset' && (
+                <label className="settings-danger-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={includeAgentsAndWorkflows}
+                    onChange={(e) => setIncludeAgentsAndWorkflows(e.target.checked)}
+                    disabled={dangerSubmitting}
+                  />
+                  <span>
+                    <strong>Also remove configured agents and saved workflows</strong>
+                    <span className="field-hint">
+                      Leave unchecked to keep your agent team and workflow templates while resetting
+                      their sessions and history.
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              <div className="field">
+                <label className="field-label" htmlFor="settings-danger-confirm-input">
+                  Type <code>{project.name}</code> to confirm
+                </label>
+                <input
+                  id="settings-danger-confirm-input"
+                  type="text"
+                  className="input"
+                  autoComplete="off"
+                  autoFocus
+                  placeholder={project.name}
+                  value={confirmInput}
+                  onChange={(e) => setConfirmInput(e.target.value)}
+                  disabled={dangerSubmitting}
+                />
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={closeDangerModal}
+                  disabled={dangerSubmitting}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-danger"
+                  disabled={!confirmMatches || dangerSubmitting}
+                >
+                  {dangerSubmitting
+                    ? dangerAction === 'reset'
+                      ? 'Resetting…'
+                      : 'Deleting…'
+                    : dangerAction === 'reset'
+                      ? 'Reset project data'
+                      : 'Delete project'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

@@ -544,6 +544,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   const fingerprints = new Map<string, PrFingerprint>()
   let timer: ReturnType<typeof setInterval> | null = null
   let polling = false
+  let stopped = false
 
   function postTaskSystemMessage(projectId: string, taskId: string, body: string): void {
     const msg = db.createMessage({
@@ -697,6 +698,11 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     const prUrl = task.pr_url.trim()
     try {
       const snapshot = await fetchFn(project.path, prUrl, { ghBin })
+      if (stopped) return null
+      const currentTask = db.getTask(task.id)
+      if (!currentTask || currentTask.status !== 'open') {
+        return null
+      }
       cache.set(task.id, snapshot)
       emit({
         type: 'task.pr_status',
@@ -706,6 +712,11 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       handleTransitions(task.project_id, task.id, snapshot)
       return snapshot
     } catch (err) {
+      if (stopped) return null
+      const currentTask = db.getTask(task.id)
+      if (!currentTask || currentTask.status !== 'open') {
+        return null
+      }
       const errMsg = formatError(err)
       const existing = cache.get(task.id)
       const errorSnapshot: PrStatusSnapshot = existing
@@ -745,13 +756,25 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   }
 
   async function pollAll(): Promise<void> {
-    if (polling) return
+    if (polling || stopped) return
     polling = true
     try {
-      const projects = db.listProjects()
+      let projects
+      try {
+        projects = db.listProjects()
+      } catch {
+        return
+      }
       for (const project of projects) {
-        const openTasks = db.listTasks(project.id, 'open')
+        if (stopped) return
+        let openTasks
+        try {
+          openTasks = db.listTasks(project.id, 'open')
+        } catch {
+          continue
+        }
         for (const task of openTasks) {
+          if (stopped) return
           if (!task.pr_url || !task.pr_url.trim()) continue
           try {
             await refreshTask(task.id)
@@ -767,8 +790,11 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
 
   function start(): void {
     if (timer) return
+    stopped = false
     timer = setInterval(() => {
-      void pollAll()
+      void pollAll().catch(() => {
+        // Never allow unhandled rejections from background poll ticks.
+      })
     }, pollIntervalMs)
     if (typeof timer.unref === 'function') {
       timer.unref()
@@ -776,6 +802,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   }
 
   function stop(): void {
+    stopped = true
     if (!timer) return
     clearInterval(timer)
     timer = null

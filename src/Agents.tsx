@@ -244,6 +244,18 @@ export function Agents({
     }
   };
 
+  const handleForceIdle = async (agent: Agent) => {
+    setBusyId(agent.id);
+    try {
+      await updateAgent(agent.id, { status: 'idle' });
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDelete = async (agent: Agent) => {
     const confirmed = window.confirm(
       `Delete agent "@${agent.name}"? Its memories and runs will also be removed.`
@@ -650,7 +662,7 @@ export function Agents({
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={() => void handleWake(agent, wakePrompt, wakeTaskId)}
-                        disabled={isWaking || isPaused}
+                        disabled={isWaking || isPaused || isRunning}
                       >
                         {isWaking ? (
                           <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
@@ -692,12 +704,35 @@ export function Agents({
                         setWakeTaskId(getDefaultWakeTaskId());
                       }
                     }}
-                    disabled={isPaused || isWaking}
-                    title={isPaused ? 'Resume agent before waking' : 'Manually trigger a run'}
+                    disabled={isPaused || isRunning || isWaking}
+                    title={
+                      isPaused
+                        ? 'Resume agent before waking'
+                        : isRunning
+                          ? 'Agent is currently running'
+                          : 'Manually trigger a run'
+                    }
                   >
                     <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     Wake
                   </button>
+
+                  {isRunning && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleForceIdle(agent)}
+                      disabled={isBusy}
+                      title="Force agent status back to idle"
+                    >
+                      {isBusy ? (
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      ) : (
+                        <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      )}
+                      Force Idle
+                    </button>
+                  )}
 
                   <button
                     type="button"

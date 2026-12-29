@@ -39,6 +39,7 @@ function makeRunner(overrides = {}) {
     }),
     cancelRun: () => false,
     cancelRunAndWait: async () => false,
+    cancelAllRunsAndWait: async () => {},
     getActiveRunIds: () => [],
     ...overrides,
   }
@@ -1349,6 +1350,376 @@ describe('server/events.ts', () => {
       assert.match(orchPrompt, /Recovered after server restart/)
       assert.equal(db.getTaskWorkflowById(wf.id).status, 'completed')
       assert.deepEqual(db.listUnconsumedOrchestratorNotices(task.id), [])
+    })
+  })
+
+  it('recovers cleanly when runner.run throws (fails run, releases budget, clears active state, resets agent, pauses workflow)', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'ThrowWorker', path: '/tmp/throwworker' })
+      const builder = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Throwing step', max_cost_usd: 5.0 })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Throw Flow',
+        steps: [{ agent: 'reviewer', gate: 'auto' }],
+      })
+
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: makeRunner({
+          run: async () => {
+            throw new Error('spawn ENOENT boom')
+          },
+        }),
+      })
+
+      bus.startTaskWorkflow(task.id)
+      await bus.waitForIdle()
+
+      const runs = db.listRuns(p.id, task.id)
+      assert.equal(runs.length, 1)
+      assert.equal(runs[0].status, 'failed')
+      assert.match(runs[0].error ?? '', /spawn ENOENT boom/)
+      assert.equal(bus.getReservedTaskCost(task.id), 0)
+      assert.equal(bus.getActiveRunIdForAgent(builder.id, task.id), null)
+      assert.equal(db.getAgent(builder.id).status, 'idle')
+
+      const afterWf = db.getTaskWorkflowById(wf.id)
+      assert.equal(afterWf.status, 'paused')
+      assert.equal(afterWf.steps[0].status, 'failed')
+      assert.match(afterWf.last_error ?? '', /spawn ENOENT boom/)
+      assert.ok(emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.status === 'paused'))
+    })
+  })
+
+  it('resets agent.status to idle when a queued follow-up run is skipped after cancellation', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'SkipIdle', path: '/tmp/skipidle' })
+      const agent = db.createAgent({ project_id: p.id, name: 'worker', role_prompt: 'Work' })
+
+      let firstStarted
+      const firstStartedPromise = new Promise((r) => { firstStarted = r })
+      let releaseFirst
+      const firstGate = new Promise((r) => { releaseFirst = r })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => {
+            firstStarted()
+            await firstGate
+            return { status: 'completed', output: 'done', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+        }),
+      })
+
+      bus.wakeAgent(agent.id, 'Run 1')
+      const run2 = bus.wakeAgent(agent.id, 'Run 2')
+      await firstStartedPromise
+      assert.equal(db.getAgent(agent.id).status, 'running')
+
+      // Simulate DB run cancelled without removing queue entry directly (tests drainLaneQueue skip path)
+      db.updateRun(run2.id, { status: 'cancelled', finished_at: new Date().toISOString() })
+      releaseFirst()
+      await bus.waitForIdle()
+
+      assert.equal(db.getAgent(agent.id).status, 'idle')
+    })
+  })
+
+  it('handles orphan cancelRun on running and queued workflow step runs', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'OrphanCancel', path: '/tmp/orphancancel' })
+      const agent = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Orphaned task' })
+      const orphanRun = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: agent.id,
+        actor_type: 'agent',
+        actor_name: 'reviewer',
+        status: 'running',
+        prompt: 'stuck',
+      })
+      db.updateAgent(agent.id, { status: 'running' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Orphan Flow',
+        status: 'running',
+        current_step_index: 0,
+        steps: [{ agent: 'reviewer', gate: 'auto', status: 'running', run_id: orphanRun.id, attempts: 1 }],
+      })
+
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: makeRunner({ cancelRun: () => false }),
+      })
+
+      // Startup already reconciled orphanRun, so create a fresh orphan after bus creation to simulate in-flight orphan
+      const liveOrphan = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: agent.id,
+        actor_type: 'agent',
+        actor_name: 'reviewer',
+        status: 'running',
+        prompt: 'stuck-live',
+      })
+      db.updateAgent(agent.id, { status: 'running' })
+      db.updateTaskWorkflow(wf.id, {
+        status: 'running',
+        current_step_index: 0,
+        steps: [{ agent: 'reviewer', gate: 'auto', status: 'running', run_id: liveOrphan.id, attempts: 1 }],
+      })
+
+      const cancelled = bus.cancelRun(liveOrphan.id)
+      assert.equal(cancelled.status, 'cancelled')
+      assert.ok(cancelled.finished_at)
+      assert.equal(db.getAgent(agent.id).status, 'idle')
+      const afterWf = db.getTaskWorkflowById(wf.id)
+      assert.equal(afterWf.status, 'paused')
+      assert.equal(afterWf.last_error, 'Step run cancelled')
+      assert.ok(emitted.some((e) => e.type === 'run.updated' && e.payload?.id === liveOrphan.id && e.payload?.status === 'cancelled'))
+      assert.ok(emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.status === 'paused'))
+
+      // Also verify cancelling a queued workflow step run pauses the workflow
+      const queuedRun = db.createRun({
+        project_id: p.id,
+        task_id: task.id,
+        agent_id: agent.id,
+        actor_type: 'agent',
+        actor_name: 'reviewer',
+        status: 'queued',
+        prompt: 'queued-step',
+      })
+      db.updateTaskWorkflow(wf.id, {
+        status: 'running',
+        current_step_index: 0,
+        steps: [{ agent: 'reviewer', gate: 'auto', status: 'running', run_id: queuedRun.id, attempts: 2 }],
+      })
+      const cancelledQueued = bus.cancelRun(queuedRun.id)
+      assert.equal(cancelledQueued.status, 'cancelled')
+      const afterQueuedWf = db.getTaskWorkflowById(wf.id)
+      assert.equal(afterQueuedWf.status, 'paused')
+      assert.equal(afterQueuedWf.last_error, 'Step run cancelled')
+    })
+  })
+
+  it('handles attempt2/attempt3 cancellation cleanly and skips actions when task completes during orchestrator turn', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'OrchCancel', path: '/tmp/orchcancel' })
+      const task = db.createTask({ project_id: p.id, title: 'Repair cancel' })
+
+      let attempt = 0
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          runOrchestrator: async () => {
+            attempt += 1
+            if (attempt === 1) {
+              return { status: 'completed', output: 'invalid json', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: 'o1' }
+            }
+            if (attempt === 2) {
+              return { status: 'cancelled', output: '', error: null, costUsd: 0.01, sessionCostUsd: 0.02, sessionId: 'o1' }
+            }
+            // Task 2: mark task done mid-turn before returning reply_user
+            db.updateTask(task.id, { status: 'done', closed_at: new Date().toISOString() })
+            return {
+              status: 'completed',
+              output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'SHOULD_NOT_POST_AFTER_DONE' }] }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'o1',
+            }
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'hi' })
+      await bus.waitForIdle()
+      const runs1 = db.listRuns(p.id, task.id).filter((r) => r.actor_type === 'orchestrator')
+      assert.equal(runs1.length, 1)
+      assert.equal(runs1[0].status, 'cancelled')
+      assert.equal(
+        db.listMessages(p.id, undefined, 'user', task.id).some((m) => m.body.includes('Orchestrator paused due to error')),
+        false,
+      )
+
+      // Now task transitions to done mid-turn
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'second' })
+      await bus.waitForIdle()
+      assert.equal(
+        db.listMessages(p.id, undefined, 'user', task.id).some((m) => m.body.includes('SHOULD_NOT_POST_AFTER_DONE')),
+        false,
+      )
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(task.id), [])
+    })
+  })
+
+  it('recovers when runner.runOrchestrator throws and marks run failed while consuming notices', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'OrchThrow', path: '/tmp/orchthrow' })
+      const task = db.createTask({ project_id: p.id, title: 'Orch throw' })
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          runOrchestrator: async () => {
+            throw new Error('orchestrator exploded')
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'boom' })
+      await bus.waitForIdle()
+
+      const orchRuns = db.listRuns(p.id, task.id).filter((r) => r.actor_type === 'orchestrator')
+      assert.equal(orchRuns.length, 1)
+      assert.equal(orchRuns[0].status, 'failed')
+      assert.match(orchRuns[0].error ?? '', /orchestrator exploded/)
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(task.id), [])
+    })
+  })
+
+  it('supports cancelTaskRuns, cancelAgentRuns, and shutdown', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'LifecycleCancel', path: '/tmp/lifecyclecancel' })
+      const alpha = db.createAgent({ project_id: p.id, name: 'alpha', role_prompt: 'Alpha' })
+      const beta = db.createAgent({ project_id: p.id, name: 'beta', role_prompt: 'Beta' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1', max_cost_usd: 10 })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: t1.id,
+        name: 'T1 Flow',
+        steps: [{ agent: 'alpha', gate: 'auto' }],
+      })
+
+      let allCancelledCalled = false
+      const cancelledIds = []
+      const resolvers = new Map()
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async (input) => {
+            await new Promise((resolve) => {
+              resolvers.set(input.runId, resolve)
+            })
+            return { status: 'cancelled', output: '', error: 'cancelled', costUsd: 0, sessionCostUsd: 0, sessionId: null }
+          },
+          cancelRunAndWait: async (runId) => {
+            cancelledIds.push(runId)
+            const fn = resolvers.get(runId)
+            if (fn) {
+              resolvers.delete(runId)
+              fn()
+            }
+            return true
+          },
+          cancelAllRunsAndWait: async () => {
+            allCancelledCalled = true
+            for (const fn of resolvers.values()) fn()
+            resolvers.clear()
+          },
+        }),
+      })
+
+      // 1. cancelTaskRuns cancels active + queued runs and active workflow for t1
+      bus.startTaskWorkflow(t1.id)
+      const q1 = bus.wakeAgent(alpha.id, 'queued on t1', t1.id)
+      await delay(20)
+      await bus.cancelTaskRuns(t1.id)
+      await bus.waitForIdle()
+      assert.equal(db.getRun(q1.id).status, 'cancelled')
+      assert.equal(db.getTaskWorkflowById(wf.id).status, 'cancelled')
+      assert.equal(bus.getReservedTaskCost(t1.id), 0)
+      assert.equal(db.getAgent(alpha.id).status, 'idle')
+
+      // 2. cancelAgentRuns cancels active + queued runs for beta
+      const b1 = bus.wakeAgent(beta.id, 'active beta', t2.id)
+      const b2 = bus.wakeAgent(beta.id, 'queued beta', t2.id)
+      await delay(20)
+      await bus.cancelAgentRuns(beta.id)
+      await bus.waitForIdle()
+      assert.equal(db.getRun(b1.id).status, 'cancelled')
+      assert.equal(db.getRun(b2.id).status, 'cancelled')
+      assert.equal(db.getAgent(beta.id).status, 'idle')
+
+      // 3. shutdown cancels queued runs and invokes cancelAllRunsAndWait
+      const s1 = bus.wakeAgent(alpha.id, 'active shutdown', t2.id)
+      const s2 = bus.wakeAgent(alpha.id, 'queued shutdown', t2.id)
+      await delay(20)
+      await bus.shutdown()
+      assert.equal(allCancelledCalled, true)
+      assert.equal(db.getRun(s1.id).status, 'cancelled')
+      assert.equal(db.getRun(s2.id).status, 'cancelled')
+      assert.equal(db.getAgent(alpha.id).status, 'idle')
+    })
+  })
+
+  it('reconciles stale running/queued runs, agents, and workflows on startup and skips done tasks for workflow_gate', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'FullStartupRec', path: '/tmp/fullstartuprec' })
+      const a = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review', status: 'running' })
+      const openTask = db.createTask({ project_id: p.id, title: 'Open task' })
+      const doneTask = db.createTask({ project_id: p.id, title: 'Done task', status: 'done' })
+
+      const staleQueued = db.createRun({
+        project_id: p.id,
+        task_id: openTask.id,
+        agent_id: a.id,
+        actor_type: 'agent',
+        status: 'queued',
+        prompt: 'stale queued',
+      })
+      const runningWf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: openTask.id,
+        name: 'Running Flow',
+        status: 'running',
+        current_step_index: 0,
+        steps: [{ agent: 'reviewer', gate: 'auto', status: 'running', attempts: 1 }],
+      })
+      db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: doneTask.id,
+        name: 'Done Waiting Flow',
+        status: 'waiting_orchestrator',
+        current_step_index: 0,
+        steps: [{ agent: 'reviewer', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 }],
+      })
+
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: makeRunner(),
+      })
+      await bus.waitForIdle()
+
+      assert.equal(db.getRun(staleQueued.id).status, 'failed')
+      assert.equal(db.getAgent(a.id).status, 'idle')
+      const afterRunningWf = db.getTaskWorkflowById(runningWf.id)
+      assert.equal(afterRunningWf.status, 'paused')
+      assert.equal(afterRunningWf.steps[0].status, 'failed')
+      assert.ok(emitted.some((e) => e.type === 'run.updated' && e.payload?.id === staleQueued.id))
+      assert.ok(emitted.some((e) => e.type === 'agent.updated' && e.payload?.id === a.id && e.payload?.status === 'idle'))
+      assert.ok(emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.id === runningWf.id))
+      assert.deepEqual(db.listUnconsumedOrchestratorNotices(doneTask.id), [])
     })
   })
 })

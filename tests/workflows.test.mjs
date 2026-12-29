@@ -1631,4 +1631,215 @@ describe('Workflow Engine & REST API', () => {
       }
     })
   })
+
+  it('links unlinked worker pending approvals to the active workflow step and emits approval.updated', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'link-approval.sqlite'))
+      const emitted = []
+      const project = db.createProject({ name: 'LinkAppr', path: dir })
+      const builder = db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: project.id, title: 'Link approval task' })
+      db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Link Flow',
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+
+      let createdApprovalId = null
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: {
+          run: async () => {
+            const appr = db.createApproval({
+              project_id: project.id,
+              task_id: task.id,
+              agent_id: builder.id,
+              agent_name: 'builder',
+              title: 'Clarify API',
+              brief: 'Which response code?',
+              workflow_step_index: null,
+            })
+            createdApprovalId = appr.id
+            return { status: 'completed', output: 'Asked user', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus.startTaskWorkflow(task.id)
+        await bus.waitForIdle()
+
+        assert.ok(createdApprovalId)
+        assert.equal(db.getApproval(createdApprovalId)?.workflow_step_index, 0)
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'waiting_approval')
+        assert.ok(
+          emitted.some(
+            (e) =>
+              e.type === 'approval.updated' &&
+              e.payload?.id === createdApprovalId &&
+              e.payload?.workflow_step_index === 0,
+          ),
+        )
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('pauses workflow when orchestrator gate fails, is cancelled, or returns non-transitioning actions', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'gate-deadlock.sqlite'))
+      const project = db.createProject({ name: 'GateDeadlock', path: dir })
+      db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
+
+      const modes = ['noop', 'failed', 'cancelled']
+      try {
+        for (const mode of modes) {
+          const task = db.createTask({ project_id: project.id, title: `Gate ${mode}` })
+          const wf = db.createTaskWorkflow({
+            project_id: project.id,
+            task_id: task.id,
+            name: `Flow ${mode}`,
+            steps: [{ agent: 'builder', gate: 'orchestrator' }],
+          })
+          const emitted = []
+          const bus = createEventBus({
+            db,
+            apiUrl: 'http://127.0.0.1:8787',
+            emit: (ev) => emitted.push(ev),
+            runner: {
+              run: async () => ({
+                status: 'completed',
+                output: 'step done',
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: null,
+              }),
+              runOrchestrator: async () => {
+                if (mode === 'noop') {
+                  return {
+                    status: 'completed',
+                    output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Still thinking' }] }),
+                    error: null,
+                    costUsd: 0.01,
+                    sessionCostUsd: 0.01,
+                    sessionId: 'o1',
+                  }
+                }
+                if (mode === 'failed') {
+                  return {
+                    status: 'failed',
+                    output: '',
+                    error: 'rate limited',
+                    costUsd: 0,
+                    sessionCostUsd: 0,
+                    sessionId: null,
+                  }
+                }
+                return {
+                  status: 'cancelled',
+                  output: '',
+                  error: null,
+                  costUsd: 0,
+                  sessionCostUsd: 0,
+                  sessionId: null,
+                }
+              },
+              cancelRun: () => false,
+              cancelRunAndWait: async () => false,
+              cancelAllRunsAndWait: async () => {},
+              getActiveRunIds: () => [],
+            },
+          })
+
+          bus.startTaskWorkflow(task.id)
+          await bus.waitForIdle()
+
+          const afterWf = db.getTaskWorkflowById(wf.id)
+          assert.equal(afterWf?.status, 'paused', `expected paused for mode=${mode}`)
+          assert.ok(afterWf?.last_error, `expected last_error for mode=${mode}`)
+          assert.ok(
+            emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.id === wf.id && e.payload?.status === 'paused'),
+          )
+        }
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('resumeTaskWorkflow rejects waiting_approval with 409 and advances past a completed step instead of re-running it', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'resume-guard.sqlite'))
+      const project = db.createProject({ name: 'ResumeGuard', path: dir })
+      db.createAgent({ project_id: project.id, name: 'a', role_prompt: 'A' })
+      db.createAgent({ project_id: project.id, name: 'b', role_prompt: 'B' })
+      const task = db.createTask({ project_id: project.id, title: 'Resume test' })
+      const wf = db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Resume Flow',
+        status: 'waiting_approval',
+        current_step_index: 0,
+        steps: [
+          { agent: 'a', gate: 'approval', status: 'waiting_approval', attempts: 1 },
+          { agent: 'b', gate: 'auto', status: 'pending', attempts: 0 },
+        ],
+      })
+
+      const executed = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            executed.push(input.agent.name)
+            return { status: 'completed', output: 'done B', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        // waiting_approval must reject with 409
+        assert.throws(
+          () => bus.resumeTaskWorkflow(task.id),
+          (err) => err.statusCode === 409,
+        )
+        assert.deepEqual(executed, [])
+
+        // paused with current step already completed advances to step 1 instead of re-running step 0
+        db.updateTaskWorkflow(wf.id, {
+          status: 'paused',
+          current_step_index: 0,
+          steps: [
+            { agent: 'a', gate: 'auto', status: 'completed', summary: 'A finished', attempts: 1 },
+            { agent: 'b', gate: 'auto', status: 'pending', attempts: 0 },
+          ],
+          last_error: 'Paused: reached budget cap ($1.00 / $1.00)',
+        })
+
+        bus.resumeTaskWorkflow(task.id)
+        await bus.waitForIdle()
+
+        assert.deepEqual(executed, ['b'])
+        assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+      } finally {
+        db.close()
+      }
+    })
+  })
 })

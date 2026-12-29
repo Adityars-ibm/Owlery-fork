@@ -722,8 +722,8 @@ export function Board({
                 <button
                   type="button"
                   className="working-pill-cancel"
-                  title={`Cancel @${label} run`}
-                  aria-label={`Cancel ${label} run`}
+                  title={isCancelling ? `Cancelling @${label} run...` : `Cancel @${label} run`}
+                  aria-label={isCancelling ? `Cancelling ${label} run` : `Cancel ${label} run`}
                   disabled={isCancelling}
                   onClick={() => {
                     setCancellingRunId(run.id);
@@ -732,7 +732,11 @@ export function Board({
                     });
                   }}
                 >
-                  <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  {isCancelling ? (
+                    <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                  ) : (
+                    <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  )}
                 </button>
               </span>
             );

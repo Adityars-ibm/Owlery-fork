@@ -25,7 +25,7 @@ function shutdown(exitCode = 0) {
 
   const forceKillTimer = setTimeout(() => {
     for (const child of children) {
-      if (child.exitCode === null && !child.killed) {
+      if (child.exitCode === null) {
         try {
           child.kill('SIGKILL')
         } catch {
