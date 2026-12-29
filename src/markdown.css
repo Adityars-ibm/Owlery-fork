@@ -253,3 +253,29 @@
   outline: 2px solid var(--accent-border);
   outline-offset: 1px;
 }
+
+.md-h5,
+.md-h6 {
+  margin: 0.7em 0 0.25em;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.md-h5 {
+  font-size: 0.92em;
+  color: var(--text-primary);
+}
+
+.md-h6 {
+  font-size: 0.85em;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.md-list .md-list {
+  margin-top: 4px;
+  margin-bottom: 2px;
+  padding-left: 18px;
+}
+

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Ban,
@@ -11,12 +11,17 @@ import {
   Square,
   XCircle,
 } from 'lucide-react';
-import { cancelRun, type Agent, type Run, type RunStatus } from './api';
+import { cancelRun, getRun, type Agent, type Run, type RunStatus, type Task } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+
+export type RunsScope = 'task' | 'all';
 
 interface RunsProps {
   runs: Run[];
   agents: Agent[];
+  tasks?: Task[];
+  scope?: RunsScope;
+  onScopeChange?: (scope: RunsScope) => void;
   onRetryRun?: (runId: string) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
   onError: (err: unknown) => void;
@@ -71,23 +76,49 @@ function StatusIcon({ status }: { status: RunStatus }) {
   }
 }
 
-export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps) {
+/**
+ * Isolated leaf timer ticking every 1000ms only for active runs so the
+ * full Runs list never re-renders on a global interval.
+ */
+function LiveDuration({ startedAt }: { startedAt: string }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return <>{formatDuration(startedAt, null, nowMs)}</>;
+}
+
+function needsDetailFetch(run: Run, cached: Run | undefined): boolean {
+  const hasInlineDetails = Boolean(run.prompt || run.output);
+  if (hasInlineDetails) return false;
+  if (!cached) return true;
+  // Re-fetch if the cached snapshot was still active when fetched, but the run has since ended.
+  const cachedActive = cached.status === 'running' || cached.status === 'queued';
+  const currentActive = run.status === 'running' || run.status === 'queued';
+  return cachedActive && !currentActive;
+}
+
+export function Runs({
+  runs,
+  agents,
+  tasks,
+  scope,
+  onScopeChange,
+  onRetryRun,
+  onRefresh,
+  onError,
+}: RunsProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [filter, setFilter] = useState<'all' | RunStatus>('all');
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  const hasActiveRun = useMemo(
-    () => runs.some((r) => r.status === 'running' || r.status === 'queued'),
-    [runs]
-  );
-
-  useEffect(() => {
-    if (!hasActiveRun) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 500);
-    return () => window.clearInterval(id);
-  }, [hasActiveRun]);
+  const [detailsById, setDetailsById] = useState<Record<string, Run>>({});
+  const [loadingDetailIds, setLoadingDetailIds] = useState<Set<string>>(() => new Set());
+  const [detailErrorById, setDetailErrorById] = useState<Record<string, string>>({});
+  const inFlightRef = useRef<Set<string>>(new Set());
 
   const agentMap = useMemo(() => {
     const map = new Map<string, Agent>();
@@ -96,6 +127,14 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
     }
     return map;
   }, [agents]);
+
+  const taskMap = useMemo(() => {
+    const map = new Map<string, Task>();
+    for (const task of tasks ?? []) {
+      map.set(task.id, task);
+    }
+    return map;
+  }, [tasks]);
 
   const sortedRuns = useMemo(() => {
     const copy = [...runs].sort((a, b) => {
@@ -107,16 +146,62 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
     return copy.filter((r) => r.status === filter);
   }, [runs, filter]);
 
-  const toggleExpand = (runId: string) => {
+  const fetchRunDetails = async (runId: string) => {
+    if (inFlightRef.current.has(runId)) return;
+    inFlightRef.current.add(runId);
+    setLoadingDetailIds((prev) => {
+      const next = new Set(prev);
+      next.add(runId);
+      return next;
+    });
+    setDetailErrorById((prev) => {
+      if (!(runId in prev)) return prev;
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
+    try {
+      const full = await getRun(runId);
+      setDetailsById((prev) => ({ ...prev, [runId]: full }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setDetailErrorById((prev) => ({ ...prev, [runId]: msg }));
+    } finally {
+      inFlightRef.current.delete(runId);
+      setLoadingDetailIds((prev) => {
+        if (!prev.has(runId)) return prev;
+        const next = new Set(prev);
+        next.delete(runId);
+        return next;
+      });
+    }
+  };
+
+  // Refresh details for any currently expanded run whose status finished after summary fetch
+  useEffect(() => {
+    for (const run of runs) {
+      if (!expandedIds.has(run.id)) continue;
+      if (detailErrorById[run.id]) continue;
+      if (needsDetailFetch(run, detailsById[run.id])) {
+        void fetchRunDetails(run.id);
+      }
+    }
+  }, [runs, expandedIds, detailsById, detailErrorById]);
+
+  const toggleExpand = (run: Run) => {
+    const willExpand = !expandedIds.has(run.id);
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(runId)) {
-        next.delete(runId);
+      if (willExpand) {
+        next.add(run.id);
       } else {
-        next.add(runId);
+        next.delete(run.id);
       }
       return next;
     });
+    if (willExpand && needsDetailFetch(run, detailsById[run.id])) {
+      void fetchRunDetails(run.id);
+    }
   };
 
   const handleCancel = async (runId: string) => {
@@ -153,22 +238,46 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
 
   return (
     <div className="view-scroll">
-      <div className="view-toolbar">
+      <div className="view-toolbar runs-toolbar">
         <div className="view-subheading">
           Live and historical Bob CLI executions, sorted newest first.
         </div>
 
-        <div className="filter-pills">
-          {STATUS_FILTERS.map((status) => (
-            <button
-              key={status}
-              type="button"
-              className={`filter-pill${filter === status ? ' active' : ''}`}
-              onClick={() => setFilter(status)}
-            >
-              {status}
-            </button>
-          ))}
+        <div className="runs-toolbar-controls">
+          {scope !== undefined && onScopeChange && (
+            <div className="filter-pills runs-scope-toggle" role="group" aria-label="Runs scope">
+              <button
+                type="button"
+                className={`filter-pill${scope === 'task' ? ' active' : ''}`}
+                aria-pressed={scope === 'task'}
+                onClick={() => onScopeChange('task')}
+              >
+                Current Task
+              </button>
+              <button
+                type="button"
+                className={`filter-pill${scope === 'all' ? ' active' : ''}`}
+                aria-pressed={scope === 'all'}
+                onClick={() => onScopeChange('all')}
+              >
+                All Project Runs
+              </button>
+            </div>
+          )}
+
+          <div className="filter-pills">
+            {STATUS_FILTERS.map((status) => (
+              <button
+                key={status}
+                type="button"
+                className={`filter-pill${filter === status ? ' active' : ''}`}
+                aria-pressed={filter === status}
+                onClick={() => setFilter(status)}
+              >
+                {status}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -184,22 +293,31 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
         <div className="runs-list">
           {sortedRuns.map((run) => {
             const expanded = expandedIds.has(run.id);
+            const cached = detailsById[run.id];
+            const promptText = run.prompt || cached?.prompt || '';
+            const outputText = run.output || cached?.output || '';
+            const errorText = run.error ?? cached?.error ?? null;
+            const isLoadingDetails = loadingDetailIds.has(run.id);
+            const detailError = detailErrorById[run.id];
+
             const isOrchestrator = run.actor_type === 'orchestrator' || !run.agent_id;
             const agent = run.agent_id ? agentMap.get(run.agent_id) : undefined;
             const actorLabel = isOrchestrator
               ? run.actor_name || 'orchestrator'
               : agent?.name ?? run.agent_id?.slice(0, 8) ?? 'agent';
-            const canCancel = run.status === 'queued' || run.status === 'running';
+            const isActive = run.status === 'queued' || run.status === 'running';
+            const canCancel = isActive;
             const canRetry =
-              !isOrchestrator &&
               Boolean(onRetryRun) &&
-              (run.status === 'failed' || run.status === 'cancelled');
+              (run.status === 'failed' || (!isOrchestrator && run.status === 'cancelled'));
             const isCancelling = cancellingId === run.id;
             const isRetrying = retryingId === run.id;
+            const linkedTask = run.task_id ? taskMap.get(run.task_id) : undefined;
+
             let formattedActions: string | null = null;
-            if (isOrchestrator && run.output) {
+            if (isOrchestrator && outputText) {
               try {
-                const parsed = JSON.parse(run.output) as { actions?: Array<{ type: string }> };
+                const parsed = JSON.parse(outputText) as { actions?: Array<{ type: string }> };
                 if (Array.isArray(parsed.actions)) {
                   formattedActions = parsed.actions
                     .map((a, idx) => `${idx + 1}. ${a.type}: ${JSON.stringify(a)}`)
@@ -216,7 +334,7 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                   <button
                     type="button"
                     className="run-summary"
-                    onClick={() => toggleExpand(run.id)}
+                    onClick={() => toggleExpand(run)}
                     aria-expanded={expanded}
                   >
                     <span className="run-chevron">
@@ -235,6 +353,16 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                       <span className="badge badge-info badge-mono">orchestrator</span>
                     )}
 
+                    {run.task_id === null ? (
+                      <span className="badge badge-warning badge-mono" title="Project-level run (no task room)">
+                        Project-level
+                      </span>
+                    ) : scope === 'all' && linkedTask ? (
+                      <span className="badge badge-idle run-task-badge" title={`Task: ${linkedTask.title}`}>
+                        {linkedTask.title}
+                      </span>
+                    ) : null}
+
                     <span className={`badge badge-status badge-${run.status}`}>
                       <StatusIcon status={run.status} />
                       {run.status}
@@ -246,7 +374,11 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                       </span>
                       <span className="run-stat" title="Duration">
                         <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        {formatDuration(run.started_at, run.finished_at, nowMs)}
+                        {isActive && !run.finished_at ? (
+                          <LiveDuration startedAt={run.started_at} />
+                        ) : (
+                          formatDuration(run.started_at, run.finished_at, Date.now())
+                        )}
                       </span>
                       <span title="Started at">{formatTime(run.started_at)}</span>
                     </div>
@@ -305,24 +437,45 @@ export function Runs({ runs, agents, onRetryRun, onRefresh, onError }: RunsProps
                         )}
                     </div>
 
-                    <div>
-                      <div className="run-detail-label">Prompt</div>
-                      <pre className="run-pre">{run.prompt || '(empty)'}</pre>
-                    </div>
-
-                    {run.output && (
-                      <div>
-                        <div className="run-detail-label">
-                          {formattedActions ? 'Orchestrator Actions' : 'Output'}
-                        </div>
-                        <pre className="run-pre">{formattedActions ?? run.output}</pre>
+                    {isLoadingDetails ? (
+                      <div className="run-detail-loading" role="status">
+                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        <span>Loading run details…</span>
                       </div>
+                    ) : detailError ? (
+                      <div className="run-pre error" role="alert">
+                        <span>Failed to load run details: {detailError}</span>{' '}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void fetchRunDetails(run.id)}
+                        >
+                          <RotateCcw size={11} />
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <div className="run-detail-label">Prompt</div>
+                          <pre className="run-pre">{promptText || '(empty)'}</pre>
+                        </div>
+
+                        {outputText && (
+                          <div>
+                            <div className="run-detail-label">
+                              {formattedActions ? 'Orchestrator Actions' : 'Output'}
+                            </div>
+                            <pre className="run-pre">{formattedActions ?? outputText}</pre>
+                          </div>
+                        )}
+                      </>
                     )}
 
-                    {run.error && (
+                    {errorText && (
                       <div>
                         <div className="run-detail-label">Error</div>
-                        <pre className="run-pre error">{run.error}</pre>
+                        <pre className="run-pre error">{errorText}</pre>
                       </div>
                     )}
                   </div>

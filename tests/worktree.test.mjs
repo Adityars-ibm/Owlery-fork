@@ -185,4 +185,65 @@ describe('server/worktree.ts', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('reuses existing local branch when reopening a completed task worktree (sync and async)', async () => {
+    const { createTaskWorktreeAsync, removeTaskWorktreeAsync, getWorktreeGitStatusAsync } =
+      await import('../server/worktree.ts')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-reopen-'))
+    try {
+      const repoDir = path.join(tmpDir, 'repo')
+      const wtRoot = path.join(tmpDir, 'wt')
+      fs.mkdirSync(repoDir, { recursive: true })
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(repoDir, 'README.md'), '# hello\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+
+      const first = createTaskWorktree(repoDir, 'task-reopen-1234', 'Reopen Me', wtRoot)
+      assert.ok(first.worktreePath && first.branchName)
+      removeTaskWorktree(repoDir, first.worktreePath)
+
+      // Recreating with the same existing branch name must succeed without `-b` collision
+      const reopened = await createTaskWorktreeAsync(
+        repoDir,
+        'task-reopen-1234',
+        'Reopen Me',
+        wtRoot,
+        first.branchName,
+      )
+      assert.equal(reopened.branchName, first.branchName)
+      assert.ok(reopened.worktreePath && fs.existsSync(reopened.worktreePath))
+
+      const status = await getWorktreeGitStatusAsync(reopened.worktreePath)
+      assert.equal(status.isGitRepo, true)
+      assert.equal(status.branch, first.branchName)
+
+      await removeTaskWorktreeAsync(repoDir, reopened.worktreePath)
+      assert.equal(fs.existsSync(reopened.worktreePath), false)
+
+      // Now test stale worktree metadata (dir removed externally without git worktree remove)
+      const stale = await createTaskWorktreeAsync(
+        repoDir,
+        'task-reopen-1234',
+        'Reopen Me',
+        wtRoot,
+        first.branchName,
+      )
+      fs.rmSync(stale.worktreePath, { recursive: true, force: true })
+      const prunedReopen = await createTaskWorktreeAsync(
+        repoDir,
+        'task-reopen-1234',
+        'Reopen Me',
+        wtRoot,
+        first.branchName,
+      )
+      assert.equal(prunedReopen.branchName, first.branchName)
+      assert.ok(fs.existsSync(prunedReopen.worktreePath))
+      await removeTaskWorktreeAsync(repoDir, prunedReopen.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

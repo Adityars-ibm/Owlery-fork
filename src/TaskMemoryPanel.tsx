@@ -7,6 +7,7 @@ import {
   type TaskMemorySourceType,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface TaskMemoryPanelProps {
   taskId: string;
@@ -49,6 +50,7 @@ export function TaskMemoryPanel({
   const [contentInput, setContentInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null);
 
   const openAdd = () => {
     setEditingKey(null);
@@ -92,11 +94,14 @@ export function TaskMemoryPanel({
     }
   };
 
-  const handleDelete = async (key: string) => {
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteKey) return;
+    const key = pendingDeleteKey;
     setDeletingKey(key);
     try {
       await deleteTaskMemory(taskId, key);
       if (editingKey === key) closeForm();
+      setPendingDeleteKey(null);
       onRefresh();
     } catch (err) {
       onError(err);
@@ -212,7 +217,7 @@ export function TaskMemoryPanel({
                     title="Delete entry"
                     aria-label={`Delete ${mem.key}`}
                     disabled={deletingKey === mem.key}
-                    onClick={() => void handleDelete(mem.key)}
+                    onClick={() => setPendingDeleteKey(mem.key)}
                   >
                     {deletingKey === mem.key ? (
                       <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
@@ -227,6 +232,23 @@ export function TaskMemoryPanel({
           ))}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDeleteKey !== null}
+        title="Delete task memory?"
+        description={
+          pendingDeleteKey
+            ? `Delete task memory entry "${pendingDeleteKey}"? This action cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete"
+        variant="danger"
+        busy={pendingDeleteKey !== null && deletingKey === pendingDeleteKey}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!deletingKey) setPendingDeleteKey(null);
+        }}
+      />
     </div>
   );
 }

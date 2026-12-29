@@ -25,6 +25,7 @@ import {
   type Workflow,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface GitHubImportModalProps {
   projectId: string;
@@ -164,16 +165,13 @@ export function GitHubImportModal({
     }
   }, [tab, loadIssues, loadPrs]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !importing) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importing, onClose]);
+  const modalRef = useModalFocusTrap<HTMLDivElement>({
+    active: true,
+    onClose: () => {
+      if (!importing) onClose();
+    },
+    closeOnEscape: !importing,
+  });
 
   const filteredIssues = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -301,7 +299,7 @@ export function GitHubImportModal({
         }
       }}
     >
-      <div className="modal-card wide gh-import-modal">
+      <div ref={modalRef} className="modal-card wide gh-import-modal">
         <div className="modal-header">
           <div className="gh-import-header-title">
             <h2 className="modal-title" id="gh-import-title">

@@ -470,10 +470,11 @@ describe('server/github.ts', () => {
         assert.equal(prStatusEvents[0].payload.task_id, openPrTask.id)
 
         const messages1 = db.listMessages(project.id, 20, undefined, openPrTask.id)
-        assert.equal(messages1.length, 1)
+        assert.equal(messages1.length, 2)
         assert.equal(messages1[0].author_type, 'system')
         assert.equal(messages1[0].channel, 'user')
         assert.match(messages1[0].body, /CI failed on PR #42.*unit-tests/)
+        assert.match(messages1[1].body, /Needs your approval: \*\*CI failed on PR #42\*\*/)
 
         const approvals1 = db.listApprovals(project.id, 'pending')
         assert.equal(approvals1.length, 1)
@@ -485,7 +486,7 @@ describe('server/github.ts', () => {
 
         // Poll 2 with identical snapshot: must NOT create duplicate message or approval
         await watcher.pollAll()
-        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 1)
+        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
 
         // Poll 3 with a second failing check added: new system message, still no duplicate pending approval with same title
@@ -507,7 +508,7 @@ describe('server/github.ts', () => {
           ],
         })
         await watcher.pollAll()
-        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 3)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
       } finally {
         watcher.stop()
@@ -557,12 +558,13 @@ describe('server/github.ts', () => {
         assert.match(approvals[0].next_prompt, /Handle expired JWT gracefully\./)
 
         const msgsAfterCr = db.listMessages(project.id, 20, undefined, task.id)
-        assert.equal(msgsAfterCr.length, 1)
+        assert.equal(msgsAfterCr.length, 2)
         assert.match(msgsAfterCr[0].body, /Changes requested on PR #77/)
+        assert.match(msgsAfterCr[1].body, /Needs your approval: \*\*Changes requested on PR #77\*\*/)
 
         // Re-poll same CHANGES_REQUESTED -> no duplicate
         await watcher.refreshTask(task.id)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 1)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
 
         // Now PR is merged
@@ -576,15 +578,15 @@ describe('server/github.ts', () => {
         await watcher.refreshTask(task.id)
 
         const msgsAfterMerge = db.listMessages(project.id, 20, undefined, task.id)
-        assert.equal(msgsAfterMerge.length, 2)
+        assert.equal(msgsAfterMerge.length, 3)
         assert.equal(
-          msgsAfterMerge[1].body,
+          msgsAfterMerge[2].body,
           'PR #77 was merged! You can now Complete & Offboard this task.',
         )
 
         // Re-poll merged -> no duplicate merged notice
         await watcher.refreshTask(task.id)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 3)
       } finally {
         watcher.stop()
         db.close()

@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
-  AlertTriangle,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
   ArrowDown,
   ArrowRight,
-  AtSign,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -17,7 +22,6 @@ import {
   Loader2,
   MessageSquare,
   MessagesSquare,
-  Plus,
   RotateCcw,
   Send,
   Square,
@@ -37,12 +41,14 @@ import {
   type Task,
 } from './api';
 import { Markdown } from './Markdown';
+import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
 import './ux-enhancements.css';
 
 interface BoardProps {
   projectId: string;
   projectPath?: string;
   task: Task;
+  taskCostUsd?: number;
   channel: MessageChannel;
   messages: Message[];
   agents: Agent[];
@@ -51,6 +57,10 @@ interface BoardProps {
   runActivityByRunId: Record<string, string>;
   activityLogByRunId?: Record<string, string[]>;
   streamingTextByRunId?: Record<string, string>;
+  focusComposerToken?: number;
+  reopeningTask?: boolean;
+  onReopenTask?: () => void;
+  onSwitchToUserChat?: () => void;
   onCancelRun: (runId: string) => void | Promise<void>;
   onRetryRun?: (runId: string) => void | Promise<void>;
   onDecideApproval?: (
@@ -88,36 +98,23 @@ const TASK_STARTERS: readonly TaskStarter[] = [
   },
 ];
 
-interface MentionQuery {
-  start: number;
-  end: number;
-  prefix: string;
-}
-
-function detectActiveMention(value: string, cursorPos: number): MentionQuery | null {
-  const before = value.slice(0, cursorPos);
-  const match = /(?:^|[\s([{"'])@([a-zA-Z0-9_-]*)$/.exec(before);
-  if (!match) return null;
-  const prefix = match[1];
-  const atIndex = cursorPos - prefix.length - 1;
-  return {
-    start: atIndex,
-    end: cursorPos,
-    prefix,
-  };
-}
-
-function extractComposerMentions(body: string): Set<string> {
-  const withoutCode = body
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ');
-  const found = new Set<string>();
-  const regex = /(?:^|[\s([{"'.,;:!?])@([a-zA-Z0-9_-]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(withoutCode)) !== null) {
-    found.add(match[1].toLowerCase());
-  }
-  return found;
+function DeferredMarkdown({
+  content,
+  knownAgentNames,
+  projectPath,
+}: {
+  content: string;
+  knownAgentNames: Set<string>;
+  projectPath?: string;
+}) {
+  const deferredContent = useDeferredValue(content);
+  return (
+    <Markdown
+      content={deferredContent}
+      knownAgentNames={knownAgentNames}
+      projectPath={projectPath}
+    />
+  );
 }
 
 function formatTimestamp(iso: string): string {
@@ -177,15 +174,15 @@ function extractFailedAgentName(body: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-interface ComposerDraft {
-  body: string;
-  eventType: string;
+function isOrchestratorFailureMessage(body: string): boolean {
+  return /^Orchestrator paused due to error:/i.test(body);
 }
 
 export function Board({
   projectId,
   projectPath,
   task,
+  taskCostUsd,
   channel,
   messages,
   agents,
@@ -194,6 +191,10 @@ export function Board({
   runActivityByRunId,
   activityLogByRunId,
   streamingTextByRunId,
+  focusComposerToken,
+  reopeningTask = false,
+  onReopenTask,
+  onSwitchToUserChat,
   onCancelRun,
   onRetryRun,
   onDecideApproval,
@@ -206,8 +207,6 @@ export function Board({
   const draftKey = `${task.id}:${channel}`;
 
   const [body, setBody] = useState('');
-  const [eventType, setEventType] = useState('');
-  const [showEventInput, setShowEventInput] = useState(false);
   const [sending, setSending] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
@@ -218,41 +217,22 @@ export function Board({
   const [approvalUnlimited, setApprovalUnlimited] = useState<Record<string, boolean>>({});
   const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
-  const [mentionQuery, setMentionQuery] = useState<MentionQuery | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevCountRef = useRef(0);
-  const draftsRef = useRef<Map<string, ComposerDraft>>(new Map());
+  const draftsRef = useRef<Map<string, string>>(new Map());
   const activeDraftKeyRef = useRef(draftKey);
   const copyTimerRef = useRef<number | null>(null);
 
-  const saveDraft = (key: string, next: ComposerDraft) => {
-    if (!next.body && !next.eventType) {
-      draftsRef.current.delete(key);
-    } else {
-      draftsRef.current.set(key, next);
-    }
-  };
-
   const setDraftBody = (nextBody: string) => {
     setBody(nextBody);
-    const current = draftsRef.current.get(activeDraftKeyRef.current);
-    saveDraft(activeDraftKeyRef.current, {
-      body: nextBody,
-      eventType: current?.eventType ?? eventType,
-    });
-  };
-
-  const setDraftEventType = (nextEventType: string) => {
-    setEventType(nextEventType);
-    const current = draftsRef.current.get(activeDraftKeyRef.current);
-    saveDraft(activeDraftKeyRef.current, {
-      body: current?.body ?? body,
-      eventType: nextEventType,
-    });
+    if (!nextBody) {
+      draftsRef.current.delete(activeDraftKeyRef.current);
+    } else {
+      draftsRef.current.set(activeDraftKeyRef.current, nextBody);
+    }
   };
 
   const agentById = useMemo(() => {
@@ -262,6 +242,14 @@ export function Board({
     }
     return map;
   }, [agents]);
+
+  const runById = useMemo(() => {
+    const map = new Map<string, Run>();
+    for (const run of taskRuns) {
+      map.set(run.id, run);
+    }
+    return map;
+  }, [taskRuns]);
 
   const knownAgentNames = useMemo(
     () => new Set(agents.map((a) => a.name.toLowerCase())),
@@ -285,12 +273,6 @@ export function Board({
     });
   }, [taskRuns, streamingTextByRunId, activityLogByRunId, isTaskDone]);
 
-  // Task Rooms route all messages to the built-in Task Orchestrator (no @mention dispatch)
-  const willWakeAgents = useMemo(() => [] as Agent[], []);
-  const mentionMatches = useMemo(() => [] as Agent[], []);
-  const mentionPopoverOpen = false;
-  const eventInputVisible = isAgentBoard || showEventInput || eventType.length > 0;
-
   const sortedMessages = useMemo(() => {
     const copy = [...messages];
     copy.sort((a, b) => {
@@ -302,27 +284,34 @@ export function Board({
     return copy;
   }, [messages]);
 
-  const suggestedMentionAgent = useMemo(() => {
-    const activeAgents = agents.filter((a) => a.status !== 'paused');
-    if (activeAgents.length === 0) return null;
-    for (let i = sortedMessages.length - 1; i >= 0; i -= 1) {
-      const msg = sortedMessages[i];
-      if (msg.author_type !== 'agent') continue;
-      const needle = msg.author_name.toLowerCase();
-      const found = activeAgents.find((a) => a.name.toLowerCase() === needle);
-      if (found) return found;
-    }
-    return activeAgents[0];
-  }, [agents, sortedMessages]);
-
   const completedRunByMsgId = useMemo(() => {
     const result = new Map<string, Run>();
-    const completedRuns = taskRuns.filter((r) => r.status === 'completed' && r.finished_at);
+    const legacyMessages: Message[] = [];
+    const usedRunIds = new Set<string>();
+
+    // Fast O(1) lookup via msg.run_id when present
+    for (const msg of sortedMessages) {
+      if (msg.author_type !== 'agent') continue;
+      if (msg.run_id) {
+        const direct = runById.get(msg.run_id);
+        if (direct && direct.status === 'completed' && direct.finished_at) {
+          result.set(msg.id, direct);
+          usedRunIds.add(direct.id);
+        }
+        continue;
+      }
+      legacyMessages.push(msg);
+    }
+
+    if (legacyMessages.length === 0) return result;
+
+    const completedRuns = taskRuns.filter(
+      (r) => r.status === 'completed' && r.finished_at && !usedRunIds.has(r.id)
+    );
     if (completedRuns.length === 0) return result;
 
     const candidates: Array<{ msgId: string; run: Run; delta: number }> = [];
-    for (const msg of sortedMessages) {
-      if (msg.author_type !== 'agent') continue;
+    for (const msg of legacyMessages) {
       const msgTime = new Date(msg.created_at).getTime();
       if (Number.isNaN(msgTime)) continue;
       const authorLower = msg.author_name.toLowerCase();
@@ -351,7 +340,6 @@ export function Board({
 
     candidates.sort((a, b) => a.delta - b.delta);
     const usedMsgIds = new Set<string>();
-    const usedRunIds = new Set<string>();
     for (const c of candidates) {
       if (usedMsgIds.has(c.msgId) || usedRunIds.has(c.run.id)) continue;
       usedMsgIds.add(c.msgId);
@@ -359,25 +347,49 @@ export function Board({
       result.set(c.msgId, c.run);
     }
     return result;
-  }, [taskRuns, sortedMessages, agentById]);
+  }, [taskRuns, sortedMessages, agentById, runById]);
 
   const failedRunByMsgId = useMemo(() => {
     const result = new Map<string, Run>();
-    const failedRuns = taskRuns.filter((r) => r.status === 'failed');
+    const legacyMessages: Message[] = [];
+    const usedRunIds = new Set<string>();
+
+    // Fast O(1) lookup via msg.run_id when present (supports both agents & orchestrator)
+    for (const msg of sortedMessages) {
+      if (msg.author_type !== 'system') continue;
+      if (msg.run_id) {
+        const direct = runById.get(msg.run_id);
+        if (direct && direct.status === 'failed') {
+          result.set(msg.id, direct);
+          usedRunIds.add(direct.id);
+        }
+        continue;
+      }
+      legacyMessages.push(msg);
+    }
+
+    if (legacyMessages.length === 0) return result;
+
+    const failedRuns = taskRuns.filter((r) => r.status === 'failed' && !usedRunIds.has(r.id));
     if (failedRuns.length === 0) return result;
 
     const candidates: Array<{ msgId: string; run: Run; delta: number }> = [];
-    for (const msg of sortedMessages) {
-      if (msg.author_type !== 'system') continue;
-      const agentLower = extractFailedAgentName(msg.body);
-      if (!agentLower) continue;
+    for (const msg of legacyMessages) {
       const msgTime = new Date(msg.created_at).getTime();
       if (Number.isNaN(msgTime)) continue;
 
+      const isOrchErr = isOrchestratorFailureMessage(msg.body);
+      const agentLower = isOrchErr ? null : extractFailedAgentName(msg.body);
+      if (!isOrchErr && !agentLower) continue;
+
       for (const run of failedRuns) {
-        if (!run.agent_id) continue;
-        const agent = agentById.get(run.agent_id);
-        if (!agent || agent.name.toLowerCase() !== agentLower) continue;
+        if (isOrchErr) {
+          if (run.actor_type !== 'orchestrator' && run.agent_id) continue;
+        } else {
+          if (!run.agent_id) continue;
+          const agent = agentById.get(run.agent_id);
+          if (!agent || agent.name.toLowerCase() !== agentLower) continue;
+        }
         const refIso = run.finished_at ?? run.started_at;
         const refTime = new Date(refIso).getTime();
         if (Number.isNaN(refTime)) continue;
@@ -390,7 +402,6 @@ export function Board({
 
     candidates.sort((a, b) => a.delta - b.delta);
     const usedMsgIds = new Set<string>();
-    const usedRunIds = new Set<string>();
     for (const c of candidates) {
       if (usedMsgIds.has(c.msgId) || usedRunIds.has(c.run.id)) continue;
       usedMsgIds.add(c.msgId);
@@ -398,7 +409,7 @@ export function Board({
       result.set(c.msgId, c.run);
     }
     return result;
-  }, [taskRuns, sortedMessages, agentById]);
+  }, [taskRuns, sortedMessages, agentById, runById]);
 
   const visiblePendingApprovals = useMemo(() => {
     if (isAgentBoard || isTaskDone || !pendingApprovals || pendingApprovals.length === 0) {
@@ -456,17 +467,20 @@ export function Board({
 
   useEffect(() => {
     activeDraftKeyRef.current = draftKey;
-    const saved = draftsRef.current.get(draftKey);
-    setBody(saved?.body ?? '');
-    setEventType(saved?.eventType ?? '');
+    setBody(draftsRef.current.get(draftKey) ?? '');
 
     prevCountRef.current = 0;
     isNearBottomRef.current = true;
     setShowJumpButton(false);
-    setMentionQuery(null);
-    setMentionIndex(0);
-    setShowEventInput(false);
   }, [projectId, draftKey]);
+
+  useEffect(() => {
+    if (!focusComposerToken || isAgentBoard || isTaskDone) return;
+    const rafId = window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [focusComposerToken, isAgentBoard, isTaskDone]);
 
   const handleScroll = () => {
     const el = feedRef.current;
@@ -479,68 +493,8 @@ export function Board({
     }
   };
 
-  const insertMention = (agentName: string) => {
-    if (isTaskDone) return;
-    const token = `@${agentName} `;
-    const el = textareaRef.current;
-    if (!el) {
-      const next = body && !body.endsWith(' ') ? `${body} ${token}` : `${body}${token}`;
-      setDraftBody(next);
-      return;
-    }
-
-    const start = el.selectionStart ?? body.length;
-    const end = el.selectionEnd ?? body.length;
-    const prefix = body.slice(0, start);
-    const suffix = body.slice(end);
-    const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
-    const inserted = needsSpace ? ` ${token}` : token;
-    const next = `${prefix}${inserted}${suffix}`;
-    setDraftBody(next);
-
-    const cursor = prefix.length + inserted.length;
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(cursor, cursor);
-    });
-  };
-
-  const prependSuggestedMention = (agentName: string) => {
-    if (isTaskDone) return;
-    const trimmedLeading = body.replace(/^\s+/, '');
-    const next = `@${agentName} ${trimmedLeading}`;
-    setDraftBody(next);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(next.length, next.length);
-    });
-  };
-
-  const applyMentionSelection = (agentName: string) => {
-    if (!mentionQuery) return;
-    const prefix = body.slice(0, mentionQuery.start);
-    const suffix = body.slice(mentionQuery.end);
-    const inserted = `@${agentName} `;
-    const next = `${prefix}${inserted}${suffix}`;
-    setDraftBody(next);
-    setMentionQuery(null);
-    setMentionIndex(0);
-
-    const cursor = prefix.length + inserted.length;
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(cursor, cursor);
-    });
-  };
-
   const applyTaskStarter = (prompt: string) => {
     setDraftBody(prompt);
-    setMentionQuery(null);
-    setMentionIndex(0);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -585,16 +539,28 @@ export function Board({
     decision: 'approved' | 'rejected'
   ) => {
     if (!onDecideApproval || decidingApprovalId === approval.id) return;
-    const note = (approvalNotes[approval.id] ?? '').trim();
     const isBudgetApprove = approval.kind === 'guardrail_budget' && decision === 'approved';
     const isUnlimited = Boolean(approvalUnlimited[approval.id]);
-    const rawCeiling = approvalCeilings[approval.id]?.trim();
-    const parsedCeiling = rawCeiling ? Number.parseFloat(rawCeiling) : undefined;
+    const stats = getBudgetGuardrailStats(
+      approval.title,
+      approval.brief,
+      taskCostUsd,
+      task.max_cost_usd
+    );
+    const rawCeiling = approvalCeilings[approval.id] ?? stats.defaultCeiling;
+    const validation = isBudgetApprove
+      ? validateBudgetCeiling(rawCeiling, isUnlimited, stats.currentSpend)
+      : { valid: true, parsed: undefined, error: null };
+    if (isBudgetApprove && !validation.valid) {
+      return;
+    }
+
+    const note = (approvalNotes[approval.id] ?? '').trim();
     const opts = isBudgetApprove
       ? isUnlimited
         ? { unlimited: true }
-        : parsedCeiling !== undefined && Number.isFinite(parsedCeiling)
-          ? { new_max_cost_usd: parsedCeiling }
+        : validation.parsed !== undefined
+          ? { new_max_cost_usd: validation.parsed }
           : undefined
       : undefined;
     setDecidingApprovalId(approval.id);
@@ -627,27 +593,23 @@ export function Board({
 
   const handleSend = async () => {
     const trimmed = body.trim();
-    if (!trimmed || sending || isTaskDone) return;
+    if (!trimmed || sending || isTaskDone || isAgentBoard) return;
 
     const sendDraftKey = activeDraftKeyRef.current;
-    const trimmedEvent = eventType.trim();
 
     setSending(true);
-    setMentionQuery(null);
     try {
       await postMessage(projectId, {
         body: trimmed,
         task_id: task.id,
-        channel,
+        channel: 'user',
         author_type: 'user',
         author_name: 'user',
-        event_type: trimmedEvent || null,
+        event_type: null,
       });
       draftsRef.current.delete(sendDraftKey);
       if (activeDraftKeyRef.current === sendDraftKey) {
         setBody('');
-        setEventType('');
-        setShowEventInput(false);
       }
       isNearBottomRef.current = true;
       onRefresh();
@@ -659,32 +621,6 @@ export function Board({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (mentionPopoverOpen) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setMentionIndex((idx) => (idx + 1) % mentionMatches.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setMentionIndex((idx) => (idx - 1 + mentionMatches.length) % mentionMatches.length);
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        const chosen = mentionMatches[mentionIndex] ?? mentionMatches[0];
-        if (chosen) {
-          applyMentionSelection(chosen.name);
-        }
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
-    }
-
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
@@ -755,20 +691,11 @@ export function Board({
                   <MessageSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
                 )}
               </div>
-              <h3>{isAgentBoard ? 'No agent traffic yet' : 'No messages yet'}</h3>
+              <h3>{isAgentBoard ? 'No specialist activity yet' : 'No messages yet'}</h3>
               <p>
-                {isAgentBoard ? (
-                  <>
-                    Agent-to-agent handoffs with <code className="inline-code-hint">@mentions</code>{' '}
-                    or subscribed events in this task will appear here.
-                  </>
-                ) : (
-                  <>
-                    Send a message in this task room and tag an agent with{' '}
-                    <code className="inline-code-hint">@name</code>. Final summaries and decisions
-                    land here.
-                  </>
-                )}
+                {isAgentBoard
+                  ? 'Internal specialist logs, Orchestrator delegations, and worker completion reports for this task appear here.'
+                  : 'Write naturally to the Task Orchestrator — no @tags needed. It plans work, delegates to specialists automatically, and posts summaries here.'}
               </p>
               {!isAgentBoard && !isTaskDone && (
                 <div className="starter-chips">
@@ -985,7 +912,7 @@ export function Board({
                     <div className="message-body streaming-output">
                       {streamText.trim().length > 0 ? (
                         <>
-                          <Markdown
+                          <DeferredMarkdown
                             content={streamText}
                             knownAgentNames={knownAgentNames}
                             projectPath={projectPath}
@@ -1029,6 +956,23 @@ export function Board({
           {visiblePendingApprovals.map((approval) => {
             const isDeciding = decidingApprovalId === approval.id;
             const note = approvalNotes[approval.id] ?? '';
+            const isBudgetGuardrail = approval.kind === 'guardrail_budget';
+            const isUnlimited = Boolean(approvalUnlimited[approval.id]);
+            const budgetStats = isBudgetGuardrail
+              ? getBudgetGuardrailStats(
+                  approval.title,
+                  approval.brief,
+                  taskCostUsd,
+                  task.max_cost_usd
+                )
+              : null;
+            const ceilingValue = budgetStats
+              ? (approvalCeilings[approval.id] ?? budgetStats.defaultCeiling)
+              : '';
+            const budgetValidation = budgetStats
+              ? validateBudgetCeiling(ceilingValue, isUnlimited, budgetStats.currentSpend)
+              : { valid: true, parsed: undefined, error: null };
+
             return (
               <div key={approval.id} className="inline-approval-card">
                 <div className="inline-approval-header">
@@ -1055,12 +999,12 @@ export function Board({
                   </div>
                 )}
 
-                {approval.kind === 'guardrail_budget' && (
+                {isBudgetGuardrail && budgetStats && (
                   <div className="approval-guardrail-controls">
                     <label className="checkbox-row">
                       <input
                         type="checkbox"
-                        checked={Boolean(approvalUnlimited[approval.id])}
+                        checked={isUnlimited}
                         onChange={(e) =>
                           setApprovalUnlimited((prev) => ({
                             ...prev,
@@ -1070,21 +1014,30 @@ export function Board({
                       />
                       <span>Unlimited budget</span>
                     </label>
-                    {!approvalUnlimited[approval.id] && (
-                      <input
-                        type="number"
-                        min="0.01"
-                        step="1"
-                        className="input input-sm"
-                        placeholder="New ceiling (USD)"
-                        value={approvalCeilings[approval.id] ?? ''}
-                        onChange={(e) =>
-                          setApprovalCeilings((prev) => ({
-                            ...prev,
-                            [approval.id]: e.target.value,
-                          }))
-                        }
-                      />
+                    {!isUnlimited && (
+                      <div className="guardrail-ceiling-field">
+                        <input
+                          type="number"
+                          min={Math.max(0.01, budgetStats.currentSpend + 0.01).toFixed(2)}
+                          step="1"
+                          className={`input input-sm${!budgetValidation.valid ? ' is-invalid' : ''}`}
+                          placeholder={`Above $${budgetStats.currentSpend.toFixed(2)}`}
+                          aria-label={`New budget ceiling (USD) for ${approval.title}`}
+                          aria-invalid={!budgetValidation.valid}
+                          value={ceilingValue}
+                          onChange={(e) =>
+                            setApprovalCeilings((prev) => ({
+                              ...prev,
+                              [approval.id]: e.target.value,
+                            }))
+                          }
+                        />
+                        {!budgetValidation.valid && budgetValidation.error && (
+                          <span className="guardrail-validation-error" role="alert">
+                            {budgetValidation.error}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1119,7 +1072,11 @@ export function Board({
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
-                      disabled={isDeciding || !onDecideApproval}
+                      disabled={
+                        isDeciding ||
+                        !onDecideApproval ||
+                        (isBudgetGuardrail && !budgetValidation.valid)
+                      }
                       onClick={() => void handleDecideApproval(approval, 'approved')}
                     >
                       {isDeciding && (
@@ -1134,10 +1091,45 @@ export function Board({
           })}
         </section>
       )}
+
       {isTaskDone ? (
         <div className="composer composer-readonly" role="status">
-          <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-          <span>This task is completed and read-only. Create a new task to start a fresh run.</span>
+          <div className="composer-readonly-info">
+            <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+            <span>This task is completed and read-only. Reopen it to continue chatting or start a new task.</span>
+          </div>
+          {onReopenTask && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={reopeningTask}
+              onClick={onReopenTask}
+            >
+              {reopeningTask ? (
+                <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+              ) : (
+                <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              )}
+              {reopeningTask ? 'Reopening...' : 'Reopen Task'}
+            </button>
+          )}
+        </div>
+      ) : isAgentBoard ? (
+        <div className="composer composer-readonly agent-chat-footer" role="status">
+          <div className="composer-readonly-info">
+            <MessagesSquare size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+            <span>Agent Chat shows internal specialist delegations and reports.</span>
+          </div>
+          {onSwitchToUserChat && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={onSwitchToUserChat}
+            >
+              <MessageSquare size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              Message Orchestrator in User Chat
+            </button>
+          )}
         </div>
       ) : (
         <div className="composer">
@@ -1151,46 +1143,15 @@ export function Board({
                 Delegates to specialists automatically — no @tag needed.
               </span>
             </div>
-
-            {isAgentBoard && (
-              <input
-                type="text"
-                className="input input-mono composer-event-input prominent"
-                placeholder="event_type (e.g. review-requested)"
-                aria-label="Optional event type"
-                value={eventType}
-                onChange={(e) => setDraftEventType(e.target.value)}
-              />
-            )}
           </div>
 
           <div className="composer-textarea-wrap">
             <textarea
               ref={textareaRef}
               className="textarea composer-textarea"
-              placeholder={
-                isAgentBoard
-                  ? 'Post an internal note or event in this task…'
-                  : 'Ask the Task Orchestrator anything — e.g. Investigate OAuth login and check PR #14'
-              }
+              placeholder="Ask the Task Orchestrator anything — e.g. Investigate OAuth login and check PR #14"
               value={body}
-              onChange={(e) => {
-                const val = e.target.value;
-                const cursor = e.target.selectionStart ?? val.length;
-                setDraftBody(val);
-                const detected = detectActiveMention(val, cursor);
-                setMentionQuery(detected);
-                setMentionIndex(0);
-              }}
-              onClick={(e) => {
-                const el = e.currentTarget;
-                const detected = detectActiveMention(el.value, el.selectionStart ?? el.value.length);
-                setMentionQuery(detected);
-                setMentionIndex(0);
-              }}
-              onBlur={() => {
-                setMentionQuery(null);
-              }}
+              onChange={(e) => setDraftBody(e.target.value)}
               onKeyDown={handleKeyDown}
             />
           </div>
@@ -1198,32 +1159,6 @@ export function Board({
           <div className="composer-footer">
             <div className="composer-footer-left">
               <span className="composer-hint">Enter to send · Shift+Enter for new line</span>
-              {!isAgentBoard &&
-                (eventInputVisible ? (
-                  <input
-                    type="text"
-                    className="input input-mono composer-event-input subtle"
-                    placeholder="event (optional)"
-                    aria-label="Optional event type"
-                    value={eventType}
-                    onChange={(e) => setDraftEventType(e.target.value)}
-                    onBlur={() => {
-                      if (!eventType.trim()) {
-                        setShowEventInput(false);
-                      }
-                    }}
-                    autoFocus
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setShowEventInput(true)}
-                  >
-                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    Event
-                  </button>
-                ))}
             </div>
 
             <button

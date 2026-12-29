@@ -84,7 +84,7 @@ Memories are stored in SQLite across three distinct scopes:
 
 ### Desktop Alerts & Smart Wakeups
 - Click **Alerts** in the sidebar footer to enable native browser/OS notifications when the tab is in the background (for **Needs You** approvals and completed/failed runs).
-- In **Project Rooms** (no task attached), the composer shows a live **`Will wake:`** preview before you hit Enter, and `parseMentions` ignores `@` inside fenced code blocks, inline backticks, and email addresses. In **Task Rooms**, all user messages route directly to the built-in Task Orchestrator.
+- In **Task Rooms**, all user messages in **User Chat** route directly to the built-in Task Orchestrator (no `@mention` tagging needed), while **Agent Chat** displays internal specialist delegations and reports. In **Project Rooms** (no task attached), `@mentions` ignore code blocks, inline backticks, and email addresses.
 
 ## Starter Team Profiles
 
@@ -99,7 +99,7 @@ The starter team creates **4 specialist workers** (task coordination and workflo
 
 ## `owlery` CLI Helper
 
-When Owlery invokes a specialist worker, it injects `OWLERY_API_URL`, `OWLERY_PROJECT_ID`, `OWLERY_AGENT_ID`, `OWLERY_AGENT_NAME`, `OWLERY_TASK_ID`, and `OWLERY_HOP_COUNT`, and adds `owlery` to `PATH` (the zero-tool Task Orchestrator does not invoke `owlery`):
+When Owlery invokes a specialist worker, it injects `OWLERY_API_URL`, `OWLERY_PROJECT_ID`, `OWLERY_AGENT_ID`, `OWLERY_AGENT_NAME`, `OWLERY_TASK_ID`, `OWLERY_RUN_ID`, and `OWLERY_HOP_COUNT`, and adds `owlery` to `PATH` via a private `0700` shim directory (`~/.owlery/bin`; the zero-tool Task Orchestrator does not invoke `owlery`):
 
 ```bash
 # Post to the User Board or Agent Board (auto-scoped to the active task)

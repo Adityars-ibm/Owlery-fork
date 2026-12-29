@@ -16,6 +16,7 @@ import {
   type Memory,
 } from './api';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface MemoryViewProps {
   projectId: string;
@@ -49,6 +50,8 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
   const [editKey, setEditKey] = useState('');
   const [editContent, setEditContent] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [pendingDeleteMem, setPendingDeleteMem] = useState<Memory | null>(null);
+  const [deletingMem, setDeletingMem] = useState(false);
 
   const agentMap = useMemo(() => {
     const map = new Map<string, Agent>();
@@ -123,16 +126,18 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
     }
   };
 
-  const handleDelete = async (mem: Memory) => {
-    const confirmed = window.confirm(`Delete memory entry "${mem.key}"?`);
-    if (!confirmed) return;
-
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteMem) return;
+    setDeletingMem(true);
     try {
-      await deleteMemory(mem.id);
-      if (editingId === mem.id) cancelEdit();
+      await deleteMemory(pendingDeleteMem.id);
+      if (editingId === pendingDeleteMem.id) cancelEdit();
+      setPendingDeleteMem(null);
       onRefresh();
     } catch (err) {
       onError(err);
+    } finally {
+      setDeletingMem(false);
     }
   };
 
@@ -221,7 +226,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                   className="btn-icon danger"
                   title="Delete memory"
                   aria-label={`Delete ${mem.key}`}
-                  onClick={() => void handleDelete(mem)}
+                  onClick={() => setPendingDeleteMem(mem)}
                 >
                   <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 </button>
@@ -370,6 +375,23 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
           <div className="memory-list">{agentMemories.map(renderMemoryCard)}</div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDeleteMem !== null}
+        title="Delete memory entry?"
+        description={
+          pendingDeleteMem
+            ? `Delete memory entry "${pendingDeleteMem.key}"? This action cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete"
+        variant="danger"
+        busy={deletingMem}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!deletingMem) setPendingDeleteMem(null);
+        }}
+      />
     </div>
   );
 }

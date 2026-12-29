@@ -352,6 +352,9 @@ function computeLatestFeedback(reviews: PrReview[], comments: PrComment[]): stri
   return truncateText(latest.text)
 }
 
+const GH_AVAILABILITY_TTL_MS = 30_000
+const ghAvailabilityCache = new Map<string, { value: boolean; expiresAt: number }>()
+
 export function checkGhAvailable(ghBin = 'gh'): boolean {
   try {
     execFileSync(ghBin, ['--version'], {
@@ -362,6 +365,23 @@ export function checkGhAvailable(ghBin = 'gh'): boolean {
   } catch {
     return false
   }
+}
+
+export async function checkGhAvailableAsync(ghBin = 'gh'): Promise<boolean> {
+  const now = Date.now()
+  const cached = ghAvailabilityCache.get(ghBin)
+  if (cached && cached.expiresAt > now) {
+    return cached.value
+  }
+  let available = false
+  try {
+    await execFileAsync(ghBin, ['--version'], { timeout: 5_000 })
+    available = true
+  } catch {
+    available = false
+  }
+  ghAvailabilityCache.set(ghBin, { value: available, expiresAt: now + GH_AVAILABILITY_TTL_MS })
+  return available
 }
 
 export async function listGitHubIssues(
@@ -586,6 +606,11 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       next_prompt: input.nextPrompt,
     })
     emit({ type: 'approval.created', projectId: input.projectId, payload: approval })
+    postTaskSystemMessage(
+      input.projectId,
+      input.taskId,
+      `Needs your approval: **${approval.title}** (from github). Review in the Needs You inbox.`,
+    )
   }
 
   function handleTransitions(
