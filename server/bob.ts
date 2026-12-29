@@ -353,7 +353,7 @@ function collaborationInstructions(): string[] {
     `Owlery has two separate boards (messages above are tagged [user-board] or [agent-board]):`,
     `- **Agent Board**: Post detailed working notes, investigation findings, technical artifacts, or \`@peer\` handoffs via \`owlery post "..." --board agents [--event <type>] [--thread <id>]\`.`,
     `- **User Board**: Post concise, user-readable summaries and decisions via \`owlery post "<message>" --board user\`.`,
-    `- **Needs You Approval Inbox**: \`owlery ask "<title>" "<brief>" [--next <agent>] [--next-prompt "<msg>"] [--event <type>]\` — submits a brief to the user's **Needs You** inbox; when the user approves, Owlery automatically wakes \`--next <agent>\` (or you if omitted). Do NOT \`@mention\` the next agent directly when waiting for user approval.`,
+    `- **Needs You Approval Inbox**: \`owlery ask "<title>" "<brief>" [--brief-file <path>] [--next <agent>] [--next-prompt "<msg>"] [--event <type>]\` — submits a brief to the user's **Needs You** inbox; when the user approves, Owlery automatically wakes \`--next <agent>\` (or you if omitted). Format briefs as clean Markdown bullets (one option per line, \`**bold**\` names, plus a clear \`**Recommendation:**\` line) rather than a single dense paragraph; supports \`\\n\` or \`--brief-file <path>\`. Do NOT \`@mention\` the next agent directly when waiting for user approval.`,
     `- Save agent memory: \`owlery remember "<key>" "<content>"\``,
     `- Save shared project memory: \`owlery remember "<key>" "<content>" --shared\``,
     `- Write long specs or research to files in the repo and post concise summaries + file paths to the board; save only durable facts (1–3 sentences) to memory.`,
@@ -531,14 +531,17 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
   ): Promise<RunAgentResult> {
     const workspacePath = input.task?.worktree_path || input.project.path
     const allowSubagents = input.agent.name.toLowerCase() === 'builder'
+    const allowMcp = Boolean(input.agent.allow_mcp)
+    const disabledGroups: string[] = []
+    if (!allowSubagents) disabledGroups.push('subagent')
+    if (!allowMcp) disabledGroups.push('mcp')
     const args: string[] = [
       'run',
       '--format',
       'stream-json',
       '--trust',
-      '--disable-tool-groups',
-      allowSubagents ? 'mcp' : 'subagent,mcp',
-      '--disable-mcp',
+      ...(disabledGroups.length > 0 ? ['--disable-tool-groups', disabledGroups.join(',')] : []),
+      ...(allowMcp ? [] : ['--disable-mcp']),
       ...(allowSubagents ? [] : ['--disable-subagents']),
       '--log-level',
       'error',

@@ -43,6 +43,7 @@ interface AgentFormState {
   subscriptions: string;
   max_turns: string;
   max_cost_usd: string;
+  allow_mcp: boolean;
 }
 
 const EMPTY_FORM: AgentFormState = {
@@ -51,6 +52,7 @@ const EMPTY_FORM: AgentFormState = {
   subscriptions: '',
   max_turns: '',
   max_cost_usd: '',
+  allow_mcp: false,
 };
 
 function parseSubscriptions(raw: string): string[] {
@@ -119,6 +121,7 @@ export function Agents({
       subscriptions: tpl.subscriptions.join(', '),
       max_turns: String(tpl.max_turns),
       max_cost_usd: tpl.max_cost_usd !== null ? String(tpl.max_cost_usd) : '',
+      allow_mcp: tpl.allow_mcp,
     });
   };
 
@@ -142,6 +145,7 @@ export function Agents({
       subscriptions: agent.subscriptions.join(', '),
       max_turns: agent.max_turns !== null ? String(agent.max_turns) : '',
       max_cost_usd: agent.max_cost_usd !== null ? String(agent.max_cost_usd) : '',
+      allow_mcp: Boolean(agent.allow_mcp),
     });
     setShowForm(true);
   };
@@ -167,6 +171,7 @@ export function Agents({
           subscriptions: [...tpl.subscriptions],
           max_turns: tpl.max_turns,
           max_cost_usd: tpl.max_cost_usd,
+          allow_mcp: tpl.allow_mcp,
         });
         existing.add(tpl.name.toLowerCase());
         createdAny = true;
@@ -194,6 +199,7 @@ export function Agents({
       subscriptions: parseSubscriptions(form.subscriptions),
       max_turns: parseOptionalInt(form.max_turns),
       max_cost_usd: parseOptionalFloat(form.max_cost_usd),
+      allow_mcp: form.allow_mcp,
     };
 
     setSaving(true);
@@ -408,6 +414,20 @@ export function Agents({
             </div>
           </div>
 
+          <div className="field">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={form.allow_mcp}
+                onChange={(e) => setForm((f) => ({ ...f, allow_mcp: e.target.checked }))}
+              />
+              <span>Allow MCP tools</span>
+            </label>
+            <span className="field-hint">
+              Enable configured Bob MCP servers for this agent, e.g. platform docs.
+            </span>
+          </div>
+
           <div className="form-actions">
             <button type="button" className="btn btn-ghost" onClick={closeForm} disabled={saving}>
               Cancel
@@ -527,8 +547,16 @@ export function Agents({
                   {agent.role_prompt}
                 </div>
 
-                {agent.subscriptions.length > 0 && (
+                {(agent.subscriptions.length > 0 || agent.allow_mcp) && (
                   <div className="agent-meta-row">
+                    {agent.allow_mcp && (
+                      <span
+                        className="badge badge-info badge-mono"
+                        title="Bob MCP servers are enabled for this agent"
+                      >
+                        MCP
+                      </span>
+                    )}
                     {agent.subscriptions.map((sub) => (
                       <span key={sub} className="badge-event">
                         <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />

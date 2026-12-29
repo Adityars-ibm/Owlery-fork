@@ -22,6 +22,13 @@ import type {
 import { createEventBus, parseMentions } from './events.ts'
 import type { SseEvent } from './events.ts'
 import {
+  checkGhAvailable,
+  createPrWatcher,
+  listGitHubIssues,
+  listGitHubPrs,
+} from './github.ts'
+import type { ExecFileFn, fetchPrStatus } from './github.ts'
+import {
   createTaskWorktree,
   getWorktreeGitStatus,
   removeTaskWorktree,
@@ -30,6 +37,13 @@ import {
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SSE_HEARTBEAT_MS = 20_000
+const ACTIVE_WORKFLOW_STATUSES = new Set([
+  'idle',
+  'running',
+  'paused',
+  'waiting_approval',
+  'waiting_lead',
+])
 
 export interface CreateAppOptions {
   dbPath?: string
@@ -41,6 +55,11 @@ export interface CreateAppOptions {
   apiUrl?: string
   pickFolderFn?: () => Promise<string | null>
   worktreeRoot?: string
+  enablePrWatcher?: boolean
+  prPollIntervalMs?: number
+  ghBin?: string
+  ghExecFn?: ExecFileFn
+  fetchPrStatusFn?: typeof fetchPrStatus
 }
 
 interface BrowseFolderEntry {
@@ -304,6 +323,25 @@ export function createApp(options: CreateAppOptions = {}) {
     worktreeRoot: options.worktreeRoot,
   })
 
+  const prWatcher = createPrWatcher({
+    db,
+    emit,
+    pollIntervalMs: options.prPollIntervalMs,
+    ghBin: options.ghBin,
+    fetchPrStatusFn: options.fetchPrStatusFn,
+  })
+
+  const shouldStartPrWatcher =
+    options.enablePrWatcher === true
+      ? Boolean(options.fetchPrStatusFn) || checkGhAvailable(options.ghBin)
+      : options.enablePrWatcher !== false &&
+        !process.env.NODE_TEST_CONTEXT &&
+        checkGhAvailable(options.ghBin)
+
+  if (shouldStartPrWatcher) {
+    prWatcher.start()
+  }
+
   const heartbeat = setInterval(() => {
     for (const client of sseClients) {
       try {
@@ -504,12 +542,23 @@ export function createApp(options: CreateAppOptions = {}) {
           sendError(res, 400, 'title is required')
           return
         }
+        const sourceUrl =
+          typeof body.source_url === 'string' && body.source_url.trim()
+            ? body.source_url.trim()
+            : null
         let task = db.createTask({
           project_id: project.id,
           title: body.title,
           description: typeof body.description === 'string' ? body.description : '',
           scope: typeof body.scope === 'string' ? body.scope : '',
+          source_url: sourceUrl,
         })
+        const prUrl =
+          typeof body.pr_url === 'string' && body.pr_url.trim() ? body.pr_url.trim() : null
+        const requestedBranch =
+          typeof body.branch_name === 'string' && body.branch_name.trim()
+            ? body.branch_name.trim()
+            : null
         if (body.createWorktree !== false) {
           const { worktreePath, branchName } = createTaskWorktree(
             project.path,
@@ -517,13 +566,20 @@ export function createApp(options: CreateAppOptions = {}) {
             task.title,
             options.worktreeRoot,
           )
-          if (worktreePath || branchName) {
+          if (worktreePath || branchName || prUrl) {
             task =
               db.updateTask(task.id, {
                 worktree_path: worktreePath,
-                branch_name: branchName,
+                branch_name: branchName ?? requestedBranch,
+                ...(prUrl ? { pr_url: prUrl } : {}),
               }) ?? task
           }
+        } else if (prUrl || requestedBranch) {
+          task =
+            db.updateTask(task.id, {
+              ...(prUrl ? { pr_url: prUrl } : {}),
+              ...(requestedBranch ? { branch_name: requestedBranch } : {}),
+            }) ?? task
         }
         const enriched = enrichTask(task)
         emit({ type: 'task.created', projectId: project.id, payload: enriched })
@@ -554,6 +610,12 @@ export function createApp(options: CreateAppOptions = {}) {
               ? null
               : typeof body.pr_url === 'string'
                 ? body.pr_url.trim() || null
+                : undefined,
+          source_url:
+            body.source_url === null
+              ? null
+              : typeof body.source_url === 'string'
+                ? body.source_url.trim() || null
                 : undefined,
         })
         if (!updated) {
@@ -740,6 +802,114 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     }
 
+    // GitHub Issues & PRs import
+    params = matchPath(pathname, '/api/projects/:id/github/issues')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const available = Boolean(options.ghExecFn) || checkGhAvailable(options.ghBin)
+      if (!available) {
+        sendJson(res, 200, { available: false, items: [] })
+        return
+      }
+      const rawAssignee = parsedUrl.searchParams.get('assignee')
+      const assignee = rawAssignee && rawAssignee.trim() ? rawAssignee.trim() : '@me'
+      const rawState = parsedUrl.searchParams.get('state')
+      const state: 'open' | 'closed' | 'all' =
+        rawState === 'closed' || rawState === 'all' ? rawState : 'open'
+      try {
+        const items = await listGitHubIssues(project.path, {
+          assignee,
+          state,
+          ghBin: options.ghBin,
+          execFn: options.ghExecFn,
+        })
+        sendJson(res, 200, { available: true, items })
+      } catch (err) {
+        sendJson(res, 200, {
+          available: true,
+          items: [],
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+      return
+    }
+
+    params = matchPath(pathname, '/api/projects/:id/github/prs')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const available = Boolean(options.ghExecFn) || checkGhAvailable(options.ghBin)
+      if (!available) {
+        sendJson(res, 200, { available: false, items: [] })
+        return
+      }
+      const rawFilter = parsedUrl.searchParams.get('filter')
+      const filter: 'review-requested' | 'mine' | 'all' =
+        rawFilter === 'mine' || rawFilter === 'all' ? rawFilter : 'review-requested'
+      const rawState = parsedUrl.searchParams.get('state')
+      const state: 'open' | 'closed' | 'all' =
+        rawState === 'closed' || rawState === 'all' ? rawState : 'open'
+      try {
+        const items = await listGitHubPrs(project.path, {
+          filter,
+          state,
+          ghBin: options.ghBin,
+          execFn: options.ghExecFn,
+        })
+        sendJson(res, 200, { available: true, items })
+      } catch (err) {
+        sendJson(res, 200, {
+          available: true,
+          items: [],
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+      return
+    }
+
+    // Task PR Status
+    params = matchPath(pathname, '/api/tasks/:taskId/pr-status')
+    if (params && method === 'GET') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      sendJson(res, 200, prWatcher.getCachedStatus(task.id))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/pr-status/refresh')
+    if (params && method === 'POST') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const snapshot = await prWatcher.refreshTask(task.id)
+      sendJson(res, 200, snapshot)
+      return
+    }
+
+    // Task Workflows (list all runs for a task, newest first)
+    params = matchPath(pathname, '/api/tasks/:taskId/workflows')
+    if (params && method === 'GET') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      sendJson(res, 200, db.listTaskWorkflows(task.id))
+      return
+    }
+
     // Task Workflows
     params = matchPath(pathname, '/api/tasks/:taskId/workflow')
     if (params) {
@@ -758,8 +928,9 @@ export function createApp(options: CreateAppOptions = {}) {
           sendError(res, 409, `Task "${task.title}" is already completed`)
           return
         }
-        if (db.getTaskWorkflow(task.id)) {
-          sendError(res, 409, 'Task already has a workflow attached')
+        const existingWf = db.getTaskWorkflow(task.id)
+        if (existingWf && ACTIVE_WORKFLOW_STATUSES.has(existingWf.status)) {
+          sendError(res, 409, 'Task already has an active workflow attached')
           return
         }
 
@@ -839,7 +1010,7 @@ export function createApp(options: CreateAppOptions = {}) {
         emit({
           type: 'task_workflow.updated',
           projectId: task.project_id,
-          payload: { task_id: task.id, workflow: null },
+          payload: { task_id: task.id, workflow: db.getTaskWorkflow(task.id) },
         })
         sendJson(res, 200, { ok: true })
         return
@@ -934,6 +1105,7 @@ export function createApp(options: CreateAppOptions = {}) {
           subscriptions: parseSubscriptions(body.subscriptions),
           max_turns: parseOptionalInt(body.max_turns, 'max_turns'),
           max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+          allow_mcp: typeof body.allow_mcp === 'boolean' ? body.allow_mcp : undefined,
         })
         emit({ type: 'agent.created', projectId: project.id, payload: agent })
         sendJson(res, 201, agent)
@@ -971,6 +1143,7 @@ export function createApp(options: CreateAppOptions = {}) {
           status,
           max_turns: parseOptionalInt(body.max_turns, 'max_turns'),
           max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
+          allow_mcp: typeof body.allow_mcp === 'boolean' ? body.allow_mcp : undefined,
           bob_session_id: bobSessionId,
         })
         if (!updated) {
@@ -1443,6 +1616,7 @@ export function createApp(options: CreateAppOptions = {}) {
   })
 
   const close = async (): Promise<void> => {
+    prWatcher.stop()
     clearInterval(heartbeat)
     for (const client of sseClients) {
       try {
@@ -1465,6 +1639,7 @@ export function createApp(options: CreateAppOptions = {}) {
     server,
     db,
     bus,
+    prWatcher,
     emit,
     close,
   }

@@ -8,6 +8,7 @@ export interface AgentTemplate {
   subscriptions: string[];
   max_turns: number;
   max_cost_usd: number | null;
+  allow_mcp: boolean;
   role_prompt: string;
 }
 
@@ -20,9 +21,11 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     subscriptions: ['research', 'investigate'],
     max_turns: 40,
     max_cost_usd: null,
+    allow_mcp: true,
     role_prompt: [
       'You are Researcher, responsible for exploring the repository, tracing behavior, comparing options, and summarizing clear evidence-backed findings.',
       'Stay read-only unless explicitly asked to edit files. Cite exact file paths, symbols, and trade-offs.',
+      'Use `web_fetch` and any enabled MCP documentation tools when researching external libraries, APIs, or platform docs.',
       'For quick factual questions, answer the user directly without triggering a multi-agent workflow or @mentioning teammates.',
       'For feature proposals or investigations meant to move into design, post detailed findings to the Agent Board (`owlery post "..." --board agents`), save durable discoveries with `owlery remember`, and submit a concise brief to the Needs You inbox using: `owlery ask "<title>" "<concise brief>" --next architect --next-prompt "Start writing the OpenSpec based on the approved research brief." --event spec`.',
       'Never @mention teammates (e.g. architect or builder) before user approval — use plain role names without `@` when just referencing a role.',
@@ -36,6 +39,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     subscriptions: ['task', 'bug', 'implement'],
     max_turns: 50,
     max_cost_usd: null,
+    allow_mcp: false,
     role_prompt: [
       'You are Builder, responsible for implementing features, fixing bugs, and keeping changes minimal, clean, and well-tested.',
       'You can use subagents for parallelizable subtasks when implementing larger changes.',
@@ -53,6 +57,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     subscriptions: ['review-requested', 'pr-ready'],
     max_turns: 35,
     max_cost_usd: null,
+    allow_mcp: false,
     role_prompt: [
       'You are Reviewer, responsible for inspecting diffs/PRs for correctness bugs, edge cases, regressions, security issues, and missing tests.',
       'NEVER @mention @builder on an external/standalone PR review or when approving; ONLY @mention @builder when reviewing Builder\'s active task branch and requesting concrete code fixes. Use plain role names without `@` when only referencing a role.',
@@ -73,6 +78,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     subscriptions: ['design', 'architecture', 'spec'],
     max_turns: 35,
     max_cost_usd: null,
+    allow_mcp: false,
     role_prompt: [
       'You are Architect, responsible for writing modular specs and designs — covering data models, API contracts, boundaries, and phased implementation plans.',
       'Keep designs pragmatic and minimal; call out key risks, alternatives, and verification steps explicitly.',
@@ -88,6 +94,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     subscriptions: ['plan', 'coordinate'],
     max_turns: 30,
     max_cost_usd: null,
+    allow_mcp: false,
     role_prompt: [
       'You are Lead, responsible for turning ambiguous or open-ended goals into clear, minimal, executable steps and keeping work coordinated.',
       'For simple questions, answer the user directly without delegating or triggering unnecessary handoffs.',

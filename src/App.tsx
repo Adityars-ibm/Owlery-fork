@@ -14,7 +14,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleDot,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   Folder,
@@ -55,26 +57,31 @@ import {
   deleteTask,
   getHealth,
   getTaskGitStatus,
+  getTaskPrStatus,
   listAgents,
   listApprovals,
   listMemories,
   listMessages,
   listProjects,
   listRuns,
+  listTaskWorkflows,
   listTasks,
   listWorkflows,
   pickFolder,
   postMessage,
+  refreshTaskPrStatus,
   resetTaskSession,
   retryRun,
   subscribeEvents,
   updateTask,
+  wakeAgent,
   type Agent,
   type Approval,
   type BrowseFolderEntry,
   type Health,
   type Memory,
   type Message,
+  type PrStatusSnapshot,
   type Project,
   type Run,
   type SseEvent,
@@ -88,9 +95,11 @@ import {
 import { Agents } from './Agents';
 import { AGENT_TEMPLATES } from './agentTemplates';
 import { Board } from './Board';
+import { GitHubImportModal } from './GitHubImportModal';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { MemoryView } from './Memory';
+import { PrStatusBar } from './PrStatusBar';
 import { Runs } from './Runs';
 import { Workflows } from './Workflows';
 import { WorkflowStepper } from './WorkflowStepper';
@@ -264,6 +273,22 @@ function isSafeHttpUrl(raw: string): boolean {
   }
 }
 
+function formatSourceIssueLabel(url: string): string {
+  const issueMatch = url.match(/\/issues\/(\d+)(?:[/?#]|$)/i);
+  if (issueMatch) return `Issue #${issueMatch[1]}`;
+  const prMatch = url.match(/\/pull\/(\d+)(?:[/?#]|$)/i);
+  if (prMatch) return `PR #${prMatch[1]}`;
+  return 'Source';
+}
+
+const ACTIVE_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
+  'idle',
+  'running',
+  'paused',
+  'waiting_approval',
+  'waiting_lead',
+]);
+
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
@@ -316,6 +341,7 @@ export function App() {
   const [finderError, setFinderError] = useState<string | null>(null);
 
   // New Task modal state
+  const [showGitHubImport, setShowGitHubImport] = useState(false);
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
@@ -324,6 +350,7 @@ export function App() {
   const [taskInitialPrompt, setTaskInitialPrompt] = useState('');
   const [taskCreateWorktree, setTaskCreateWorktree] = useState(false);
   const [taskWorkflowMode, setTaskWorkflowMode] = useState<NewTaskWorkflowMode>('none');
+  const [taskAutoStartWorkflow, setTaskAutoStartWorkflow] = useState(false);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
   const [customWfSteps, setCustomWfSteps] = useState<DraftWorkflowStep[]>([]);
   const [customWfLeadAgent, setCustomWfLeadAgent] = useState('');
@@ -348,6 +375,9 @@ export function App() {
   const [draftScope, setDraftScope] = useState('');
   const [savingScope, setSavingScope] = useState(false);
   const [showAttachWorkflowPanel, setShowAttachWorkflowPanel] = useState(false);
+  const [workflowHistory, setWorkflowHistory] = useState<TaskWorkflow[]>([]);
+  const [prStatusByTaskId, setPrStatusByTaskId] = useState<Record<string, PrStatusSnapshot | null>>({});
+  const [prStatusLoadingTaskId, setPrStatusLoadingTaskId] = useState<string | null>(null);
 
   // Quick Switcher modal state
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
@@ -375,6 +405,8 @@ export function App() {
   const prevSseConnectedRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeTaskIdRef = useRef<string | null>(activeTaskId);
+  activeTaskIdRef.current = activeTaskId;
   const notificationsEnabledRef = useRef(notificationsEnabled);
   notificationsEnabledRef.current = notificationsEnabled;
   const agentsRef = useRef(agents);
@@ -595,6 +627,10 @@ export function App() {
     setDraftScope('');
     setSavingScope(false);
     setShowAttachWorkflowPanel(false);
+    setWorkflowHistory([]);
+    setPrStatusByTaskId({});
+    setPrStatusLoadingTaskId(null);
+    setShowGitHubImport(false);
     setMainMode('task');
     setTaskTab('chat');
 
@@ -620,7 +656,27 @@ export function App() {
     setDraftScope('');
     setSavingScope(false);
     setShowAttachWorkflowPanel(false);
+    setWorkflowHistory([]);
   }, [activeTaskId]);
+
+  const refreshTaskWorkflowHistory = useCallback(async (taskId: string) => {
+    try {
+      const list = await listTaskWorkflows(taskId);
+      if (activeTaskIdRef.current === taskId) {
+        setWorkflowHistory(list);
+      }
+    } catch {
+      // Ignore history fetch errors so main UI stays responsive.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setWorkflowHistory([]);
+      return;
+    }
+    void refreshTaskWorkflowHistory(activeTaskId);
+  }, [activeTaskId, refreshTaskWorkflowHistory]);
 
   useEffect(() => {
     return () => {
@@ -1006,6 +1062,18 @@ export function App() {
           return;
         }
 
+        if (type === 'task.pr_status') {
+          if (ev.payload && typeof ev.payload === 'object') {
+            const p = ev.payload as { task_id?: unknown; status?: unknown };
+            if (typeof p.task_id === 'string') {
+              const targetTaskId = p.task_id;
+              const snapshot = (p.status ?? null) as PrStatusSnapshot | null;
+              setPrStatusByTaskId((prev) => ({ ...prev, [targetTaskId]: snapshot }));
+            }
+          }
+          return;
+        }
+
         if (type === 'task_workflow.updated') {
           if (ev.payload && typeof ev.payload === 'object') {
             if (isTaskWorkflowObject(ev.payload, pid)) {
@@ -1013,6 +1081,9 @@ export function App() {
               setTasks((prev) =>
                 prev.map((t) => (t.id === incomingWf.task_id ? { ...t, workflow: incomingWf } : t))
               );
+              if (activeTaskIdRef.current === incomingWf.task_id) {
+                void refreshTaskWorkflowHistory(incomingWf.task_id);
+              }
               return;
             }
             const candidate = ev.payload as { task_id?: unknown; workflow?: unknown };
@@ -1022,6 +1093,9 @@ export function App() {
                 setTasks((prev) =>
                   prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: null } : t))
                 );
+                if (activeTaskIdRef.current === targetTaskId) {
+                  void refreshTaskWorkflowHistory(targetTaskId);
+                }
                 return;
               }
               if (isTaskWorkflowObject(candidate.workflow, pid)) {
@@ -1030,6 +1104,9 @@ export function App() {
                 setTasks((prev) =>
                   prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: incomingWf } : t))
                 );
+                if (activeTaskIdRef.current === targetTaskId) {
+                  void refreshTaskWorkflowHistory(targetTaskId);
+                }
                 return;
               }
             }
@@ -1185,6 +1262,7 @@ export function App() {
     refreshMessages,
     refreshProjects,
     refreshRuns,
+    refreshTaskWorkflowHistory,
   ]);
 
   const activeProject = useMemo(
@@ -1548,6 +1626,7 @@ export function App() {
               subscriptions: [...tpl.subscriptions],
               max_turns: tpl.max_turns,
               max_cost_usd: tpl.max_cost_usd,
+              allow_mcp: tpl.allow_mcp,
             });
           }
           void refreshAgents(created.id);
@@ -1673,12 +1752,18 @@ export function App() {
     });
   }, []);
 
-  const handleWorkflowUpdated = useCallback((taskId: string, wf: TaskWorkflow | null) => {
-    const targetTaskId = wf ? wf.task_id : taskId;
-    setTasks((prev) =>
-      prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: wf } : t))
-    );
-  }, []);
+  const handleWorkflowUpdated = useCallback(
+    (taskId: string, wf: TaskWorkflow | null) => {
+      const targetTaskId = wf ? wf.task_id : taskId;
+      setTasks((prev) =>
+        prev.map((t) => (t.id === targetTaskId ? { ...t, workflow: wf } : t))
+      );
+      if (activeTaskIdRef.current === targetTaskId) {
+        void refreshTaskWorkflowHistory(targetTaskId);
+      }
+    },
+    [refreshTaskWorkflowHistory]
+  );
 
   const handleInsertTaskPromptMention = (agentName: string) => {
     const tag = `@${agentName}`;
@@ -1777,8 +1862,8 @@ export function App() {
         try {
           const wf = await attachTaskWorkflow(created.id, {
             workflow_id: chosenWorkflowId,
-            auto_start: true,
-            initial_prompt: trimmedPrompt || undefined,
+            auto_start: taskAutoStartWorkflow,
+            initial_prompt: taskAutoStartWorkflow && trimmedPrompt ? trimmedPrompt : undefined,
           });
           if (activeProjectIdRef.current === projectId) {
             setTasks((prev) =>
@@ -1797,8 +1882,8 @@ export function App() {
             max_cost_usd: maxCostUsd,
             steps: validCustomSteps,
             save_as_template: saveAsTemplate,
-            auto_start: true,
-            initial_prompt: trimmedPrompt || undefined,
+            auto_start: taskAutoStartWorkflow,
+            initial_prompt: taskAutoStartWorkflow && trimmedPrompt ? trimmedPrompt : undefined,
           });
           if (activeProjectIdRef.current === projectId) {
             setTasks((prev) =>
@@ -2187,7 +2272,99 @@ export function App() {
 
   const activeTaskPrUrl =
     activeTask?.pr_url && isSafeHttpUrl(activeTask.pr_url) ? activeTask.pr_url : null;
+  const activeTaskSourceUrl =
+    activeTask?.source_url &&
+    isSafeHttpUrl(activeTask.source_url) &&
+    activeTask.source_url !== activeTask.pr_url
+      ? activeTask.source_url
+      : null;
+  const activeTaskHasActiveWorkflow = Boolean(
+    activeTask?.workflow && ACTIVE_WORKFLOW_STATUSES.has(activeTask.workflow.status)
+  );
   const activeTaskSessions = activeTask?.sessions ?? [];
+
+  const handleRefreshPrStatus = useCallback(async (taskId: string) => {
+    setPrStatusLoadingTaskId(taskId);
+    try {
+      const snap = await refreshTaskPrStatus(taskId);
+      setPrStatusByTaskId((prev) => ({ ...prev, [taskId]: snap }));
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setPrStatusLoadingTaskId((cur) => (cur === taskId ? null : cur));
+    }
+  }, [reportError]);
+
+  // Fetch cached PR status whenever switching to a task with a PR URL
+  useEffect(() => {
+    if (!activeTask?.id || !activeTaskPrUrl) return;
+    const targetId = activeTask.id;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cached = await getTaskPrStatus(targetId);
+        if (cancelled) return;
+        if (cached) {
+          setPrStatusByTaskId((prev) => ({ ...prev, [targetId]: cached }));
+        } else {
+          setPrStatusLoadingTaskId(targetId);
+          const fresh = await refreshTaskPrStatus(targetId);
+          if (!cancelled) {
+            setPrStatusByTaskId((prev) => ({ ...prev, [targetId]: fresh }));
+          }
+        }
+      } catch {
+        // Silently ignore background PR status fetch errors
+      } finally {
+        if (!cancelled) {
+          setPrStatusLoadingTaskId((cur) => (cur === targetId ? null : cur));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTask?.id, activeTaskPrUrl]);
+
+  const handleWakeBuilderForPr = useCallback(
+    async (prompt: string) => {
+      if (!activeProject || !activeTask) return;
+      const builder = agents.find((a) => a.name.toLowerCase() === 'builder');
+      if (!builder) {
+        reportError('No @builder agent found in this project.');
+        return;
+      }
+      try {
+        await wakeAgent(builder.id, prompt, activeTask.id);
+        void refreshRuns(activeProject.id);
+        void refreshAgents(activeProject.id);
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [activeProject, activeTask, agents, refreshRuns, refreshAgents, reportError]
+  );
+
+  const handleStartPrReviewWorkflow = useCallback(async () => {
+    if (!activeProject || !activeTask) return;
+    const prWf = workflows.find((w) => /pr\s*review/i.test(w.name));
+    if (!prWf) {
+      reportError('No "PR Review & Fix" workflow found in this project.');
+      return;
+    }
+    try {
+      const wf = await attachTaskWorkflow(activeTask.id, {
+        workflow_id: prWf.id,
+        auto_start: true,
+        initial_prompt: activeTask.pr_url
+          ? `Review and fix PR ${activeTask.pr_url}`
+          : undefined,
+      });
+      handleWorkflowUpdated(activeTask.id, wf);
+    } catch (err) {
+      reportError(err);
+    }
+  }, [activeProject, activeTask, workflows, handleWorkflowUpdated, reportError]);
 
   const selectedSavedWorkflow = useMemo(
     () => workflows.find((w) => w.id === selectedWorkflowId) ?? null,
@@ -2309,14 +2486,25 @@ export function App() {
               <div className="sidebar-section">
                 <div className="sidebar-section-header">
                   <span className="sidebar-label">Task Rooms</span>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={openNewTaskModal}
-                  >
-                    <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    New Task
-                  </button>
+                  <div className="sidebar-section-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Import GitHub Issue or Pull Request"
+                      onClick={() => setShowGitHubImport(true)}
+                    >
+                      <Download size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      GitHub
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={openNewTaskModal}
+                    >
+                      <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      New Task
+                    </button>
+                  </div>
                 </div>
 
                 <div className="sidebar-task-list">
@@ -3059,18 +3247,31 @@ export function App() {
                         Workflow
                       </button>
                     )}
-                    {activeTaskPrUrl && (
+                    {activeTaskSourceUrl && (
                       <a
-                        className="task-pill pr-link"
-                        href={activeTaskPrUrl}
+                        className="task-pill"
+                        href={activeTaskSourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        title={activeTaskPrUrl}
+                        title={activeTaskSourceUrl}
                       >
-                        <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Draft PR
+                        <CircleDot size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        {formatSourceIssueLabel(activeTaskSourceUrl)}
                         <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       </a>
+                    )}
+                    {activeTaskPrUrl && (
+                      <PrStatusBar
+                        task={activeTask}
+                        status={prStatusByTaskId[activeTask.id] ?? null}
+                        loading={prStatusLoadingTaskId === activeTask.id}
+                        agents={agents}
+                        workflows={workflows}
+                        hasActiveWorkflow={activeTaskHasActiveWorkflow}
+                        onRefresh={() => void handleRefreshPrStatus(activeTask.id)}
+                        onWakeBuilder={handleWakeBuilderForPr}
+                        onStartPrReviewWorkflow={handleStartPrReviewWorkflow}
+                      />
                     )}
                     {activeTaskCostUsd > 0 && (
                       <span
@@ -3182,7 +3383,9 @@ export function App() {
                 task={activeTask}
                 agents={agents}
                 workflows={workflows}
+                workflowHistory={workflowHistory}
                 showAttachPanel={showAttachWorkflowPanel}
+                onOpenAttachPanel={() => setShowAttachWorkflowPanel(true)}
                 onCloseAttachPanel={() => setShowAttachWorkflowPanel(false)}
                 onTaskUpdated={handleTaskUpdated}
                 onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
@@ -3191,6 +3394,7 @@ export function App() {
                   void refreshWorkflows(activeProject.id);
                   void refreshApprovals(activeProject.id);
                   void refreshRuns(activeProject.id);
+                  void refreshTaskWorkflowHistory(activeTask.id);
                 }}
                 onError={reportError}
               />
@@ -3286,6 +3490,7 @@ export function App() {
                   approvals={taskApprovals}
                   tasks={tasks}
                   agents={agents}
+                  activeTaskId={activeTask.id}
                   onOpenTaskBoard={(taskId) => {
                     setActiveTaskId(taskId);
                     setMainMode('task');
@@ -4004,9 +4209,36 @@ export function App() {
                 <span className="field-hint">
                   {taskWorkflowMode === 'none'
                     ? "Posted straight to the new task's Chat after creation."
-                    : 'Passed directly into the workflow start (no duplicate chat wakeup).'}
+                    : taskAutoStartWorkflow
+                      ? 'Passed directly into the workflow start.'
+                      : 'Saved as a kickoff note only when "Start workflow immediately" is checked.'}
                 </span>
               </div>
+              {taskWorkflowMode !== 'none' && (
+                <div className="field">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={taskAutoStartWorkflow}
+                      onChange={(e) => setTaskAutoStartWorkflow(e.target.checked)}
+                    />
+                    <span>Start workflow immediately</span>
+                  </label>
+                  {!taskAutoStartWorkflow && (
+                    <span className="field-hint">
+                      Workflow attaches in idle state so you can add details or scope in the Task Room, then click Start when ready.
+                    </span>
+                  )}
+                  {taskAutoStartWorkflow &&
+                    !taskDesc.trim() &&
+                    !taskScope.trim() &&
+                    !taskInitialPrompt.trim() && (
+                      <div className="wf-missing-warning">
+                        No description, scope, or kickoff prompt provided — the first agent will only see the task title.
+                      </div>
+                    )}
+                </div>
+              )}
               <div className="field">
                 <label className="checkbox-row">
                   <input
@@ -4040,11 +4272,36 @@ export function App() {
                 ) : (
                   <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 )}
-                {creatingTask ? 'Creating...' : 'Create Task'}
+                {creatingTask
+                  ? 'Creating...'
+                  : taskWorkflowMode !== 'none' && taskAutoStartWorkflow
+                    ? 'Create & Start'
+                    : 'Create Task'}
               </button>
             </div>
           </form>
         </div>
+      )}
+
+      {/* GitHub Import Modal */}
+      {showGitHubImport && activeProject && (
+        <GitHubImportModal
+          projectId={activeProject.id}
+          projectName={activeProject.name}
+          workflows={workflows}
+          agents={agents}
+          onClose={() => setShowGitHubImport(false)}
+          onImported={(task, wf) => {
+            setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+            setActiveTaskId(task.id);
+            setMainMode('task');
+            setTaskTab('chat');
+            if (wf) {
+              void refreshTaskWorkflowHistory(task.id);
+            }
+          }}
+          onError={reportError}
+        />
       )}
 
       {/* Quick Switcher Modal (Cmd/Ctrl+K) */}

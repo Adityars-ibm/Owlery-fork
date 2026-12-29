@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -11,6 +11,7 @@ import {
   Clock,
   FastForward,
   GitBranch,
+  History,
   Loader2,
   Pause,
   Play,
@@ -49,13 +50,21 @@ interface WorkflowStepperProps {
   task: Task;
   agents: Agent[];
   workflows: Workflow[];
+  workflowHistory?: TaskWorkflow[];
   showAttachPanel?: boolean;
+  onOpenAttachPanel?: () => void;
   onCloseAttachPanel?: () => void;
   onTaskUpdated: (task: Task) => void;
   onWorkflowUpdated: (wf: TaskWorkflow | null) => void;
   onRefresh: () => void;
   onError: (err: unknown) => void;
 }
+
+const TERMINAL_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+]);
 
 type AttachMode = 'saved' | 'custom';
 
@@ -164,7 +173,9 @@ export function WorkflowStepper({
   task,
   agents,
   workflows,
+  workflowHistory = [],
   showAttachPanel = false,
+  onOpenAttachPanel,
   onCloseAttachPanel,
   onTaskUpdated: _onTaskUpdated,
   onWorkflowUpdated,
@@ -172,11 +183,29 @@ export function WorkflowStepper({
   onError,
 }: WorkflowStepperProps) {
   const isDone = task.status === 'done';
-  const workflow = task.workflow ?? null;
+  const latestWorkflow = task.workflow ?? null;
+  const isTerminalWorkflow = Boolean(
+    latestWorkflow && TERMINAL_WORKFLOW_STATUSES.has(latestWorkflow.status)
+  );
 
   // Workflow strip & drawer state
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const workflow = useMemo(() => {
+    if (selectedHistoryId) {
+      const found = workflowHistory.find((w) => w.id === selectedHistoryId);
+      if (found) return found;
+    }
+    return latestWorkflow;
+  }, [selectedHistoryId, workflowHistory, latestWorkflow]);
+
+  const isViewingPastRun = Boolean(
+    workflow && latestWorkflow && workflow.id !== latestWorkflow.id
+  );
 
   // Inline Attach Workflow panel state
   const [attachMode, setAttachMode] = useState<AttachMode>(
@@ -193,10 +222,28 @@ export function WorkflowStepper({
   ]);
   const [attaching, setAttaching] = useState(false);
 
-  // Collapse details drawer when switching tasks
+  // Collapse details drawer and reset history selection when switching tasks
   useEffect(() => {
     setDetailsOpen(false);
+    setSelectedHistoryId(null);
+    setHistoryMenuOpen(false);
   }, [task.id]);
+
+  // Reset history selection when a new latest workflow is attached
+  useEffect(() => {
+    setSelectedHistoryId(null);
+  }, [latestWorkflow?.id]);
+
+  useEffect(() => {
+    if (!historyMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(e.target as Node)) {
+        setHistoryMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [historyMenuOpen]);
 
   // Reset inline attach draft whenever the attach panel is opened
   useEffect(() => {
@@ -353,7 +400,9 @@ export function WorkflowStepper({
     }
   };
 
-  if (!workflow && !showAttachPanel) {
+  const canShowAttachPanel = showAttachPanel && (!latestWorkflow || isTerminalWorkflow);
+
+  if (!workflow && !canShowAttachPanel) {
     return null;
   }
 
@@ -367,7 +416,7 @@ export function WorkflowStepper({
   const canSubmitAttach = !attaching && (canAttachSaved || canAttachCustom);
 
   const renderPrimaryAction = () => {
-    if (!workflow || isDone) return null;
+    if (!workflow || isDone || isViewingPastRun) return null;
 
     if (workflow.status === 'idle') {
       return (
@@ -446,7 +495,7 @@ export function WorkflowStepper({
 
   return (
     <div className="wf-room-bar">
-      {workflow ? (
+      {workflow && (
         <div className={`wf-stepper${detailsOpen ? ' is-expanded' : ''}`}>
           {/* Slim single-line horizontal strip (~36px) */}
           <div className="wf-stepper-strip">
@@ -529,6 +578,60 @@ export function WorkflowStepper({
 
             <div className="wf-stepper-actions">
               {renderPrimaryAction()}
+              {!isViewingPastRun && isTerminalWorkflow && !isDone && !canShowAttachPanel && onOpenAttachPanel && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary wf-strip-action-btn"
+                  onClick={onOpenAttachPanel}
+                >
+                  <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  Run another workflow
+                </button>
+              )}
+              {workflowHistory.length > 1 && (
+                <div className="wf-history-wrap" ref={historyMenuRef}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm btn-ghost wf-history-btn${historyMenuOpen ? ' active' : ''}`}
+                    aria-expanded={historyMenuOpen}
+                    onClick={() => setHistoryMenuOpen((v) => !v)}
+                    title="View previous workflow runs for this task"
+                  >
+                    <History size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    History ({workflowHistory.length})
+                  </button>
+                  {historyMenuOpen && (
+                    <div className="wf-history-menu" role="menu">
+                      {workflowHistory.map((item, idx) => {
+                        const isSelected = workflow?.id === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="menuitem"
+                            className={`wf-history-item${isSelected ? ' active' : ''}`}
+                            onClick={() => {
+                              setSelectedHistoryId(
+                                latestWorkflow && item.id === latestWorkflow.id ? null : item.id
+                              );
+                              setHistoryMenuOpen(false);
+                            }}
+                          >
+                            <span className="wf-history-item-name">
+                              {idx === 0 ? `${item.name} (latest)` : item.name}
+                            </span>
+                            <span
+                              className={`badge badge-status wf-status-pill ${statusBadgeClass(item.status)}`}
+                            >
+                              {statusLabel(item.status)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
               <button
                 type="button"
                 className={`wf-expand-btn${attachedMissingAgents.length > 0 ? ' has-warning' : ''}`}
@@ -551,6 +654,20 @@ export function WorkflowStepper({
               </button>
             </div>
           </div>
+
+          {/* Past run indicator banner */}
+          {isViewingPastRun && (
+            <div className="wf-past-banner">
+              <span>Viewing past workflow run</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost wf-strip-action-btn"
+                onClick={() => setSelectedHistoryId(null)}
+              >
+                Back to latest
+              </button>
+            </div>
+          )}
 
           {/* Compact error line kept visible right under the strip */}
           {workflow.last_error && (
@@ -579,7 +696,7 @@ export function WorkflowStepper({
                   )}
                 </div>
 
-                {!isDone && (
+                {!isDone && !isViewingPastRun && (
                   <div className="wf-details-actions">
                     {workflow.status === 'paused' && (
                       <button
@@ -706,7 +823,8 @@ export function WorkflowStepper({
             </div>
           )}
         </div>
-      ) : (
+      )}
+      {canShowAttachPanel && (
         <div className="wf-attach-wrap">
           <div className="wf-attach-panel">
             <div className="wf-attach-header">

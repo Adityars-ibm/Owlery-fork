@@ -217,9 +217,177 @@ describe('Workflows DB & Migrations', () => {
       const db = createDb(dbPath)
       try {
         assert.equal(db.getTask('t1')?.scope, '')
+        assert.equal(db.getTask('t1')?.source_url, null)
         assert.equal(db.getApproval('a1')?.workflow_step_index, null)
         assert.equal(db.listWorkflows('p1').length, 0)
         assert.equal(db.getTaskWorkflow('t1'), null)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('migrates existing DB with UNIQUE(task_id) on task_workflows while preserving rows and enforcing single active workflow', async () => {
+    await withTempDir((dir) => {
+      const dbPath = path.join(dir, 'unique-task-workflows.sqlite')
+      const raw = new DatabaseSync(dbPath)
+      raw.exec(`
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', branch_name TEXT, worktree_path TEXT, pr_url TEXT, created_at TEXT NOT NULL, closed_at TEXT);
+        CREATE TABLE workflows (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', lead_agent TEXT, max_loops INTEGER NOT NULL DEFAULT 2, max_cost_usd REAL, steps TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE task_workflows (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+          workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+          name TEXT NOT NULL,
+          lead_agent TEXT,
+          status TEXT NOT NULL DEFAULT 'idle',
+          current_step_index INTEGER NOT NULL DEFAULT 0,
+          loop_count INTEGER NOT NULL DEFAULT 0,
+          max_loops INTEGER NOT NULL DEFAULT 2,
+          max_cost_usd REAL,
+          steps TEXT NOT NULL DEFAULT '[]',
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+      `)
+      raw.prepare('INSERT INTO projects VALUES (?, ?, ?, ?, ?)').run('p1', 'Proj', dir, '', '2026-01-01T00:00:00Z')
+      raw.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)').run('t1', 'p1', 'Task 1', '', '', 'open', '2026-01-01T00:00:00Z')
+      raw.prepare(
+        `INSERT INTO task_workflows
+          (id, project_id, task_id, workflow_id, name, lead_agent, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, NULL, ?, NULL, ?, 0, 0, 2, NULL, ?, NULL, ?, ?, ?)`,
+      ).run(
+        'wf-legacy-1',
+        'p1',
+        't1',
+        'Build Feature',
+        'completed',
+        JSON.stringify([{ agent: 'builder', gate: 'auto', status: 'completed', attempts: 1 }]),
+        '2026-01-01T00:00:00Z',
+        '2026-01-01T00:05:00Z',
+        '2026-01-01T00:05:00Z',
+      )
+      raw.close()
+
+      // First open migrates table and preserves existing row
+      const db = createDb(dbPath)
+      try {
+        assert.equal(db.getTask('t1')?.source_url, null)
+        const legacyWf = db.getTaskWorkflow('t1')
+        assert.equal(legacyWf?.id, 'wf-legacy-1')
+        assert.equal(legacyWf?.status, 'completed')
+
+        // Now creating a second workflow on the same task succeeds!
+        const second = db.createTaskWorkflow({
+          project_id: 'p1',
+          task_id: 't1',
+          name: 'PR Review & Fix',
+          steps: [{ agent: 'reviewer', gate: 'auto' }],
+        })
+        assert.equal(second.status, 'idle')
+        assert.equal(db.getTaskWorkflow('t1')?.id, second.id)
+        assert.deepEqual(
+          db.listTaskWorkflows('t1').map((w) => w.id),
+          [second.id, 'wf-legacy-1'],
+        )
+
+        // Rejects a second simultaneous active workflow with 409
+        assert.throws(
+          () =>
+            db.createTaskWorkflow({
+              project_id: 'p1',
+              task_id: 't1',
+              name: 'Concurrent Active',
+              steps: [{ agent: 'builder', gate: 'auto' }],
+            }),
+          (err) => err.statusCode === 409,
+        )
+      } finally {
+        db.close()
+      }
+
+      // Re-opening is idempotent
+      const db2 = createDb(dbPath)
+      try {
+        assert.equal(db2.listTaskWorkflows('t1').length, 2)
+      } finally {
+        db2.close()
+      }
+    })
+  })
+
+  it('enforces single active workflow per task across active statuses and preserves history on delete', async () => {
+    await withTempDir((dir) => {
+      const db = createDb(path.join(dir, 'multi-wf.sqlite'))
+      try {
+        const project = db.createProject({ name: 'Multi', path: dir })
+        const task = db.createTask({ project_id: project.id, title: 'Lifecycle Task' })
+
+        const wf1 = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Run 1',
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+
+        // Every active status blocks creating another workflow with 409
+        for (const activeStatus of ['idle', 'running', 'paused', 'waiting_approval', 'waiting_lead']) {
+          db.updateTaskWorkflow(wf1.id, { status: activeStatus })
+          assert.throws(
+            () =>
+              db.createTaskWorkflow({
+                project_id: project.id,
+                task_id: task.id,
+                name: 'Blocked',
+                steps: [{ agent: 'reviewer', gate: 'auto' }],
+              }),
+            (err) => err.statusCode === 409,
+            `expected 409 when existing workflow is ${activeStatus}`,
+          )
+        }
+
+        // Terminal statuses (completed, failed, cancelled) allow creating a new workflow
+        db.updateTaskWorkflow(wf1.id, { status: 'failed', last_error: 'boom' })
+        const wf2 = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Run 2',
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf2.id)
+
+        db.updateTaskWorkflow(wf2.id, { status: 'cancelled' })
+        const wf3 = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Run 3',
+          steps: [{ agent: 'reviewer', gate: 'auto' }],
+        })
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf3.id)
+        assert.deepEqual(
+          db.listTaskWorkflows(task.id).map((w) => w.id),
+          [wf3.id, wf2.id, wf1.id],
+        )
+
+        // deleteTaskWorkflow deletes only the active/latest workflow without nuking history
+        assert.equal(db.deleteTaskWorkflow(task.id), true)
+        assert.deepEqual(
+          db.listTaskWorkflows(task.id).map((w) => w.id),
+          [wf2.id, wf1.id],
+        )
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf2.id)
+
+        // deleteTaskWorkflowById deletes a specific historical workflow
+        assert.equal(db.deleteTaskWorkflowById(wf1.id), true)
+        assert.equal(db.deleteTaskWorkflowById('missing-id'), false)
+        assert.deepEqual(
+          db.listTaskWorkflows(task.id).map((w) => w.id),
+          [wf2.id],
+        )
       } finally {
         db.close()
       }
@@ -1147,6 +1315,128 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(userMsgs.some((m) => m.author_name === 'lead' && m.body === 'Final review findings for user'))
         assert.ok(!userMsgs.some((m) => m.author_name === 'builder'))
         assert.ok(agentMsgs.some((m) => m.author_name === 'builder' && m.body === 'Builder intermediate output'))
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('runs a second workflow (PR Review & Fix) after the first completes while preserving history', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'sequential-wf.sqlite'))
+      const executed = []
+      const project = db.createProject({ name: 'Lifecycle', path: dir })
+      for (const name of ['builder', 'reviewer', 'lead']) {
+        db.createAgent({ project_id: project.id, name, role_prompt: `Role ${name}` })
+      }
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Full Lifecycle Task',
+        source_url: 'https://github.com/acme/repo/issues/7',
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            executed.push({
+              agent: input.agent.name,
+              workflowId: input.workflowContext?.workflowId ?? null,
+              stepIndex: input.workflowContext?.stepIndex ?? null,
+            })
+            return {
+              status: 'completed',
+              output: `${input.agent.name} finished ${input.workflowContext?.workflowName}`,
+              error: null,
+              costUsd: 0.01,
+              sessionId: null,
+            }
+          },
+          cancelRun: () => false,
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        // 1st workflow: Feature Build
+        const wf1 = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Feature Build',
+          steps: [{ agent: 'builder', gate: 'auto' }],
+        })
+        bus.startTaskWorkflow(task.id, 'Implement feature')
+        await bus.waitForIdle()
+
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf1.id)
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'completed')
+
+        // Guards: pause/complete on completed workflow throw 409; cancel is a no-op preserving 'completed'
+        assert.throws(() => bus.pauseTaskWorkflow(task.id, 'no'), (err) => err.statusCode === 409)
+        assert.throws(() => bus.completeTaskWorkflow(task.id, 'no'), (err) => err.statusCode === 409)
+        assert.equal(bus.cancelTaskWorkflow(task.id)?.status, 'completed')
+        assert.equal(db.getTaskWorkflowById(wf1.id)?.status, 'completed')
+
+        // 2nd workflow: PR Review & Fix with approval gate + send-back + advance + pause/resume
+        const wf2 = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'PR Review & Fix',
+          max_loops: 2,
+          steps: [
+            { agent: 'reviewer', gate: 'approval' },
+            { agent: 'builder', gate: 'auto' },
+          ],
+        })
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf2.id)
+
+        bus.startTaskWorkflow(task.id, 'Address PR review comments')
+        await bus.waitForIdle()
+
+        // Stopped at approval gate for wf2 step 0
+        assert.equal(db.getTaskWorkflow(task.id)?.id, wf2.id)
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'waiting_approval')
+
+        // Send-back on wf2
+        bus.sendBackTaskWorkflow(task.id, 'reviewer', 'Check edge case')
+        await bus.waitForIdle()
+        assert.equal(db.getTaskWorkflow(task.id)?.loop_count, 1)
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'waiting_approval')
+
+        // Pause & resume on wf2
+        bus.pauseTaskWorkflow(task.id, 'Hold on')
+        assert.equal(db.getTaskWorkflow(task.id)?.status, 'paused')
+
+        // Advance wf2 -> runs builder -> completes wf2
+        bus.advanceTaskWorkflow(task.id, 'Approved review findings')
+        await bus.waitForIdle()
+
+        const wf2Final = db.getTaskWorkflow(task.id)
+        assert.equal(wf2Final?.id, wf2.id)
+        assert.equal(wf2Final?.status, 'completed')
+        assert.ok(wf2Final?.completed_at)
+
+        // History preserves both workflows newest-first, and wf1 was never mutated
+        const history = db.listTaskWorkflows(task.id)
+        assert.deepEqual(
+          history.map((w) => ({ id: w.id, name: w.name, status: w.status })),
+          [
+            { id: wf2.id, name: 'PR Review & Fix', status: 'completed' },
+            { id: wf1.id, name: 'Feature Build', status: 'completed' },
+          ],
+        )
+        assert.equal(history[1].steps[0].attempts, 1)
+        assert.equal(history[0].steps[0].attempts, 2)
+        assert.equal(history[0].steps[1].attempts, 1)
+
+        // Verify executions targeted the right workflow IDs
+        assert.deepEqual(executed, [
+          { agent: 'builder', workflowId: wf1.id, stepIndex: 0 },
+          { agent: 'reviewer', workflowId: wf2.id, stepIndex: 0 },
+          { agent: 'reviewer', workflowId: wf2.id, stepIndex: 0 },
+          { agent: 'builder', workflowId: wf2.id, stepIndex: 1 },
+        ])
       } finally {
         db.close()
       }

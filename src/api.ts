@@ -17,6 +17,7 @@ export interface Agent {
   status: AgentStatus;
   max_turns: number | null;
   max_cost_usd: number | null;
+  allow_mcp: boolean;
   bob_session_id: string | null;
   created_at: string;
 }
@@ -53,6 +54,7 @@ export interface Task {
   branch_name: string | null;
   worktree_path: string | null;
   pr_url: string | null;
+  source_url?: string | null;
   created_at: string;
   closed_at: string | null;
   sessions?: TaskSession[];
@@ -63,6 +65,9 @@ export interface CreateTaskInput {
   title: string;
   description?: string;
   scope?: string;
+  source_url?: string | null;
+  pr_url?: string | null;
+  branch_name?: string | null;
   createWorktree?: boolean;
 }
 
@@ -72,6 +77,7 @@ export interface UpdateTaskInput {
   scope?: string;
   status?: TaskStatus;
   pr_url?: string | null;
+  source_url?: string | null;
 }
 
 export type WorkflowStepGate = 'auto' | 'approval' | 'lead';
@@ -248,6 +254,74 @@ export interface TaskGitStatus {
   diffStat: string;
 }
 
+export interface GitHubIssue {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  author: string;
+  labels: string[];
+  updatedAt: string;
+}
+
+export interface GitHubPullRequest {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  isDraft: boolean;
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  reviewDecision: string | null;
+  updatedAt: string;
+}
+
+export interface GitHubListResult<T> {
+  available: boolean;
+  items: T[];
+  error?: string;
+}
+
+export interface PrCheck {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  detailsUrl: string | null;
+}
+
+export interface PrReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submittedAt: string;
+}
+
+export type CiSummary = 'passing' | 'failing' | 'pending' | 'none';
+
+export interface PrStatusSnapshot {
+  url: string;
+  number: number;
+  title: string;
+  state: string;
+  isDraft: boolean;
+  mergeable: string | null;
+  reviewDecision: string | null;
+  headRefName: string;
+  baseRefName: string;
+  ciSummary: CiSummary;
+  checks: PrCheck[];
+  failedChecks: PrCheck[];
+  pendingChecks: PrCheck[];
+  reviews: PrReview[];
+  latestFeedback: string | null;
+  fetchedAt: string;
+  error?: string | null;
+}
+
 export interface Health {
   ok: boolean;
   bobAvailable: boolean;
@@ -288,6 +362,7 @@ export interface CreateAgentInput {
   subscriptions?: string[];
   max_turns?: number | null;
   max_cost_usd?: number | null;
+  allow_mcp?: boolean;
 }
 
 export interface UpdateAgentInput {
@@ -297,6 +372,7 @@ export interface UpdateAgentInput {
   status?: AgentStatus;
   max_turns?: number | null;
   max_cost_usd?: number | null;
+  allow_mcp?: boolean;
   bob_session_id?: string | null;
 }
 
@@ -504,6 +580,47 @@ export async function deleteWorkflow(workflowId: string): Promise<void> {
 
 export function getTaskWorkflow(taskId: string): Promise<TaskWorkflow | null> {
   return apiFetch<TaskWorkflow | null>(`/api/tasks/${encodeURIComponent(taskId)}/workflow`);
+}
+
+export function listTaskWorkflows(taskId: string): Promise<TaskWorkflow[]> {
+  return apiFetch<TaskWorkflow[]>(`/api/tasks/${encodeURIComponent(taskId)}/workflows`);
+}
+
+export function listGitHubIssues(
+  projectId: string,
+  opts?: { assignee?: string; state?: 'open' | 'closed' | 'all' }
+): Promise<GitHubListResult<GitHubIssue>> {
+  const params = new URLSearchParams();
+  if (opts?.assignee) params.set('assignee', opts.assignee);
+  if (opts?.state) params.set('state', opts.state);
+  const qs = params.toString();
+  return apiFetch<GitHubListResult<GitHubIssue>>(
+    `/api/projects/${encodeURIComponent(projectId)}/github/issues${qs ? `?${qs}` : ''}`
+  );
+}
+
+export function listGitHubPrs(
+  projectId: string,
+  opts?: { filter?: 'review-requested' | 'mine' | 'all'; state?: 'open' | 'closed' | 'all' }
+): Promise<GitHubListResult<GitHubPullRequest>> {
+  const params = new URLSearchParams();
+  if (opts?.filter) params.set('filter', opts.filter);
+  if (opts?.state) params.set('state', opts.state);
+  const qs = params.toString();
+  return apiFetch<GitHubListResult<GitHubPullRequest>>(
+    `/api/projects/${encodeURIComponent(projectId)}/github/prs${qs ? `?${qs}` : ''}`
+  );
+}
+
+export function getTaskPrStatus(taskId: string): Promise<PrStatusSnapshot | null> {
+  return apiFetch<PrStatusSnapshot | null>(`/api/tasks/${encodeURIComponent(taskId)}/pr-status`);
+}
+
+export function refreshTaskPrStatus(taskId: string): Promise<PrStatusSnapshot | null> {
+  return apiFetch<PrStatusSnapshot | null>(
+    `/api/tasks/${encodeURIComponent(taskId)}/pr-status/refresh`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
 }
 
 export function attachTaskWorkflow(

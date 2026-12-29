@@ -939,4 +939,82 @@ describe('server/bob.ts', () => {
     assert.equal(attempt, 2)
     assert.ok(activities.includes('Resumed session failed — retrying fresh…'))
   })
+
+  it('omits --disable-mcp and removes mcp from --disable-tool-groups when allow_mcp is true', async () => {
+    let researcherArgs = []
+    let builderArgs = []
+    let call = 0
+    const runner = createBobRunner({
+      spawnFn: (_cmd, args) => {
+        call += 1
+        if (call === 1) researcherArgs = args
+        else builderArgs = args
+        const child = createFakeChild()
+        setImmediate(() => {
+          child.stdout.emit(
+            'data',
+            JSON.stringify({
+              type: 'result',
+              status: 'success',
+              last_message: 'ok',
+              stats: { session_costs: 0.01, task_id: `mcp-sess-${call}` },
+            }) + '\n',
+          )
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+
+    await runner.run({
+      runId: 'run-mcp-researcher',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a1',
+        project_id: 'p',
+        name: 'researcher',
+        role_prompt: 'Research',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        allow_mcp: true,
+        bob_session_id: null,
+        created_at: '',
+      },
+      prompt: 'check docs',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    assert.equal(researcherArgs.includes('--disable-mcp'), false)
+    assert.ok(researcherArgs.includes('--disable-subagents'))
+    assert.equal(researcherArgs[researcherArgs.indexOf('--disable-tool-groups') + 1], 'subagent')
+
+    await runner.run({
+      runId: 'run-mcp-builder',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a2',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        allow_mcp: true,
+        bob_session_id: null,
+        created_at: '',
+      },
+      prompt: 'build with mcp',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+
+    assert.equal(builderArgs.includes('--disable-mcp'), false)
+    assert.equal(builderArgs.includes('--disable-subagents'), false)
+    assert.equal(builderArgs.includes('--disable-tool-groups'), false)
+  })
 })

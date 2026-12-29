@@ -142,6 +142,7 @@ export interface Agent {
   status: AgentStatus
   max_turns: number | null
   max_cost_usd: number | null
+  allow_mcp: boolean
   bob_session_id: string | null
   created_at: string
 }
@@ -195,6 +196,7 @@ export interface Task {
   branch_name: string | null
   worktree_path: string | null
   pr_url: string | null
+  source_url: string | null
   created_at: string
   closed_at: string | null
 }
@@ -215,6 +217,7 @@ export interface CreateTaskInput {
   branch_name?: string | null
   worktree_path?: string | null
   pr_url?: string | null
+  source_url?: string | null
 }
 
 export interface UpdateTaskInput {
@@ -225,6 +228,7 @@ export interface UpdateTaskInput {
   branch_name?: string | null
   worktree_path?: string | null
   pr_url?: string | null
+  source_url?: string | null
   closed_at?: string | null
 }
 
@@ -278,6 +282,7 @@ export interface CreateAgentInput {
   status?: AgentStatus
   max_turns?: number | null
   max_cost_usd?: number | null
+  allow_mcp?: boolean
   bob_session_id?: string | null
 }
 
@@ -288,6 +293,7 @@ export interface UpdateAgentInput {
   status?: AgentStatus
   max_turns?: number | null
   max_cost_usd?: number | null
+  allow_mcp?: boolean
   bob_session_id?: string | null
 }
 
@@ -419,6 +425,7 @@ function toAgent(row: Record<string, unknown>): Agent {
     max_turns: row.max_turns === null || row.max_turns === undefined ? null : Number(row.max_turns),
     max_cost_usd:
       row.max_cost_usd === null || row.max_cost_usd === undefined ? null : Number(row.max_cost_usd),
+    allow_mcp: Boolean(row.allow_mcp),
     bob_session_id:
       row.bob_session_id === null || row.bob_session_id === undefined
         ? null
@@ -744,6 +751,8 @@ function toTask(row: Record<string, unknown>): Task {
         ? null
         : String(row.worktree_path),
     pr_url: row.pr_url === null || row.pr_url === undefined ? null : String(row.pr_url),
+    source_url:
+      row.source_url === null || row.source_url === undefined ? null : String(row.source_url),
     created_at: String(row.created_at),
     closed_at: row.closed_at === null || row.closed_at === undefined ? null : String(row.closed_at),
   }
@@ -822,6 +831,7 @@ export function createDb(dbPath?: string) {
       status TEXT NOT NULL DEFAULT 'idle',
       max_turns INTEGER,
       max_cost_usd REAL,
+      allow_mcp INTEGER NOT NULL DEFAULT 0,
       bob_session_id TEXT,
       created_at TEXT NOT NULL,
       UNIQUE(project_id, name)
@@ -837,6 +847,7 @@ export function createDb(dbPath?: string) {
       branch_name TEXT,
       worktree_path TEXT,
       pr_url TEXT,
+      source_url TEXT,
       created_at TEXT NOT NULL,
       closed_at TEXT
     );
@@ -860,7 +871,7 @@ export function createDb(dbPath?: string) {
     CREATE TABLE IF NOT EXISTS task_workflows (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
       name TEXT NOT NULL,
       lead_agent TEXT,
@@ -962,8 +973,15 @@ export function createDb(dbPath?: string) {
   if (!hasColumn('agents', 'bob_session_id')) {
     sqlite.exec('ALTER TABLE agents ADD COLUMN bob_session_id TEXT;')
   }
+  if (!hasColumn('agents', 'allow_mcp')) {
+    sqlite.exec('ALTER TABLE agents ADD COLUMN allow_mcp INTEGER NOT NULL DEFAULT 0;')
+    sqlite.exec("UPDATE agents SET allow_mcp = 1 WHERE LOWER(name) = 'researcher';")
+  }
   if (!hasColumn('tasks', 'scope')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN scope TEXT NOT NULL DEFAULT '';")
+  }
+  if (!hasColumn('tasks', 'source_url')) {
+    sqlite.exec('ALTER TABLE tasks ADD COLUMN source_url TEXT;')
   }
   if (!hasColumn('approvals', 'workflow_step_index')) {
     sqlite.exec('ALTER TABLE approvals ADD COLUMN workflow_step_index INTEGER;')
@@ -972,6 +990,54 @@ export function createDb(dbPath?: string) {
   const getRow = (sql: string, ...params: SQLInputValue[]): Record<string, unknown> | undefined => {
     return sqlite.prepare(sql).get(...params) as Record<string, unknown> | undefined
   }
+
+  const taskWorkflowsTableRow = getRow(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_workflows'",
+  )
+  const taskWorkflowsSql =
+    typeof taskWorkflowsTableRow?.sql === 'string' ? taskWorkflowsTableRow.sql : ''
+  if (/\btask_id\b[^,]*\bUNIQUE\b|\bUNIQUE\s*\(\s*task_id\s*\)/i.test(taskWorkflowsSql)) {
+    sqlite.exec('BEGIN IMMEDIATE;')
+    try {
+      sqlite.exec(`
+        CREATE TABLE task_workflows_new (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+          name TEXT NOT NULL,
+          lead_agent TEXT,
+          status TEXT NOT NULL DEFAULT 'idle',
+          current_step_index INTEGER NOT NULL DEFAULT 0,
+          loop_count INTEGER NOT NULL DEFAULT 0,
+          max_loops INTEGER NOT NULL DEFAULT 2,
+          max_cost_usd REAL,
+          steps TEXT NOT NULL DEFAULT '[]',
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO task_workflows_new
+          (id, project_id, task_id, workflow_id, name, lead_agent, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
+        SELECT
+          id, project_id, task_id, workflow_id, name, lead_agent, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at
+        FROM task_workflows;
+        DROP TABLE task_workflows;
+        ALTER TABLE task_workflows_new RENAME TO task_workflows;
+      `)
+      sqlite.exec('COMMIT;')
+    } catch (err) {
+      sqlite.exec('ROLLBACK;')
+      throw err
+    }
+  }
+
+  sqlite.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_task_workflows_one_active
+      ON task_workflows (task_id)
+      WHERE status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_lead');
+  `)
 
   const runSql = (sql: string, ...params: SQLInputValue[]) => {
     return sqlite.prepare(sql).run(...params)
@@ -1051,12 +1117,13 @@ export function createDb(dbPath?: string) {
     const status: AgentStatus = input.status ?? 'idle'
     const max_turns = input.max_turns === undefined ? null : input.max_turns
     const max_cost_usd = input.max_cost_usd === undefined ? null : input.max_cost_usd
+    const allow_mcp = input.allow_mcp ?? name.toLowerCase() === 'researcher'
     const bob_session_id = input.bob_session_id === undefined ? null : input.bob_session_id
 
     runSql(
       `INSERT INTO agents
-        (id, project_id, name, role_prompt, subscriptions, status, max_turns, max_cost_usd, bob_session_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, name, role_prompt, subscriptions, status, max_turns, max_cost_usd, allow_mcp, bob_session_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       name,
@@ -1065,6 +1132,7 @@ export function createDb(dbPath?: string) {
       status,
       max_turns,
       max_cost_usd,
+      allow_mcp ? 1 : 0,
       bob_session_id,
       created_at,
     )
@@ -1077,6 +1145,7 @@ export function createDb(dbPath?: string) {
       status,
       max_turns,
       max_cost_usd,
+      allow_mcp,
       bob_session_id,
       created_at,
     }
@@ -1106,12 +1175,14 @@ export function createDb(dbPath?: string) {
     const nextMaxTurns = input.max_turns !== undefined ? input.max_turns : existing.max_turns
     const nextMaxCostUsd =
       input.max_cost_usd !== undefined ? input.max_cost_usd : existing.max_cost_usd
+    const nextAllowMcp =
+      input.allow_mcp !== undefined ? Boolean(input.allow_mcp) : existing.allow_mcp
     const nextBobSessionId =
       input.bob_session_id !== undefined ? input.bob_session_id : existing.bob_session_id
 
     runSql(
       `UPDATE agents
-       SET name = ?, role_prompt = ?, subscriptions = ?, status = ?, max_turns = ?, max_cost_usd = ?, bob_session_id = ?
+       SET name = ?, role_prompt = ?, subscriptions = ?, status = ?, max_turns = ?, max_cost_usd = ?, allow_mcp = ?, bob_session_id = ?
        WHERE id = ?`,
       nextName,
       nextRolePrompt,
@@ -1119,6 +1190,7 @@ export function createDb(dbPath?: string) {
       nextStatus,
       nextMaxTurns,
       nextMaxCostUsd,
+      nextAllowMcp ? 1 : 0,
       nextBobSessionId,
       agentId,
     )
@@ -1130,6 +1202,7 @@ export function createDb(dbPath?: string) {
       status: nextStatus,
       max_turns: nextMaxTurns,
       max_cost_usd: nextMaxCostUsd,
+      allow_mcp: nextAllowMcp,
       bob_session_id: nextBobSessionId,
     }
   }
@@ -1297,12 +1370,13 @@ export function createDb(dbPath?: string) {
     const branch_name = input.branch_name ?? null
     const worktree_path = input.worktree_path ?? null
     const pr_url = input.pr_url ?? null
+    const source_url = input.source_url ?? null
     const closed_at = status === 'done' ? created_at : null
 
     runSql(
       `INSERT INTO tasks
-        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, created_at, closed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, source_url, created_at, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       title,
@@ -1312,6 +1386,7 @@ export function createDb(dbPath?: string) {
       branch_name,
       worktree_path,
       pr_url,
+      source_url,
       created_at,
       closed_at,
     )
@@ -1325,6 +1400,7 @@ export function createDb(dbPath?: string) {
       branch_name,
       worktree_path,
       pr_url,
+      source_url,
       created_at,
       closed_at,
     }
@@ -1345,6 +1421,7 @@ export function createDb(dbPath?: string) {
     const nextWorktreePath =
       input.worktree_path !== undefined ? input.worktree_path : existing.worktree_path
     const nextPrUrl = input.pr_url !== undefined ? input.pr_url : existing.pr_url
+    const nextSourceUrl = input.source_url !== undefined ? input.source_url : existing.source_url
     const nextClosedAt =
       input.closed_at !== undefined
         ? input.closed_at
@@ -1354,7 +1431,7 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE tasks
-       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, closed_at = ?
+       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, source_url = ?, closed_at = ?
        WHERE id = ?`,
       nextTitle,
       nextDescription,
@@ -1363,6 +1440,7 @@ export function createDb(dbPath?: string) {
       nextBranchName,
       nextWorktreePath,
       nextPrUrl,
+      nextSourceUrl,
       nextClosedAt,
       id,
     )
@@ -1375,6 +1453,7 @@ export function createDb(dbPath?: string) {
       branch_name: nextBranchName,
       worktree_path: nextWorktreePath,
       pr_url: nextPrUrl,
+      source_url: nextSourceUrl,
       closed_at: nextClosedAt,
     }
   }
@@ -1870,8 +1949,23 @@ export function createDb(dbPath?: string) {
 
   // Task Workflows (Instances)
   function getTaskWorkflow(taskId: string): TaskWorkflow | null {
-    const row = getRow('SELECT * FROM task_workflows WHERE task_id = ?', taskId)
+    const row = getRow(
+      `SELECT * FROM task_workflows
+       WHERE task_id = ?
+       ORDER BY CASE WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_lead') THEN 0 ELSE 1 END,
+                created_at DESC,
+                rowid DESC
+       LIMIT 1`,
+      taskId,
+    )
     return row ? toTaskWorkflow(row) : null
+  }
+
+  function listTaskWorkflows(taskId: string): TaskWorkflow[] {
+    return allRows(
+      'SELECT * FROM task_workflows WHERE task_id = ? ORDER BY created_at DESC, rowid DESC',
+      taskId,
+    ).map(toTaskWorkflow)
   }
 
   function getTaskWorkflowById(id: string): TaskWorkflow | null {
@@ -1882,9 +1976,14 @@ export function createDb(dbPath?: string) {
   function createTaskWorkflow(input: CreateTaskWorkflowInput): TaskWorkflow {
     const name = input.name.trim()
     if (!name) throw makeDbError('Workflow name is required', 400)
-    const existing = getTaskWorkflow(input.task_id)
-    if (existing) {
-      throw makeDbError('Task already has a workflow attached', 409)
+    const existingActive = getRow(
+      `SELECT id FROM task_workflows
+       WHERE task_id = ? AND status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_lead')
+       LIMIT 1`,
+      input.task_id,
+    )
+    if (existingActive) {
+      throw makeDbError('Task already has an active workflow', 409)
     }
     const lead_agent = normalizeLeadAgent(input.lead_agent)
     const max_loops = validateMaxLoops(input.max_loops)
@@ -2011,9 +2110,15 @@ export function createDb(dbPath?: string) {
     }
   }
 
-  function deleteTaskWorkflow(taskId: string): boolean {
-    const info = runSql('DELETE FROM task_workflows WHERE task_id = ?', taskId)
+  function deleteTaskWorkflowById(id: string): boolean {
+    const info = runSql('DELETE FROM task_workflows WHERE id = ?', id)
     return Number(info.changes) > 0
+  }
+
+  function deleteTaskWorkflow(taskId: string): boolean {
+    const target = getTaskWorkflow(taskId)
+    if (!target) return false
+    return deleteTaskWorkflowById(target.id)
   }
 
   function getTaskTotalCostUsd(taskId: string): number {
@@ -2075,10 +2180,12 @@ export function createDb(dbPath?: string) {
     updateWorkflow,
     deleteWorkflow,
     getTaskWorkflow,
+    listTaskWorkflows,
     getTaskWorkflowById,
     createTaskWorkflow,
     updateTaskWorkflow,
     deleteTaskWorkflow,
+    deleteTaskWorkflowById,
     getTaskTotalCostUsd,
   }
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs'
 import process from 'node:process'
 
 function fail(message) {
@@ -18,7 +19,8 @@ function parseArgs(argv) {
       arg === '--channel' ||
       arg === '--task' ||
       arg === '--next' ||
-      arg === '--next-prompt'
+      arg === '--next-prompt' ||
+      arg === '--brief-file'
     ) {
       const next = argv[i + 1]
       if (next === undefined) {
@@ -29,7 +31,9 @@ function parseArgs(argv) {
           ? 'board'
           : arg === '--next-prompt'
             ? 'nextPrompt'
-            : arg.slice(2)
+            : arg === '--brief-file'
+              ? 'briefFile'
+              : arg.slice(2)
       flags[key] = next
       i += 1
     } else if (arg === '--shared') {
@@ -48,6 +52,8 @@ function parseArgs(argv) {
       flags.next = arg.slice('--next='.length)
     } else if (arg.startsWith('--next-prompt=')) {
       flags.nextPrompt = arg.slice('--next-prompt='.length)
+    } else if (arg.startsWith('--brief-file=')) {
+      flags.briefFile = arg.slice('--brief-file='.length)
     } else {
       positionals.push(arg)
     }
@@ -168,9 +174,21 @@ async function main() {
 
   if (command === 'ask') {
     const [title, ...briefParts] = positionals
-    const brief = briefParts.join(' ').trim()
+    let brief = ''
+    if (flags.briefFile) {
+      try {
+        brief = fs.readFileSync(String(flags.briefFile), 'utf8').trim()
+      } catch (err) {
+        fail(`Failed to read --brief-file "${flags.briefFile}": ${err instanceof Error ? err.message : String(err)}`)
+      }
+    } else {
+      brief = briefParts.join(' ').trim()
+      if (brief && !brief.includes('\n') && brief.includes('\\n')) {
+        brief = brief.replace(/\\n/g, '\n').trim()
+      }
+    }
     if (!title || !brief) {
-      fail('Usage: owlery ask "<title>" "<brief>" [--next <agent>] [--next-prompt "<msg>"] [--event <type>] [--task <id>]')
+      fail('Usage: owlery ask "<title>" "<brief>" [--brief-file <path>] [--next <agent>] [--next-prompt "<msg>"] [--event <type>] [--task <id>]')
     }
     if (!agentName) {
       fail('Missing OWLERY_AGENT_NAME environment variable')

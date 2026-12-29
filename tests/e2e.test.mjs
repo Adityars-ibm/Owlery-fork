@@ -934,4 +934,201 @@ describe('Owlery HTTP E2E flow', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('supports multi-workflow runs per task, source_url, GitHub import endpoints, and PR status refresh', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-multi-gh-e2e-'))
+    const dbPath = path.join(dir, 'multi-gh.sqlite')
+
+    const ghExecFn = async (_bin, args) => {
+      if (args[0] === 'issue') {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 42,
+              title: 'Fix login race condition',
+              body: 'Details of the bug',
+              url: 'https://github.com/acme/owlery/issues/42',
+              state: 'OPEN',
+              author: { login: 'octocat' },
+              labels: [{ name: 'bug' }],
+              updatedAt: '2026-01-01T00:00:00Z',
+            },
+          ]),
+        }
+      }
+      if (args[0] === 'pr' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 99,
+              title: 'Add webhook retries',
+              body: 'Implements exponential backoff',
+              url: 'https://github.com/acme/owlery/pull/99',
+              state: 'OPEN',
+              isDraft: false,
+              headRefName: 'feat/webhook-retries',
+              baseRefName: 'main',
+              author: { login: 'alice' },
+              reviewDecision: 'REVIEW_REQUIRED',
+              updatedAt: '2026-01-02T00:00:00Z',
+            },
+          ]),
+        }
+      }
+      return { stdout: '[]' }
+    }
+
+    const fetchPrStatusFn = async (_repoPath, prUrl) => ({
+      url: prUrl,
+      number: 99,
+      title: 'Add webhook retries',
+      state: 'OPEN',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      reviewDecision: 'CHANGES_REQUESTED',
+      headRefName: 'feat/webhook-retries',
+      baseRefName: 'main',
+      ciSummary: 'failing',
+      checks: [
+        { name: 'unit-tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://ci.example/1' },
+      ],
+      failedChecks: [
+        { name: 'unit-tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://ci.example/1' },
+      ],
+      pendingChecks: [],
+      reviews: [
+        { id: 'rev-1', author: 'bob', state: 'CHANGES_REQUESTED', body: 'Please add timeout test', submittedAt: '2026-01-02T01:00:00Z' },
+      ],
+      latestFeedback: 'Please add timeout test',
+      fetchedAt: '2026-01-02T01:05:00Z',
+    })
+
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      ghBin: 'owlery-nonexistent-gh-bin',
+      ghExecFn,
+      fetchPrStatusFn,
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+      spawnFn: () =>
+        makeFakeChild({
+          type: 'result',
+          status: 'completed',
+          last_message: 'Step completed cleanly',
+          stats: { session_costs: 0.01 },
+        }),
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const projectRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'GitHubTest',
+        path: dir,
+      })
+      const projectId = projectRes.json.id
+
+      await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/agents`, {
+        name: 'builder',
+        role_prompt: 'Build.',
+      })
+      await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/agents`, {
+        name: 'reviewer',
+        role_prompt: 'Review.',
+      })
+
+      // 1. GitHub Issues & PRs endpoints
+      const issuesRes = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${projectId}/github/issues?assignee=@me&state=open`,
+      )
+      assert.equal(issuesRes.status, 200)
+      assert.equal(issuesRes.json.available, true)
+      assert.equal(issuesRes.json.items.length, 1)
+      assert.equal(issuesRes.json.items[0].number, 42)
+
+      const prsRes = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${projectId}/github/prs?filter=review-requested&state=open`,
+      )
+      assert.equal(prsRes.status, 200)
+      assert.equal(prsRes.json.available, true)
+      assert.equal(prsRes.json.items.length, 1)
+      assert.equal(prsRes.json.items[0].number, 99)
+
+      // 2. Create task with source_url, pr_url, branch_name
+      const taskRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+        title: 'PR #99: Add webhook retries',
+        source_url: 'https://github.com/acme/owlery/issues/42',
+        pr_url: 'https://github.com/acme/owlery/pull/99',
+        branch_name: 'feat/webhook-retries',
+        createWorktree: false,
+      })
+      assert.equal(taskRes.status, 201)
+      assert.equal(taskRes.json.source_url, 'https://github.com/acme/owlery/issues/42')
+      assert.equal(taskRes.json.pr_url, 'https://github.com/acme/owlery/pull/99')
+      assert.equal(taskRes.json.branch_name, 'feat/webhook-retries')
+      const taskId = taskRes.json.id
+
+      // 3. PR status cached (null) -> refresh -> cached populated
+      const initialStatus = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/pr-status`)
+      assert.equal(initialStatus.status, 200)
+      assert.equal(initialStatus.json, null)
+
+      const refreshed = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/pr-status/refresh`)
+      assert.equal(refreshed.status, 200)
+      assert.equal(refreshed.json.number, 99)
+      assert.equal(refreshed.json.ciSummary, 'failing')
+      assert.equal(refreshed.json.reviewDecision, 'CHANGES_REQUESTED')
+
+      const cachedAfter = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/pr-status`)
+      assert.equal(cachedAfter.status, 200)
+      assert.equal(cachedAfter.json.number, 99)
+
+      // 4. Multi-workflow lifecycle: attach 1st workflow -> reject 2nd active with 409 -> complete 1st -> attach 2nd -> list returns both newest-first
+      const wf1Res = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+        name: 'Feature Build',
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+      assert.equal(wf1Res.status, 201)
+
+      const conflictRes = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+        name: 'Duplicate Active',
+        steps: [{ agent: 'reviewer', gate: 'auto' }],
+      })
+      assert.equal(conflictRes.status, 409)
+
+      const startRes = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/workflow/start`, {
+        prompt: 'Implement it',
+      })
+      assert.equal(startRes.status, 200)
+      await app.bus.waitForIdle()
+
+      const wf1Done = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/workflow`)
+      assert.equal(wf1Done.status, 200)
+      assert.equal(wf1Done.json.status, 'completed')
+
+      const wf2Res = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
+        name: 'PR Review & Fix',
+        steps: [{ agent: 'reviewer', gate: 'auto' }],
+      })
+      assert.equal(wf2Res.status, 201)
+      assert.equal(wf2Res.json.name, 'PR Review & Fix')
+
+      const historyRes = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/workflows`)
+      assert.equal(historyRes.status, 200)
+      assert.equal(historyRes.json.length, 2)
+      assert.equal(historyRes.json[0].id, wf2Res.json.id)
+      assert.equal(historyRes.json[1].id, wf1Res.json.id)
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

@@ -465,4 +465,69 @@ describe('server/db.ts', () => {
       assert.deepEqual(db.listApprovals(p.id), [])
     })
   })
+
+  it('defaults allow_mcp to true for researcher and false for other agents, and allows toggling', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'McpProj', path: '/tmp/mcp' })
+      const researcher = db.createAgent({
+        project_id: p.id,
+        name: 'researcher',
+        role_prompt: 'Research docs',
+      })
+      const builder = db.createAgent({
+        project_id: p.id,
+        name: 'builder',
+        role_prompt: 'Build code',
+      })
+      const customEnabled = db.createAgent({
+        project_id: p.id,
+        name: 'architect',
+        role_prompt: 'Design',
+        allow_mcp: true,
+      })
+
+      assert.equal(researcher.allow_mcp, true)
+      assert.equal(builder.allow_mcp, false)
+      assert.equal(customEnabled.allow_mcp, true)
+
+      const toggled = db.updateAgent(researcher.id, { allow_mcp: false })
+      assert.equal(toggled?.allow_mcp, false)
+      assert.equal(db.getAgent(researcher.id)?.allow_mcp, false)
+
+      const builderOn = db.updateAgent(builder.id, { allow_mcp: true })
+      assert.equal(builderOn?.allow_mcp, true)
+      assert.equal(db.getAgent(builder.id)?.allow_mcp, true)
+    })
+  })
+
+  it('round-trips optional source_url on tasks', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'SourceProj', path: '/tmp/source' })
+
+      const tDefault = db.createTask({
+        project_id: p.id,
+        title: 'No source URL',
+      })
+      assert.equal(tDefault.source_url, null)
+      assert.equal(db.getTask(tDefault.id)?.source_url, null)
+
+      const tWithSource = db.createTask({
+        project_id: p.id,
+        title: 'From GitHub Issue',
+        source_url: 'https://github.com/acme/repo/issues/42',
+      })
+      assert.equal(tWithSource.source_url, 'https://github.com/acme/repo/issues/42')
+      assert.equal(db.getTask(tWithSource.id)?.source_url, 'https://github.com/acme/repo/issues/42')
+
+      const updated = db.updateTask(tDefault.id, {
+        source_url: 'https://github.com/acme/repo/pull/101',
+      })
+      assert.equal(updated?.source_url, 'https://github.com/acme/repo/pull/101')
+      assert.equal(db.getTask(tDefault.id)?.source_url, 'https://github.com/acme/repo/pull/101')
+
+      const cleared = db.updateTask(tWithSource.id, { source_url: null })
+      assert.equal(cleared?.source_url, null)
+      assert.equal(db.getTask(tWithSource.id)?.source_url, null)
+    })
+  })
 })

@@ -1264,6 +1264,9 @@ export function createEventBus(options: EventBusOptions) {
 
   function pauseTaskWorkflow(taskId: string, reason?: string): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled' || wf.status === 'failed') {
+      throw makeHttpError(`Cannot pause a ${wf.status} workflow`, 409)
+    }
     markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
     const cleanReason = reason?.trim() || 'Paused'
@@ -1461,6 +1464,9 @@ export function createEventBus(options: EventBusOptions) {
 
   function completeTaskWorkflow(taskId: string, summary?: string): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
+    if (wf.status === 'completed' || wf.status === 'cancelled') {
+      throw makeHttpError(`Cannot complete a ${wf.status} workflow`, 409)
+    }
     markLeadRunHandled(wf.id)
     cancelWorkflowActiveStepRun(wf)
     return finishWorkflowCompleted(wf, summary ?? null)
@@ -1472,6 +1478,9 @@ export function createEventBus(options: EventBusOptions) {
   ): TaskWorkflow | null {
     const wf = db.getTaskWorkflow(taskId)
     if (!wf) return null
+    if (wf.status === 'completed' || wf.status === 'cancelled' || wf.status === 'failed') {
+      return wf
+    }
     const leadRunId = activeLeadRunByWorkflowId.get(wf.id)
     if (leadRunId) {
       handledLeadRunIds.add(leadRunId)

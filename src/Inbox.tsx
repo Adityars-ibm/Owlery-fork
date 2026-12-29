@@ -21,9 +21,68 @@ interface InboxViewProps {
   approvals: Approval[];
   tasks: Task[];
   agents: Agent[];
+  activeTaskId?: string | null;
   onOpenTaskBoard: (taskId: string) => void;
   onRefresh: () => void;
   onError: (err: unknown) => void;
+}
+
+function formatApprovalBrief(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\n')) return trimmed;
+
+  const hasInlineList = /(?:^|[:.;]\s+)\(1\)\s+/.test(trimmed) && /\s+\(2\)\s+/.test(trimmed);
+  const hasCallout = /\s+(?:Rejected|Recommendation|Question|Next steps):/i.test(trimmed);
+  if (!hasInlineList && !hasCallout) return trimmed;
+
+  let text = trimmed;
+  if (hasCallout) {
+    text = text.replace(/\s+(Rejected|Next steps|Question):\s*/gi, '\n\n**$1:** ');
+    text = text.replace(/\s+(Recommendation):\s*/gi, '\n\n> **$1:** ');
+  }
+
+  if (hasInlineList) {
+    const sections = text.split('\n\n');
+    text = sections
+      .map((section) => {
+        if (!/(?:^|[:.;]\s+)\(1\)\s+/.test(section) || !/\s+\(2\)\s+/.test(section)) {
+          return section;
+        }
+        const match = section.match(/^(.*?(?:^|[:.;]))\s*(\(1\)\s+[\s\S]*)$/);
+        if (!match) return section;
+        const intro = match[1].trim();
+        let rest = match[2];
+        const items: { num: number; body: string }[] = [];
+        let n = 1;
+        while (true) {
+          const curRe = new RegExp(`^\\(${n}\\)\\s+`);
+          if (!curRe.test(rest)) break;
+          rest = rest.replace(curRe, '');
+          const nextMarker = new RegExp(`(?:^|[:.;])\\s+\\(${n + 1}\\)\\s+`);
+          const nextMatch = nextMarker.exec(rest);
+          if (!nextMatch) {
+            items.push({ num: n, body: rest.trim() });
+            break;
+          }
+          const cutIdx = nextMatch.index + (nextMatch[0].startsWith(' ') ? 0 : 1);
+          items.push({ num: n, body: rest.slice(0, cutIdx).trim() });
+          rest = rest.slice(nextMatch.index + nextMatch[0].length - `(${n + 1}) `.length);
+          n += 1;
+        }
+        if (items.length < 2) return section;
+        const bullets = items.map(({ num, body }) => {
+          const formattedBody = body.replace(
+            /^([a-zA-Z0-9_./-]+)(?=\s)/,
+            (token) => `**${token}**`
+          );
+          return `- **${num}.** ${formattedBody}`;
+        });
+        return intro ? `${intro}\n\n${bullets.join('\n')}` : bullets.join('\n');
+      })
+      .join('\n\n');
+  }
+
+  return text;
 }
 
 function formatTimestamp(iso: string): string {
@@ -45,6 +104,7 @@ export function InboxView({
   approvals,
   tasks,
   agents,
+  activeTaskId,
   onOpenTaskBoard,
   onRefresh,
   onError,
@@ -117,68 +177,63 @@ export function InboxView({
         <div className="approval-header">
           <div className="approval-title-group">
             <h3 className="approval-title">{item.title}</h3>
-            <span
-              className={`badge badge-status ${
-                item.status === 'pending'
-                  ? 'badge-warning'
-                  : item.status === 'approved'
-                  ? 'badge-completed'
-                  : 'badge-failed'
-              }`}
-            >
-              {item.status === 'pending' && (
-                <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              )}
-              {item.status === 'approved' && (
-                <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              )}
-              {item.status === 'rejected' && (
-                <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              )}
-              {item.status}
-            </span>
+            {!isPending && (
+              <span
+                className={`badge badge-status ${
+                  item.status === 'approved' ? 'badge-completed' : 'badge-failed'
+                }`}
+              >
+                {item.status === 'approved' && (
+                  <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                )}
+                {item.status === 'rejected' && (
+                  <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                )}
+                {item.status}
+              </span>
+            )}
           </div>
-          <span className="task-timestamp">{formatTimestamp(item.created_at)}</span>
-        </div>
-
-        <div className="approval-meta">
-          <span className="badge badge-info badge-mono">
-            <AgentIcon name={requesterName} size={ICON_SIZE.xs} />@{requesterName}
-          </span>
-          {linkedTask && (
-            <button
-              type="button"
-              className="approval-task-btn"
-              onClick={() => onOpenTaskBoard(linkedTask.id)}
-              title={`Open "${linkedTask.title}" on Chat`}
-            >
-              <ListTodo size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              {linkedTask.title}
-            </button>
-          )}
+          <div className="approval-header-right">
+            <span className="badge badge-info badge-mono">
+              <AgentIcon name={requesterName} size={ICON_SIZE.xs} />@{requesterName}
+            </span>
+            {linkedTask && linkedTask.id !== activeTaskId && (
+              <button
+                type="button"
+                className="approval-task-btn"
+                onClick={() => onOpenTaskBoard(linkedTask.id)}
+                title={`Open "${linkedTask.title}" on Chat`}
+              >
+                <ListTodo size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                {linkedTask.title}
+              </button>
+            )}
+            <span className="task-timestamp">{formatTimestamp(item.created_at)}</span>
+          </div>
         </div>
 
         <div className="approval-brief">
-          <Markdown content={item.brief} knownAgentNames={knownAgentNames} />
+          <Markdown
+            content={formatApprovalBrief(item.brief)}
+            knownAgentNames={knownAgentNames}
+          />
         </div>
 
         {isPending ? (
           <>
-            <div className="approval-handoff">
-              <div className="approval-handoff-row">
-                <span className="approval-handoff-label">
-                  On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} /> wakes
+            <div className="approval-handoff-inline">
+              <span className="approval-handoff-label">
+                On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              </span>
+              <span className="mention-chip">@{targetName}</span>
+              {item.next_event && (
+                <span className="badge-event">
+                  <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  {item.next_event}
                 </span>
-                <span className="mention-chip">@{targetName}</span>
-                {item.next_event && (
-                  <span className="badge-event">
-                    <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    {item.next_event}
-                  </span>
-                )}
-              </div>
+              )}
               {item.next_prompt && (
-                <div className="approval-handoff-prompt">{item.next_prompt}</div>
+                <span className="approval-handoff-prompt">· {item.next_prompt}</span>
               )}
             </div>
 
@@ -254,12 +309,6 @@ export function InboxView({
 
   return (
     <div className="view-scroll">
-      <div className="view-toolbar">
-        <div className="view-subheading">
-          Review agent briefs and sign off before Owlery wakes the next step in the workflow.
-        </div>
-      </div>
-
       <section className="memory-section">
         <div className="memory-section-header">
           <h2 className="memory-section-title">
