@@ -26,17 +26,20 @@ import type { SseEvent } from './events.ts'
 import {
   checkGhAvailable,
   checkGhAvailableAsync,
+  createGitHubQueueWatcher,
   createPrWatcher,
+  findLinkedPrForIssue,
   listGitHubIssues,
   listGitHubPrs,
 } from './github.ts'
-import type { ExecFileFn, fetchPrStatus } from './github.ts'
+import type { ExecFileFn, PrStatusSnapshot, fetchPrStatus } from './github.ts'
 import {
   createTaskWorktreeAsync,
   getWorktreeGitStatusAsync,
   removeTaskWorktreeAsync,
   slugifyTaskTitle,
 } from './worktree.ts'
+import { createProfileStore } from './profile.ts'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SSE_HEARTBEAT_MS = 20_000
@@ -63,6 +66,8 @@ export interface CreateAppOptions {
   ghBin?: string
   ghExecFn?: ExecFileFn
   fetchPrStatusFn?: typeof fetchPrStatus
+  profilePath?: string
+  fetchFn?: typeof fetch
 }
 
 interface BrowseFolderEntry {
@@ -200,6 +205,23 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   })
 }
 
+function parseOptionalGitHubQueueLimit(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return null
+  if (typeof value === 'boolean') {
+    const err = new Error('github_queue_limit must be an integer between 10 and 200') as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  const num = Number(value)
+  if (!Number.isInteger(num) || num < 10 || num > 200) {
+    const err = new Error('github_queue_limit must be an integer between 10 and 200') as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  return num
+}
+
 function parseOptionalInt(value: unknown, label: string): number | null | undefined {
   if (value === undefined) return undefined
   if (value === null || value === '') return null
@@ -284,6 +306,10 @@ export function createApp(options: CreateAppOptions = {}) {
       : 5)
 
   const db = createDb(options.dbPath)
+  const profileStore = createProfileStore({
+    profilePath: options.profilePath,
+    fetchFn: options.fetchFn,
+  })
   const runner = createBobRunner({
     spawnFn: options.spawnFn,
     bobBin: options.bobBin,
@@ -336,6 +362,7 @@ export function createApp(options: CreateAppOptions = {}) {
     maxHops,
     emit,
     worktreeRoot: options.worktreeRoot,
+    orchestratorDebounceMs: process.env.NODE_TEST_CONTEXT ? 0 : 400,
   })
 
   const prWatcher = createPrWatcher({
@@ -344,6 +371,15 @@ export function createApp(options: CreateAppOptions = {}) {
     pollIntervalMs: options.prPollIntervalMs,
     ghBin: options.ghBin,
     fetchPrStatusFn: options.fetchPrStatusFn,
+    isTaskWorkerActiveFn: (tid) => bus.hasActiveWorkersForTask(tid),
+  })
+
+  const githubQueueWatcher = createGitHubQueueWatcher({
+    db,
+    emit,
+    ghBin: options.ghBin,
+    execFn: options.ghExecFn,
+    isGhAvailableFn: options.ghExecFn ? async () => true : undefined,
   })
 
   const shouldStartPrWatcher =
@@ -355,6 +391,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   if (shouldStartPrWatcher) {
     prWatcher.start()
+    githubQueueWatcher.start()
   }
 
   const heartbeat = setInterval(() => {
@@ -552,6 +589,7 @@ export function createApp(options: CreateAppOptions = {}) {
           body.github_issues_repo === null || typeof body.github_issues_repo === 'string'
             ? body.github_issues_repo
             : undefined,
+        github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
       })
       emit({ type: 'project.created', projectId: project.id, payload: project })
       sendJson(res, 201, project)
@@ -560,6 +598,11 @@ export function createApp(options: CreateAppOptions = {}) {
 
     let params = matchPath(pathname, '/api/projects/:id')
     if (params && method === 'PATCH') {
+      const existing = db.getProject(params.id)
+      if (!existing) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
       const body = await readJsonBody(req)
       const updated = db.updateProject(params.id, {
         name: typeof body.name === 'string' ? body.name : undefined,
@@ -568,10 +611,17 @@ export function createApp(options: CreateAppOptions = {}) {
           body.github_issues_repo === null || typeof body.github_issues_repo === 'string'
             ? body.github_issues_repo
             : undefined,
+        github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
       })
       if (!updated) {
         sendError(res, 404, 'Project not found')
         return
+      }
+      if (
+        updated.github_queue_limit !== existing.github_queue_limit ||
+        updated.github_issues_repo !== existing.github_issues_repo
+      ) {
+        githubQueueWatcher.invalidateProject(updated.id, { refresh: true })
       }
       emit({ type: 'project.updated', projectId: updated.id, payload: updated })
       sendJson(res, 200, updated)
@@ -685,11 +735,37 @@ export function createApp(options: CreateAppOptions = {}) {
           typeof body.source_url === 'string' && body.source_url.trim()
             ? body.source_url.trim()
             : null
+        let prUrl =
+          typeof body.pr_url === 'string' && body.pr_url.trim() ? body.pr_url.trim() : null
+        if (
+          !prUrl &&
+          sourceUrl &&
+          (!process.env.NODE_TEST_CONTEXT || body.autoLinkPr === true)
+        ) {
+          const issueMatch = sourceUrl.match(/\/issues\/(\d+)/)
+          if (issueMatch) {
+            const issueNum = Number(issueMatch[1])
+            if (Number.isInteger(issueNum) && issueNum > 0) {
+              try {
+                const linkedPr = await findLinkedPrForIssue(project.path, issueNum, {
+                  ghBin: options.ghBin,
+                  execFn: options.ghExecFn,
+                })
+                if (linkedPr?.url) {
+                  prUrl = linkedPr.url
+                }
+              } catch {
+                // Best-effort linked PR discovery; ignore errors.
+              }
+            }
+          }
+        }
         let task = db.createTask({
           project_id: project.id,
           title: body.title,
           description: typeof body.description === 'string' ? body.description : '',
           scope: typeof body.scope === 'string' ? body.scope : '',
+          pr_url: prUrl,
           source_url: sourceUrl,
           max_cost_usd: parseOptionalNonNegFloat(body.max_cost_usd, 'max_cost_usd'),
           max_consecutive_wakes: parseOptionalInt(
@@ -697,8 +773,6 @@ export function createApp(options: CreateAppOptions = {}) {
             'max_consecutive_wakes',
           ) ?? undefined,
         })
-        const prUrl =
-          typeof body.pr_url === 'string' && body.pr_url.trim() ? body.pr_url.trim() : null
         const requestedBranch =
           typeof body.branch_name === 'string' && body.branch_name.trim()
             ? body.branch_name.trim()
@@ -750,14 +824,30 @@ export function createApp(options: CreateAppOptions = {}) {
           }
           status = body.status
         }
-        if (status === 'done' && existing.status !== 'done') {
+        const transitioningToDone = status === 'done' && existing.status !== 'done'
+        if (transitioningToDone) {
           await bus.cancelTaskRuns(existing.id)
+          const project = db.getProject(existing.project_id)
+          if (project && existing.worktree_path) {
+            await removeTaskWorktreeAsync(project.path, existing.worktree_path)
+          }
+          db.deleteTaskSessionsForTask(existing.id)
+          db.consumePendingNoticesForTask(existing.id)
+          db.pruneConsumedOrchestratorNoticesForTask(existing.id)
         }
         const updated = db.updateTask(existing.id, {
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
           scope: typeof body.scope === 'string' ? body.scope : undefined,
           status,
+          ...(transitioningToDone
+            ? {
+                worktree_path: null,
+                closed_at: new Date().toISOString(),
+                orchestrator_session_id: null,
+                orchestrator_cumulative_cost_usd: 0,
+              }
+            : {}),
           pr_url:
             body.pr_url === null
               ? null
@@ -1038,6 +1128,43 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     // GitHub Issues & PRs import
+    params = matchPath(pathname, '/api/projects/:id/github/issues/:number/linked-pr')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      if (!/^\d+$/.test(params.number)) {
+        sendError(res, 400, 'Issue number must be a positive integer')
+        return
+      }
+      const issueNum = Number(params.number)
+      if (!Number.isInteger(issueNum) || issueNum <= 0) {
+        sendError(res, 400, 'Issue number must be a positive integer')
+        return
+      }
+      const available = Boolean(options.ghExecFn) || (await checkGhAvailableAsync(options.ghBin))
+      if (!available) {
+        sendJson(res, 200, { available: false, pr: null })
+        return
+      }
+      try {
+        const pr = await findLinkedPrForIssue(project.path, issueNum, {
+          ghBin: options.ghBin,
+          execFn: options.ghExecFn,
+        })
+        sendJson(res, 200, { available: true, pr })
+      } catch (err) {
+        sendJson(res, 200, {
+          available: true,
+          pr: null,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+      return
+    }
+
     params = matchPath(pathname, '/api/projects/:id/github/issues')
     if (params && method === 'GET') {
       const project = db.getProject(params.id)
@@ -1059,6 +1186,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const items = await listGitHubIssues(project.path, {
           assignee,
           state,
+          limit: project.github_queue_limit ?? 50,
           repo: project.github_issues_repo,
           ghBin: options.ghBin,
           execFn: options.ghExecFn,
@@ -1097,6 +1225,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const items = await listGitHubPrs(project.path, {
           filter,
           state,
+          limit: project.github_queue_limit ?? 50,
           ghBin: options.ghBin,
           execFn: options.ghExecFn,
         })
@@ -1108,6 +1237,52 @@ export function createApp(options: CreateAppOptions = {}) {
           error: err instanceof Error ? err.message : String(err),
         })
       }
+      return
+    }
+
+    // GitHub Auto-Sync Queue
+    params = matchPath(pathname, '/api/projects/:id/github/queue')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const force = parsedUrl.searchParams.get('refresh') === '1'
+      const snapshot = await githubQueueWatcher.getQueue(project.id, { force })
+      sendJson(res, 200, snapshot)
+      return
+    }
+
+    params = matchPath(pathname, '/api/projects/:id/github/queue/refresh')
+    if (params && method === 'POST') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const snapshot = await githubQueueWatcher.getQueue(project.id, { force: true })
+      sendJson(res, 200, snapshot)
+      return
+    }
+
+    // Project PR Statuses (hydrate open tasks' cached PR statuses)
+    params = matchPath(pathname, '/api/projects/:id/pr-statuses')
+    if (params && method === 'GET') {
+      const project = db.getProject(params.id)
+      if (!project) {
+        sendError(res, 404, 'Project not found')
+        return
+      }
+      const openTasks = db.listTasks(project.id, 'open')
+      const statuses: Record<string, PrStatusSnapshot> = {}
+      for (const task of openTasks) {
+        const cached = prWatcher.getCachedStatus(task.id)
+        if (cached) {
+          statuses[task.id] = cached
+        }
+      }
+      sendJson(res, 200, statuses)
       return
     }
 
@@ -1132,6 +1307,34 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const snapshot = await prWatcher.refreshTask(task.id)
       sendJson(res, 200, snapshot)
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/pr-comments-seen')
+    if (params && method === 'POST') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const body = await readJsonBody(req)
+      const requestedSeenAt =
+        typeof body.pr_comments_seen_at === 'string' && body.pr_comments_seen_at.trim()
+          ? body.pr_comments_seen_at.trim()
+          : typeof body.seenAt === 'string' && body.seenAt.trim()
+            ? body.seenAt.trim()
+            : undefined
+      const updated = db.markTaskPrCommentsSeen(task.id, requestedSeenAt)
+      if (!updated) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      if (updated.pr_comments_seen_at) {
+        prWatcher.markCommentsSeen(task.id, updated.pr_comments_seen_at)
+      }
+      const enriched = enrichTask(updated)
+      emit({ type: 'task.updated', projectId: updated.project_id, payload: enriched })
+      sendJson(res, 200, { ok: true, pr_comments_seen_at: updated.pr_comments_seen_at })
       return
     }
 
@@ -1721,6 +1924,16 @@ export function createApp(options: CreateAppOptions = {}) {
         sendError(res, 400, 'decision must be approved or rejected')
         return
       }
+      let action: 'skip' | 'dismiss' | undefined
+      if (body.action !== undefined && body.action !== null && body.action !== '') {
+        if (body.action !== 'skip' && body.action !== 'dismiss') {
+          sendError(res, 400, 'action must be skip or dismiss')
+          return
+        }
+        action = body.action
+      }
+      const effectiveDecision: 'approved' | 'rejected' =
+        action === 'dismiss' ? 'rejected' : body.decision
       const trimmedNote = typeof body.note === 'string' ? body.note.trim() : ''
       const isWorkflowApproval =
         existing.workflow_step_index !== null && existing.task_id !== null
@@ -1729,7 +1942,7 @@ export function createApp(options: CreateAppOptions = {}) {
         existing.task_id !== null
 
       let guardrailBudgetUpdate: number | null | undefined
-      if (isGuardrailApproval && existing.task_id && body.decision === 'approved') {
+      if (isGuardrailApproval && existing.task_id && effectiveDecision === 'approved') {
         const task = db.getTask(existing.task_id)
         if (!task || task.status === 'done') {
           sendError(res, 409, 'Task is already completed or deleted')
@@ -1760,8 +1973,9 @@ export function createApp(options: CreateAppOptions = {}) {
       if (isWorkflowApproval && existing.task_id && existing.workflow_step_index !== null) {
         const wf = db.getTaskWorkflow(existing.task_id)
         const task = db.getTask(existing.task_id)
+        const allowStaleDismiss = effectiveDecision === 'rejected' && action !== 'skip'
         if (!wf) {
-          if (body.decision === 'rejected') {
+          if (allowStaleDismiss) {
             workflowIsStale = true
           } else {
             sendError(res, 409, 'Workflow no longer exists for this approval')
@@ -1771,14 +1985,14 @@ export function createApp(options: CreateAppOptions = {}) {
           wf.status !== 'waiting_approval' ||
           wf.current_step_index !== existing.workflow_step_index
         ) {
-          if (body.decision === 'rejected') {
+          if (allowStaleDismiss) {
             workflowIsStale = true
           } else {
             sendError(res, 409, 'Approval is stale — workflow has already moved past this step')
             return
           }
         } else if (!task || task.status === 'done') {
-          if (body.decision === 'rejected') {
+          if (allowStaleDismiss) {
             workflowIsStale = true
           } else {
             sendError(res, 409, 'Task is already completed or deleted')
@@ -1788,7 +2002,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       const updated = db.decideApproval(existing.id, {
-        status: body.decision,
+        status: effectiveDecision,
         decision_note: trimmedNote || null,
       })
       if (!updated) {
@@ -1906,7 +2120,37 @@ export function createApp(options: CreateAppOptions = {}) {
             hop_count: 0,
           })
           emit({ type: 'message.created', projectId: existing.project_id, payload: message })
-        } else if (body.decision === 'approved') {
+        } else if (action === 'skip') {
+          const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'user',
+            author_name: 'user',
+            body: `Skipped step on "${existing.title}"${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.skipTaskWorkflowStep(existing.task_id)
+        } else if (action === 'dismiss') {
+          const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Dismissed "${existing.title}"${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+          bus.pauseTaskWorkflow(existing.task_id, trimmedNote || 'Approval dismissed')
+        } else if (effectiveDecision === 'approved') {
           const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
           message = db.createMessage({
             project_id: existing.project_id,
@@ -1952,7 +2196,21 @@ export function createApp(options: CreateAppOptions = {}) {
         }
       } else if (existing.task_id) {
         // Non-workflow Task Room approvals (both Orchestrator ask_user and worker owlery ask) route to Orchestrator queue
-        if (body.decision === 'approved') {
+        if (action === 'dismiss') {
+          const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : ''
+          message = db.createMessage({
+            project_id: existing.project_id,
+            task_id: existing.task_id,
+            author_type: 'system',
+            author_name: 'owlery',
+            body: `Dismissed "${existing.title}"${noteSuffix}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: existing.project_id, payload: message })
+        } else if (effectiveDecision === 'approved') {
           const noteSuffix = trimmedNote ? `\n\nUser note: ${trimmedNote}` : ''
           message = db.createMessage({
             project_id: existing.project_id,
@@ -2169,6 +2427,66 @@ export function createApp(options: CreateAppOptions = {}) {
       return
     }
 
+    // User profile & relay registration
+    if (method === 'GET' && pathname === '/api/profile') {
+      const profile = profileStore.getProfile()
+      const suggested = await profileStore.detectSuggestedIdentity()
+      sendJson(res, 200, { profile, suggested })
+      return
+    }
+
+    if (method === 'PATCH' && pathname === '/api/profile') {
+      const body = await readJsonBody(req)
+      const profile = profileStore.updateProfile({
+        display_name: body.display_name,
+        handle: body.handle,
+      })
+      emit({ type: 'profile_updated', projectId: null })
+      sendJson(res, 200, { profile })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/profile/register') {
+      const body = await readJsonBody(req)
+      const profile = await profileStore.registerWithRelay({
+        relay_url: body.relay_url,
+        handle: body.handle,
+        display_name: body.display_name,
+      })
+      emit({ type: 'profile_updated', projectId: null })
+      sendJson(res, 201, { profile })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/profile/connect') {
+      const body = await readJsonBody(req)
+      const profile = await profileStore.connectWithRelayToken({
+        relay_url: body.relay_url,
+        relay_token: body.relay_token,
+        display_name: body.display_name,
+      })
+      emit({ type: 'profile_updated', projectId: null })
+      sendJson(res, 200, { profile })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/profile/verify') {
+      const result = await profileStore.verifyRelayConnection()
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'DELETE' && pathname === '/api/profile/relay') {
+      const body = await readJsonBody(req)
+      const clearUrlParam = parsedUrl.searchParams.get('clearUrl')
+      const clearUrl =
+        clearUrlParam === '1' || clearUrlParam === 'true' || body.clearUrl === true
+      const profile = profileStore.disconnectRelay({ clearUrl })
+      emit({ type: 'profile_updated', projectId: null })
+      sendJson(res, 200, { profile })
+      return
+    }
+
     sendError(res, 404, `Route not found: ${method} ${pathname}`)
   }
 
@@ -2193,6 +2511,7 @@ export function createApp(options: CreateAppOptions = {}) {
     closePromise = (async () => {
       await bus.shutdown()
       prWatcher.stop()
+      githubQueueWatcher.stop()
       clearInterval(heartbeat)
       for (const client of sseClients) {
         try {
@@ -2219,6 +2538,7 @@ export function createApp(options: CreateAppOptions = {}) {
     db,
     bus,
     prWatcher,
+    githubQueueWatcher,
     emit,
     close,
   }

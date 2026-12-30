@@ -59,6 +59,17 @@ export interface PrComment {
   url: string | null
 }
 
+export interface PrCommentSummary {
+  id: string
+  author: string
+  body: string
+  createdAt: string
+  url: string | null
+  kind: 'comment' | 'review' | 'inline'
+  path?: string | null
+  line?: number | null
+}
+
 export type CiSummary = 'passing' | 'failing' | 'pending' | 'none'
 
 export interface PrStatusSnapshot {
@@ -76,9 +87,23 @@ export interface PrStatusSnapshot {
   failedChecks: PrCheck[]
   pendingChecks: PrCheck[]
   reviews: PrReview[]
+  comments: PrCommentSummary[]
+  unaddressedCommentCount: number
+  unaddressedComments: PrCommentSummary[]
+  latestUnaddressedComment: PrCommentSummary | null
   latestFeedback: string | null
   fetchedAt: string
   error?: string | null
+}
+
+export interface GitHubQueueSnapshot {
+  projectId: string
+  available: boolean
+  issues: GitHubIssue[]
+  prs: GitHubPullRequest[]
+  syncedAt: string | null
+  error: string | null
+  repo: string | null
 }
 
 export interface ListGitHubIssuesOptions {
@@ -109,6 +134,8 @@ export interface PrWatcherOptions {
   pollIntervalMs?: number
   ghBin?: string
   fetchPrStatusFn?: typeof fetchPrStatus
+  getCurrentUserFn?: () => Promise<string | null>
+  isTaskWorkerActiveFn?: (taskId: string) => boolean
 }
 
 export interface PrWatcher {
@@ -116,11 +143,36 @@ export interface PrWatcher {
   stop(): void
   getCachedStatus(taskId: string): PrStatusSnapshot | null
   refreshTask(taskId: string): Promise<PrStatusSnapshot | null>
+  markCommentsSeen(taskId: string, seenAt: string): PrStatusSnapshot | null
   pollAll(): Promise<void>
 }
 
+export interface GitHubQueueWatcherOptions {
+  db: OwleryDb
+  emit: (event: SseEvent) => void
+  pollIntervalMs?: number
+  cacheTtlMs?: number
+  ghBin?: string
+  execFn?: ExecFileFn
+  listIssuesFn?: typeof listGitHubIssues
+  listPrsFn?: typeof listGitHubPrs
+  isGhAvailableFn?: (ghBin?: string) => Promise<boolean>
+}
+
+export interface GitHubQueueWatcher {
+  start(): void
+  stop(): void
+  getCachedQueue(projectId: string): GitHubQueueSnapshot | null
+  getQueue(projectId: string, opts?: { force?: boolean }): Promise<GitHubQueueSnapshot | null>
+  invalidateProject(projectId: string, opts?: { refresh?: boolean }): void
+  pollAll(): Promise<void>
+}
+
+export const DEFAULT_GITHUB_QUEUE_LIMIT = 50
 const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_POLL_INTERVAL_MS = 60_000
+const DEFAULT_QUEUE_POLL_INTERVAL_MS = 120_000
+const DEFAULT_QUEUE_CACHE_TTL_MS = 60_000
 
 const FAILED_CONCLUSIONS = new Set([
   'FAILURE',
@@ -354,6 +406,150 @@ function computeLatestFeedback(reviews: PrReview[], comments: PrComment[]): stri
 
 const GH_AVAILABILITY_TTL_MS = 30_000
 const ghAvailabilityCache = new Map<string, { value: boolean; expiresAt: number }>()
+const ghCurrentUserCache = new Map<string, string | null>()
+
+export async function resolveCurrentGitHubUser(
+  opts: { ghBin?: string; execFn?: ExecFileFn } = {},
+): Promise<string | null> {
+  const ghBin = opts.ghBin ?? 'gh'
+  const useCache = !opts.execFn
+  if (useCache && ghCurrentUserCache.has(ghBin)) {
+    return ghCurrentUserCache.get(ghBin) ?? null
+  }
+  const execFn = opts.execFn ?? defaultExecFn
+  let login: string | null = null
+  try {
+    const { stdout } = await execFn(ghBin, ['api', 'user', '--jq', '.login'], {
+      timeout: 10_000,
+    })
+    const trimmed = stdout.trim()
+    login = trimmed && !trimmed.includes('\n') && !trimmed.startsWith('{') ? trimmed : null
+  } catch {
+    login = null
+  }
+  if (useCache) {
+    ghCurrentUserCache.set(ghBin, login)
+  }
+  return login
+}
+
+function buildPrInlineCommentsEndpoint(prUrl: string, prNumber: number): string | null {
+  const match = prUrl.match(/https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/i)
+  if (match) {
+    return `repos/${match[1]}/${match[2]}/pulls/${match[3]}/comments`
+  }
+  if (prNumber > 0) {
+    return `repos/{owner}/{repo}/pulls/${prNumber}/comments`
+  }
+  return null
+}
+
+function parseInlineComments(raw: unknown): PrCommentSummary[] {
+  if (!Array.isArray(raw)) return []
+  const items: PrCommentSummary[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const body = typeof rec.body === 'string' ? rec.body.trim() : ''
+    if (!body) continue
+    const id =
+      rec.id !== undefined && rec.id !== null ? `inline:${String(rec.id)}` : ''
+    const author = extractAuthor(rec.user ?? rec.author)
+    const createdAt =
+      typeof rec.created_at === 'string'
+        ? rec.created_at
+        : typeof rec.createdAt === 'string'
+          ? rec.createdAt
+          : ''
+    const url = normalizeNullableString(rec.html_url) ?? normalizeNullableString(rec.url)
+    const path = normalizeNullableString(rec.path)
+    const line =
+      typeof rec.line === 'number'
+        ? rec.line
+        : typeof rec.original_line === 'number'
+          ? rec.original_line
+          : null
+    items.push({
+      id,
+      author,
+      body,
+      createdAt,
+      url,
+      kind: 'inline',
+      path,
+      line,
+    })
+  }
+  return items
+}
+
+function compareCommentsNewestFirst(a: PrCommentSummary, b: PrCommentSummary): number {
+  const ta = Date.parse(a.createdAt)
+  const tb = Date.parse(b.createdAt)
+  const aValid = Number.isFinite(ta)
+  const bValid = Number.isFinite(tb)
+  if (aValid && bValid && ta !== tb) return tb - ta
+  if (aValid && !bValid) return -1
+  if (!aValid && bValid) return 1
+  return b.createdAt.localeCompare(a.createdAt)
+}
+
+function combinePrComments(
+  conversationComments: PrComment[],
+  reviews: PrReview[],
+  inlineComments: PrCommentSummary[],
+  fallbackPrUrl: string | null,
+): PrCommentSummary[] {
+  const combined: PrCommentSummary[] = []
+  for (const c of conversationComments) {
+    if (!c.body) continue
+    combined.push({
+      id: c.id || `comment:${c.author}:${c.createdAt}`,
+      author: c.author,
+      body: c.body,
+      createdAt: c.createdAt,
+      url: c.url ?? fallbackPrUrl,
+      kind: 'comment',
+    })
+  }
+  for (const r of reviews) {
+    if (!r.body) continue
+    combined.push({
+      id: r.id ? `review:${r.id}` : `review:${r.author}:${r.submittedAt}`,
+      author: r.author,
+      body: r.body,
+      createdAt: r.submittedAt,
+      url: fallbackPrUrl,
+      kind: 'review',
+    })
+  }
+  for (const ic of inlineComments) {
+    if (!ic.body) continue
+    combined.push(ic)
+  }
+  combined.sort(compareCommentsNewestFirst)
+  return combined
+}
+
+function computeUnaddressedComments(
+  comments: PrCommentSummary[],
+  seenCutoffIso: string,
+  currentUser: string | null,
+): PrCommentSummary[] {
+  const cutoffMs = Date.parse(seenCutoffIso)
+  const normalizedUser = currentUser ? currentUser.trim().toLowerCase() : null
+  const unaddressed = comments.filter((c) => {
+    if (normalizedUser && c.author.trim().toLowerCase() === normalizedUser) {
+      return false
+    }
+    const ts = Date.parse(c.createdAt)
+    if (!Number.isFinite(ts)) return false
+    if (Number.isFinite(cutoffMs) && ts <= cutoffMs) return false
+    return true
+  })
+  unaddressed.sort(compareCommentsNewestFirst)
+  return unaddressed
+}
 
 export function checkGhAvailable(ghBin = 'gh'): boolean {
   try {
@@ -391,7 +587,7 @@ export async function listGitHubIssues(
   const ghBin = opts.ghBin ?? 'gh'
   const execFn = opts.execFn ?? defaultExecFn
   const state = opts.state ?? 'open'
-  const limit = opts.limit ?? 30
+  const limit = opts.limit ?? DEFAULT_GITHUB_QUEUE_LIMIT
   const assignee = opts.assignee === undefined ? '@me' : opts.assignee
 
   const args = [
@@ -437,7 +633,7 @@ export async function listGitHubPrs(
   const execFn = opts.execFn ?? defaultExecFn
   const filter = opts.filter ?? 'all'
   const state = opts.state ?? 'open'
-  const limit = opts.limit ?? 30
+  const limit = opts.limit ?? DEFAULT_GITHUB_QUEUE_LIMIT
 
   const args = [
     'pr',
@@ -476,6 +672,68 @@ export async function listGitHubPrs(
     }))
 }
 
+export async function findLinkedPrForIssue(
+  repoPath: string,
+  issueNumber: number,
+  opts: ListGitHubPrsOptions = {},
+): Promise<GitHubPullRequest | null> {
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    return null
+  }
+  const prs = await listGitHubPrs(repoPath, {
+    ...opts,
+    filter: 'all',
+    state: 'open',
+  })
+  const issueHashRe = new RegExp(`(?:^|\\W)#${issueNumber}\\b`)
+  const issueUrlRe = new RegExp(`/issues/${issueNumber}(?!\\d)`)
+  const branchIssueRe = new RegExp(`(?:^|[/-])${issueNumber}(?:[/-]|$)`)
+
+  const matches = prs.filter((pr) => {
+    const title = pr.title ?? ''
+    const body = pr.body ?? ''
+    const headRef = pr.headRefName ?? ''
+    return (
+      issueHashRe.test(title) ||
+      issueUrlRe.test(title) ||
+      issueHashRe.test(body) ||
+      issueUrlRe.test(body) ||
+      branchIssueRe.test(headRef)
+    )
+  })
+  if (matches.length === 0) return null
+
+  matches.sort((a, b) => {
+    const ta = Date.parse(a.updatedAt)
+    const tb = Date.parse(b.updatedAt)
+    const aValid = Number.isFinite(ta)
+    const bValid = Number.isFinite(tb)
+    if (aValid && bValid && ta !== tb) return tb - ta
+    if (aValid && !bValid) return -1
+    if (!aValid && bValid) return 1
+    return b.updatedAt.localeCompare(a.updatedAt)
+  })
+
+  return matches[0]
+}
+
+export function extractPrRefFromText(
+  text: string,
+  repoUrlHint?: string | null,
+): string | null {
+  if (!text) return null
+  const urlMatch = text.match(/https?:\/\/[^\s)\]>]+\/pull\/\d+/i)
+  if (urlMatch) {
+    return urlMatch[0]
+  }
+  if (!repoUrlHint) return null
+  const repoMatch = repoUrlHint.match(/https?:\/\/([^/]+\/[^/]+\/[^/]+)\/(?:issues|pull)\/\d+/i)
+  if (!repoMatch) return null
+  const prNumMatch = text.match(/\b(?:PR|pull request)\s+#(\d+)\b/i)
+  if (!prNumMatch) return null
+  return `https://${repoMatch[1]}/pull/${prNumMatch[1]}`
+}
+
 export async function fetchPrStatus(
   repoPath: string,
   prUrlOrNumber: string,
@@ -505,12 +763,37 @@ export async function fetchPrStatus(
   const ciSummary = computeCiSummary(checks, failedChecks, pendingChecks)
 
   const reviews = parseReviews(raw.reviews)
-  const comments = parseComments(raw.comments)
-  const latestFeedback = computeLatestFeedback(reviews, comments)
+  const conversationComments = parseComments(raw.comments)
+  const latestFeedback = computeLatestFeedback(reviews, conversationComments)
+
+  const resolvedUrl = typeof raw.url === 'string' && raw.url ? raw.url : prUrlOrNumber
+  const resolvedNumber = Number(raw.number ?? extractPrNumberFromUrl(prUrlOrNumber))
+
+  let inlineComments: PrCommentSummary[] = []
+  const inlineEndpoint = buildPrInlineCommentsEndpoint(resolvedUrl, resolvedNumber)
+  if (inlineEndpoint) {
+    try {
+      const { stdout: inlineStdout } = await execFn(ghBin, ['api', inlineEndpoint], {
+        cwd: repoPath,
+        timeout: DEFAULT_TIMEOUT_MS,
+      })
+      const inlineParsed: unknown = inlineStdout.trim() ? JSON.parse(inlineStdout) : []
+      inlineComments = parseInlineComments(inlineParsed)
+    } catch {
+      inlineComments = []
+    }
+  }
+
+  const comments = combinePrComments(
+    conversationComments,
+    reviews,
+    inlineComments,
+    normalizeNullableString(resolvedUrl),
+  )
 
   return {
-    url: typeof raw.url === 'string' && raw.url ? raw.url : prUrlOrNumber,
-    number: Number(raw.number ?? extractPrNumberFromUrl(prUrlOrNumber)),
+    url: resolvedUrl,
+    number: resolvedNumber,
     title: typeof raw.title === 'string' ? raw.title : '',
     state: typeof raw.state === 'string' ? raw.state : 'OPEN',
     isDraft: Boolean(raw.isDraft),
@@ -523,6 +806,10 @@ export async function fetchPrStatus(
     failedChecks,
     pendingChecks,
     reviews,
+    comments,
+    unaddressedCommentCount: 0,
+    unaddressedComments: [],
+    latestUnaddressedComment: null,
     latestFeedback,
     fetchedAt: new Date().toISOString(),
     error: null,
@@ -535,6 +822,13 @@ interface PrFingerprint {
   failedKey: string
   reviewDecision: string | null
   latestChangesRequestedReviewId: string | null
+  unaddressedKey: string
+}
+
+function buildFingerprintKey(
+  fp: Omit<PrFingerprint, 'key'>,
+): string {
+  return `${fp.state}|${fp.failedKey}|${fp.reviewDecision ?? ''}|${fp.latestChangesRequestedReviewId ?? ''}|${fp.unaddressedKey}`
 }
 
 function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
@@ -550,8 +844,21 @@ function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
   const latestChangesRequestedReviewId = latestCr
     ? latestCr.id || `${latestCr.author}:${latestCr.submittedAt}`
     : null
-  const key = `${state}|${failedKey}|${reviewDecision ?? ''}|${latestChangesRequestedReviewId ?? ''}`
-  return { key, state, failedKey, reviewDecision, latestChangesRequestedReviewId }
+  const unaddressedKey = (snapshot.unaddressedComments ?? [])
+    .map((c) => `${c.kind}:${c.id || c.createdAt}`)
+    .sort()
+    .join(',')
+  const base = {
+    state,
+    failedKey,
+    reviewDecision,
+    latestChangesRequestedReviewId,
+    unaddressedKey,
+  }
+  return {
+    ...base,
+    key: buildFingerprintKey(base),
+  }
 }
 
 export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
@@ -559,12 +866,52 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const ghBin = options.ghBin ?? 'gh'
   const fetchFn = options.fetchPrStatusFn ?? fetchPrStatus
+  const getCurrentUserFn =
+    options.getCurrentUserFn ?? (() => resolveCurrentGitHubUser({ ghBin }))
 
   const cache = new Map<string, PrStatusSnapshot>()
   const fingerprints = new Map<string, PrFingerprint>()
+  let currentUserResolved = false
+  let currentUserPromise: Promise<string | null> | null = null
+  let cachedCurrentUser: string | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let polling = false
   let stopped = false
+
+  async function ensureCurrentUser(): Promise<string | null> {
+    if (currentUserResolved) return cachedCurrentUser
+    if (!currentUserPromise) {
+      currentUserPromise = Promise.resolve()
+        .then(() => getCurrentUserFn())
+        .then((login) => {
+          cachedCurrentUser = login && login.trim() ? login.trim() : null
+          currentUserResolved = true
+          return cachedCurrentUser
+        })
+        .catch(() => {
+          cachedCurrentUser = null
+          currentUserResolved = true
+          return null
+        })
+    }
+    return currentUserPromise
+  }
+
+  function applyUnaddressedToSnapshot(
+    snapshot: PrStatusSnapshot,
+    seenCutoffIso: string,
+    currentUser: string | null,
+  ): PrStatusSnapshot {
+    const comments = Array.isArray(snapshot.comments) ? snapshot.comments : []
+    const unaddressedComments = computeUnaddressedComments(comments, seenCutoffIso, currentUser)
+    return {
+      ...snapshot,
+      comments,
+      unaddressedComments,
+      unaddressedCommentCount: unaddressedComments.length,
+      latestUnaddressedComment: unaddressedComments[0] ?? null,
+    }
+  }
 
   function postTaskSystemMessage(projectId: string, taskId: string, body: string): void {
     const msg = db.createMessage({
@@ -621,10 +968,26 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     const prev = fingerprints.get(taskId)
     const next = buildFingerprint(snapshot)
     if (prev && prev.key === next.key) return
-    fingerprints.set(taskId, next)
 
     const isOpenPr = next.state !== 'MERGED' && next.state !== 'CLOSED'
     const prLabel = snapshot.number > 0 ? `PR #${snapshot.number}` : 'PR'
+
+    const hasNewCiFailure =
+      isOpenPr && next.failedKey !== '' && next.failedKey !== (prev?.failedKey ?? '')
+    const deferCiFailure =
+      hasNewCiFailure &&
+      (snapshot.pendingChecks.length > 0 || options.isTaskWorkerActiveFn?.(taskId) === true)
+
+    if (deferCiFailure) {
+      const deferredFailedKey = prev?.failedKey ?? ''
+      const deferredBase = { ...next, failedKey: deferredFailedKey }
+      fingerprints.set(taskId, {
+        ...deferredBase,
+        key: buildFingerprintKey(deferredBase),
+      })
+    } else {
+      fingerprints.set(taskId, next)
+    }
 
     // 1. PR merged
     if (next.state === 'MERGED' && prev?.state !== 'MERGED') {
@@ -635,8 +998,8 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       )
     }
 
-    // 2. New CI failure
-    if (isOpenPr && next.failedKey !== '' && next.failedKey !== (prev?.failedKey ?? '')) {
+    // 2. New CI failure (deferred while checks are pending or task worker is active)
+    if (hasNewCiFailure && !deferCiFailure) {
       const checkNames = snapshot.failedChecks.map((c) => c.name)
       const checkDetails = snapshot.failedChecks
         .map((c) => (c.detailsUrl ? `- ${c.name}: ${c.detailsUrl}` : `- ${c.name}`))
@@ -684,6 +1047,32 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       const feedback =
         latestCr?.body || snapshot.latestFeedback || 'Reviewer requested changes on the PR.'
 
+      const unaddressedInline = (snapshot.unaddressedComments ?? []).filter(
+        (c) => c.kind === 'inline',
+      )
+      const inlineComments =
+        unaddressedInline.length > 0
+          ? unaddressedInline
+          : (snapshot.comments ?? []).filter((c) => c.kind === 'inline')
+      const inlineBlock =
+        inlineComments.length > 0
+          ? [
+              'Inline review comments:',
+              ...inlineComments.slice(0, 15).map((c) => {
+                const loc =
+                  c.path && typeof c.line === 'number'
+                    ? `\`${c.path}:${c.line}\` `
+                    : c.path
+                      ? `\`${c.path}\` `
+                      : typeof c.line === 'number'
+                        ? `\`line ${c.line}\` `
+                        : ''
+                const who = c.author ? `@${c.author}` : 'reviewer'
+                return `- ${loc}(${who}): ${c.body.trim()}`
+              }),
+            ].join('\n')
+          : ''
+
       postTaskSystemMessage(
         projectId,
         taskId,
@@ -691,13 +1080,21 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       )
 
       const title = `Changes requested on ${prLabel}`
-      const brief = `${reviewer} requested changes on ${prLabel} (${snapshot.url}):\n${feedback}`
+      const brief = [
+        `${reviewer} requested changes on ${prLabel} (${snapshot.url}):\n${feedback}`,
+        inlineBlock,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
       const nextPrompt = [
         `Address the review feedback on ${prLabel} (${snapshot.url}).`,
         `Reviewer: ${reviewer}`,
         `Feedback:\n${feedback}`,
+        inlineBlock,
         'Make the requested changes, push updates, and report back.',
-      ].join('\n\n')
+      ]
+        .filter(Boolean)
+        .join('\n\n')
 
       createApprovalIfMissing({
         projectId,
@@ -722,12 +1119,17 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
 
     const prUrl = task.pr_url.trim()
     try {
-      const snapshot = await fetchFn(project.path, prUrl, { ghBin })
+      const [rawSnapshot, currentUser] = await Promise.all([
+        fetchFn(project.path, prUrl, { ghBin }),
+        ensureCurrentUser(),
+      ])
       if (stopped) return null
       const currentTask = db.getTask(task.id)
       if (!currentTask || currentTask.status !== 'open') {
         return null
       }
+      const seenCutoff = currentTask.pr_comments_seen_at ?? currentTask.created_at
+      const snapshot = applyUnaddressedToSnapshot(rawSnapshot, seenCutoff, currentUser)
       cache.set(task.id, snapshot)
       emit({
         type: 'task.pr_status',
@@ -765,6 +1167,10 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
             failedChecks: [],
             pendingChecks: [],
             reviews: [],
+            comments: [],
+            unaddressedCommentCount: 0,
+            unaddressedComments: [],
+            latestUnaddressedComment: null,
             latestFeedback: null,
             fetchedAt: new Date().toISOString(),
             error: errMsg,
@@ -778,6 +1184,32 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       })
       return errorSnapshot
     }
+  }
+
+  function markCommentsSeen(taskId: string, seenAt: string): PrStatusSnapshot | null {
+    const existing = cache.get(taskId)
+    if (!existing) return null
+    const task = db.getTask(taskId)
+    if (!task) return null
+    const updated = applyUnaddressedToSnapshot(existing, seenAt, cachedCurrentUser)
+    cache.set(taskId, updated)
+    const prev = fingerprints.get(taskId)
+    const next = buildFingerprint(updated)
+    if (prev && prev.failedKey !== next.failedKey) {
+      const preserved = { ...next, failedKey: prev.failedKey }
+      fingerprints.set(taskId, {
+        ...preserved,
+        key: buildFingerprintKey(preserved),
+      })
+    } else {
+      fingerprints.set(taskId, next)
+    }
+    emit({
+      type: 'task.pr_status',
+      projectId: task.project_id,
+      payload: { task_id: task.id, status: updated },
+    })
+    return updated
   }
 
   async function pollAll(): Promise<void> {
@@ -842,6 +1274,252 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     stop,
     getCachedStatus,
     refreshTask,
+    markCommentsSeen,
+    pollAll,
+  }
+}
+
+interface QueueCacheEntry {
+  snapshot: GitHubQueueSnapshot
+  fetchedAtMs: number
+  fingerprint: string
+  limit: number
+}
+
+function buildQueueFingerprint(snapshot: GitHubQueueSnapshot): string {
+  return JSON.stringify({
+    available: snapshot.available,
+    repo: snapshot.repo,
+    error: snapshot.error,
+    issues: snapshot.issues,
+    prs: snapshot.prs,
+  })
+}
+
+export function createGitHubQueueWatcher(
+  options: GitHubQueueWatcherOptions,
+): GitHubQueueWatcher {
+  const { db, emit } = options
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_QUEUE_POLL_INTERVAL_MS
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_QUEUE_CACHE_TTL_MS
+  const ghBin = options.ghBin ?? 'gh'
+  const execFn = options.execFn
+  const listIssuesFn = options.listIssuesFn ?? listGitHubIssues
+  const listPrsFn = options.listPrsFn ?? listGitHubPrs
+  const isGhAvailableFn =
+    options.isGhAvailableFn ??
+    (execFn || options.listIssuesFn || options.listPrsFn
+      ? async () => true
+      : checkGhAvailableAsync)
+
+  const cache = new Map<string, QueueCacheEntry>()
+  const accessedProjects = new Set<string>()
+  const inFlight = new Map<string, Promise<GitHubQueueSnapshot | null>>()
+  let timer: ReturnType<typeof setInterval> | null = null
+  let polling = false
+  let stopped = false
+
+  async function fetchAndCache(
+    projectId: string,
+    emitEvenIfUnchanged: boolean,
+  ): Promise<GitHubQueueSnapshot | null> {
+    const existingInFlight = inFlight.get(projectId)
+    if (existingInFlight) {
+      return existingInFlight
+    }
+
+    const run = (async (): Promise<GitHubQueueSnapshot | null> => {
+      const project = db.getProject(projectId)
+      if (!project) {
+        accessedProjects.delete(projectId)
+        cache.delete(projectId)
+        return null
+      }
+
+      const prev = cache.get(projectId)
+      let available = false
+      try {
+        available = await isGhAvailableFn(ghBin)
+      } catch {
+        available = false
+      }
+
+      const queueLimit = project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT
+      let snapshot: GitHubQueueSnapshot
+      if (!available) {
+        snapshot = {
+          projectId,
+          available: false,
+          issues: [],
+          prs: [],
+          syncedAt: null,
+          error: null,
+          repo: project.github_issues_repo,
+        }
+      } else {
+        const [issuesRes, prsRes] = await Promise.allSettled([
+          listIssuesFn(project.path, {
+            assignee: '@me',
+            state: 'open',
+            limit: queueLimit,
+            repo: project.github_issues_repo,
+            ghBin,
+            execFn,
+          }),
+          listPrsFn(project.path, {
+            filter: 'review-requested',
+            state: 'open',
+            limit: queueLimit,
+            ghBin,
+            execFn,
+          }),
+        ])
+
+        const errors: string[] = []
+        let issues: GitHubIssue[] = []
+        if (issuesRes.status === 'fulfilled') {
+          issues = issuesRes.value
+        } else {
+          errors.push(formatError(issuesRes.reason))
+        }
+
+        let prs: GitHubPullRequest[] = []
+        if (prsRes.status === 'fulfilled') {
+          prs = prsRes.value
+        } else {
+          errors.push(formatError(prsRes.reason))
+        }
+
+        snapshot = {
+          projectId,
+          available: true,
+          issues,
+          prs,
+          syncedAt: new Date().toISOString(),
+          error: errors.length > 0 ? errors.join('; ') : null,
+          repo: project.github_issues_repo,
+        }
+      }
+
+      const fingerprint = buildQueueFingerprint(snapshot)
+      const changed = !prev || prev.fingerprint !== fingerprint
+      cache.set(projectId, {
+        snapshot,
+        fetchedAtMs: Date.now(),
+        fingerprint,
+        limit: queueLimit,
+      })
+
+      if (changed || emitEvenIfUnchanged) {
+        emit({
+          type: 'github.queue_updated',
+          projectId,
+          payload: snapshot,
+        })
+      }
+
+      return snapshot
+    })()
+
+    inFlight.set(projectId, run)
+    try {
+      return await run
+    } finally {
+      if (inFlight.get(projectId) === run) {
+        inFlight.delete(projectId)
+      }
+    }
+  }
+
+  async function getQueue(
+    projectId: string,
+    opts: { force?: boolean } = {},
+  ): Promise<GitHubQueueSnapshot | null> {
+    const project = db.getProject(projectId)
+    if (!project) {
+      accessedProjects.delete(projectId)
+      cache.delete(projectId)
+      return null
+    }
+    accessedProjects.add(projectId)
+
+    const force = Boolean(opts.force)
+    const cached = cache.get(projectId)
+    const queueLimit = project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT
+    if (
+      !force &&
+      cached &&
+      Date.now() - cached.fetchedAtMs < cacheTtlMs &&
+      cached.snapshot.repo === project.github_issues_repo &&
+      cached.limit === queueLimit
+    ) {
+      return cached.snapshot
+    }
+
+    return fetchAndCache(projectId, force)
+  }
+
+  function invalidateProject(projectId: string, opts: { refresh?: boolean } = {}): void {
+    cache.delete(projectId)
+    if (opts.refresh && accessedProjects.has(projectId) && !stopped) {
+      void fetchAndCache(projectId, true).catch(() => {
+        // Best-effort background refresh after settings change.
+      })
+    }
+  }
+
+  async function pollAll(): Promise<void> {
+    if (polling || stopped) return
+    polling = true
+    try {
+      const projectIds = Array.from(accessedProjects)
+      for (const projectId of projectIds) {
+        if (stopped) return
+        const cached = cache.get(projectId)
+        if (cached && !cached.snapshot.available) {
+          continue
+        }
+        try {
+          await fetchAndCache(projectId, false)
+        } catch {
+          // Never crash poll loop on unexpected per-project errors
+        }
+      }
+    } finally {
+      polling = false
+    }
+  }
+
+  function start(): void {
+    if (timer) return
+    stopped = false
+    timer = setInterval(() => {
+      void pollAll().catch(() => {
+        // Never allow unhandled rejections from background poll ticks.
+      })
+    }, pollIntervalMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+  }
+
+  function stop(): void {
+    stopped = true
+    if (!timer) return
+    clearInterval(timer)
+    timer = null
+  }
+
+  function getCachedQueue(projectId: string): GitHubQueueSnapshot | null {
+    return cache.get(projectId)?.snapshot ?? null
+  }
+
+  return {
+    start,
+    stop,
+    getCachedQueue,
+    getQueue,
+    invalidateProject,
     pollAll,
   }
 }

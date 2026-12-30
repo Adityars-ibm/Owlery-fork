@@ -3,10 +3,14 @@ import assert from 'node:assert/strict'
 import { createDb } from '../server/db.ts'
 import {
   checkGhAvailable,
+  createGitHubQueueWatcher,
   createPrWatcher,
+  extractPrRefFromText,
   fetchPrStatus,
+  findLinkedPrForIssue,
   listGitHubIssues,
   listGitHubPrs,
+  resolveCurrentGitHubUser,
 } from '../server/github.ts'
 
 function makeSnapshot(overrides = {}) {
@@ -32,6 +36,10 @@ function makeSnapshot(overrides = {}) {
     failedChecks: [],
     pendingChecks: [],
     reviews: [],
+    comments: [],
+    unaddressedCommentCount: 0,
+    unaddressedComments: [],
+    latestUnaddressedComment: null,
     latestFeedback: null,
     fetchedAt: '2026-12-28T20:00:00.000Z',
     error: null,
@@ -79,7 +87,7 @@ describe('server/github.ts', () => {
         '--state',
         'open',
         '--limit',
-        '30',
+        '50',
         '--json',
         'number,title,body,url,state,author,labels,updatedAt',
         '--assignee',
@@ -150,7 +158,7 @@ describe('server/github.ts', () => {
         '--state',
         'open',
         '--limit',
-        '30',
+        '50',
         '--json',
         'number,title,body,url,state,author,labels,updatedAt',
         '--assignee',
@@ -711,6 +719,804 @@ describe('server/github.ts', () => {
         watcher.stop()
         db.close()
       }
+    })
+
+    it('detects unaddressed PR comments, filters out current user, and clears via markCommentsSeen', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'PR with review comments',
+        pr_url: 'https://github.com/acme/owlery/pull/205',
+      })
+
+      const taskCreatedMs = Date.parse(task.created_at)
+      const beforeTaskIso = new Date(taskCreatedMs - 60_000).toISOString()
+      const after1Iso = new Date(taskCreatedMs + 60_000).toISOString()
+      const after2Iso = new Date(taskCreatedMs + 120_000).toISOString()
+      const after3Iso = new Date(taskCreatedMs + 180_000).toISOString()
+
+      let currentComments = [
+        {
+          id: 'c-old',
+          author: 'alice',
+          body: 'Comment before task existed',
+          createdAt: beforeTaskIso,
+          url: 'https://github.com/acme/owlery/pull/205#issuecomment-1',
+          kind: 'comment',
+        },
+        {
+          id: 'c-self',
+          author: 'MeUser',
+          body: 'My own reply',
+          createdAt: after2Iso,
+          url: 'https://github.com/acme/owlery/pull/205#issuecomment-2',
+          kind: 'comment',
+        },
+        {
+          id: 'inline:10',
+          author: 'bob',
+          body: 'Nit: rename this variable',
+          createdAt: after1Iso,
+          url: 'https://github.com/acme/owlery/pull/205#discussion_r10',
+          kind: 'inline',
+        },
+        {
+          id: 'review:20',
+          author: 'carol',
+          body: 'Please add a test for edge cases',
+          createdAt: after2Iso,
+          url: 'https://github.com/acme/owlery/pull/205',
+          kind: 'review',
+        },
+      ]
+
+      const watcher = createPrWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        getCurrentUserFn: async () => 'meuser',
+        fetchPrStatusFn: async () =>
+          makeSnapshot({
+            url: 'https://github.com/acme/owlery/pull/205',
+            number: 205,
+            comments: currentComments,
+          }),
+      })
+
+      try {
+        const snap1 = await watcher.refreshTask(task.id)
+        assert.ok(snap1)
+        assert.equal(snap1.unaddressedCommentCount, 2)
+        assert.deepEqual(
+          snap1.unaddressedComments.map((c) => c.id),
+          ['review:20', 'inline:10'],
+        )
+        assert.equal(snap1.latestUnaddressedComment?.id, 'review:20')
+        assert.equal(snap1.latestUnaddressedComment?.author, 'carol')
+
+        // Mark seen up to after2Iso -> clears both unaddressed comments and emits task.pr_status
+        const updatedTask = db.markTaskPrCommentsSeen(task.id, after2Iso)
+        assert.equal(updatedTask?.pr_comments_seen_at, after2Iso)
+
+        const eventsBeforeMark = events.length
+        const seenSnap = watcher.markCommentsSeen(task.id, after2Iso)
+        assert.ok(seenSnap)
+        assert.equal(seenSnap.unaddressedCommentCount, 0)
+        assert.deepEqual(seenSnap.unaddressedComments, [])
+        assert.equal(seenSnap.latestUnaddressedComment, null)
+        assert.equal(events.length, eventsBeforeMark + 1)
+        assert.equal(events[events.length - 1].type, 'task.pr_status')
+        assert.equal(events[events.length - 1].payload.status.unaddressedCommentCount, 0)
+
+        // New comment arrives after seenAt -> detected on next refresh
+        currentComments = [
+          ...currentComments,
+          {
+            id: 'c-new',
+            author: 'dave',
+            body: 'One more thing to check',
+            createdAt: after3Iso,
+            url: 'https://github.com/acme/owlery/pull/205#issuecomment-3',
+            kind: 'comment',
+          },
+        ]
+        const snap2 = await watcher.refreshTask(task.id)
+        assert.ok(snap2)
+        assert.equal(snap2.unaddressedCommentCount, 1)
+        assert.equal(snap2.latestUnaddressedComment?.id, 'c-new')
+        assert.equal(snap2.latestUnaddressedComment?.author, 'dave')
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+  })
+
+  describe('fetchPrStatus combined comments & resolveCurrentGitHubUser', () => {
+    it('combines conversation comments, non-empty reviews, and inline review comments sorted newest first', async () => {
+      const execFn = async (_file, args) => {
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return {
+            stdout: JSON.stringify({
+              number: 55,
+              title: 'Add queue',
+              url: 'https://github.com/acme/owlery/pull/55',
+              state: 'OPEN',
+              isDraft: false,
+              mergeable: 'MERGEABLE',
+              reviewDecision: null,
+              headRefName: 'feat/queue',
+              baseRefName: 'main',
+              statusCheckRollup: [],
+              reviews: [
+                {
+                  id: 'r1',
+                  author: { login: 'alice' },
+                  state: 'COMMENTED',
+                  body: '',
+                  submittedAt: '2026-12-28T10:00:00Z',
+                },
+                {
+                  id: 'r2',
+                  author: { login: 'bob' },
+                  state: 'CHANGES_REQUESTED',
+                  body: 'Fix race condition',
+                  submittedAt: '2026-12-28T12:00:00Z',
+                },
+              ],
+              comments: [
+                {
+                  id: 'c1',
+                  author: { login: 'carol' },
+                  body: 'Looks promising',
+                  createdAt: '2026-12-28T11:00:00Z',
+                  url: 'https://github.com/acme/owlery/pull/55#issuecomment-1',
+                },
+              ],
+            }),
+            stderr: '',
+          }
+        }
+        if (args[0] === 'api' && args[1] === 'repos/acme/owlery/pulls/55/comments') {
+          return {
+            stdout: JSON.stringify([
+              {
+                id: 9001,
+                user: { login: 'dave' },
+                body: 'Should we guard against null here?',
+                created_at: '2026-12-28T13:00:00Z',
+                html_url: 'https://github.com/acme/owlery/pull/55#discussion_r9001',
+                path: 'server/auth.ts',
+                line: 42,
+              },
+              {
+                id: 9002,
+                user: { login: 'eve' },
+                body: 'Fallback to original_line.',
+                created_at: '2026-12-28T12:30:00Z',
+                html_url: 'https://github.com/acme/owlery/pull/55#discussion_r9002',
+                path: 'server/db.ts',
+                line: null,
+                original_line: 17,
+              },
+            ]),
+            stderr: '',
+          }
+        }
+        throw new Error(`Unexpected gh args: ${args.join(' ')}`)
+      }
+
+      const snap = await fetchPrStatus('/tmp/repo', 'https://github.com/acme/owlery/pull/55', {
+        execFn,
+      })
+
+      assert.equal(snap.comments.length, 4)
+      assert.deepEqual(
+        snap.comments.map((c) => ({
+          id: c.id,
+          kind: c.kind,
+          author: c.author,
+          path: c.path ?? null,
+          line: c.line ?? null,
+        })),
+        [
+          { id: 'inline:9001', kind: 'inline', author: 'dave', path: 'server/auth.ts', line: 42 },
+          { id: 'inline:9002', kind: 'inline', author: 'eve', path: 'server/db.ts', line: 17 },
+          { id: 'review:r2', kind: 'review', author: 'bob', path: null, line: null },
+          { id: 'c1', kind: 'comment', author: 'carol', path: null, line: null },
+        ],
+      )
+    })
+
+    it('falls back cleanly when inline comments gh api fails and resolves current user gracefully', async () => {
+      const execFn = async (_file, args) => {
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return {
+            stdout: JSON.stringify({
+              number: 56,
+              title: 'Fallback test',
+              url: 'https://github.com/acme/owlery/pull/56',
+              state: 'OPEN',
+              isDraft: false,
+              mergeable: null,
+              reviewDecision: null,
+              headRefName: 'feat/fallback',
+              baseRefName: 'main',
+              statusCheckRollup: [],
+              reviews: [],
+              comments: [
+                {
+                  id: 'c1',
+                  author: { login: 'alice' },
+                  body: 'Hello',
+                  createdAt: '2026-12-28T11:00:00Z',
+                  url: null,
+                },
+              ],
+            }),
+            stderr: '',
+          }
+        }
+        throw new Error('gh api failed')
+      }
+
+      const snap = await fetchPrStatus('/tmp/repo', 'https://github.com/acme/owlery/pull/56', {
+        execFn,
+      })
+      assert.equal(snap.comments.length, 1)
+      assert.equal(snap.comments[0].kind, 'comment')
+
+      const okUser = await resolveCurrentGitHubUser({
+        execFn: async () => ({ stdout: 'octocat\n', stderr: '' }),
+      })
+      assert.equal(okUser, 'octocat')
+
+      const failedUser = await resolveCurrentGitHubUser({
+        execFn: async () => {
+          throw new Error('not logged in')
+        },
+      })
+      assert.equal(failedUser, null)
+    })
+  })
+
+  describe('createGitHubQueueWatcher', () => {
+    it('caches fresh snapshots, supports force refresh, deduplicates concurrent fetches, and emits on change', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({
+        name: 'Owlery',
+        path: '/tmp/owlery',
+        github_issues_repo: 'acme/central-issues',
+      })
+
+      let issueCalls = 0
+      let prCalls = 0
+      let lastIssueOpts = null
+      let lastPrOpts = null
+      let currentIssues = [
+        {
+          number: 10,
+          title: 'Fix bug',
+          body: 'Details',
+          url: 'https://github.com/acme/central-issues/issues/10',
+          state: 'OPEN',
+          author: 'alice',
+          labels: ['bug'],
+          updatedAt: '2026-12-28T10:00:00Z',
+        },
+      ]
+      let currentPrs = [
+        {
+          number: 20,
+          title: 'Review me',
+          body: 'PR details',
+          url: 'https://github.com/acme/owlery/pull/20',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/x',
+          baseRefName: 'main',
+          author: 'bob',
+          reviewDecision: null,
+          updatedAt: '2026-12-28T11:00:00Z',
+        },
+      ]
+
+      const watcher = createGitHubQueueWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        pollIntervalMs: 120_000,
+        isGhAvailableFn: async () => true,
+        listIssuesFn: async (_repoPath, opts) => {
+          issueCalls += 1
+          lastIssueOpts = opts
+          return currentIssues
+        },
+        listPrsFn: async (_repoPath, opts) => {
+          prCalls += 1
+          lastPrOpts = opts
+          return currentPrs
+        },
+      })
+
+      try {
+        // Concurrent getQueue calls deduplicate into 1 fetch
+        const [q1, q2] = await Promise.all([
+          watcher.getQueue(project.id),
+          watcher.getQueue(project.id),
+        ])
+        assert.ok(q1)
+        assert.deepEqual(q1, q2)
+        assert.equal(issueCalls, 1)
+        assert.equal(prCalls, 1)
+        assert.equal(lastIssueOpts?.assignee, '@me')
+        assert.equal(lastIssueOpts?.repo, 'acme/central-issues')
+        assert.equal(lastPrOpts?.filter, 'review-requested')
+        assert.equal(q1.available, true)
+        assert.equal(q1.issues.length, 1)
+        assert.equal(q1.prs.length, 1)
+        assert.equal(q1.repo, 'acme/central-issues')
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 1)
+
+        // Fresh cache hit: no new fetch or SSE event
+        const qCached = await watcher.getQueue(project.id)
+        assert.equal(qCached?.syncedAt, q1.syncedAt)
+        assert.equal(issueCalls, 1)
+        assert.equal(prCalls, 1)
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 1)
+
+        // Force refresh: refetches and emits even when unchanged
+        const qForced = await watcher.getQueue(project.id, { force: true })
+        assert.ok(qForced)
+        assert.equal(issueCalls, 2)
+        assert.equal(prCalls, 2)
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
+
+        // pollAll with unchanged items: fetches, does NOT emit
+        await watcher.pollAll()
+        assert.equal(issueCalls, 3)
+        assert.equal(prCalls, 3)
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
+
+        // pollAll with changed items: emits github.queue_updated
+        currentIssues = [
+          ...currentIssues,
+          {
+            number: 11,
+            title: 'Second issue',
+            body: '',
+            url: 'https://github.com/acme/central-issues/issues/11',
+            state: 'OPEN',
+            author: 'carol',
+            labels: [],
+            updatedAt: '2026-12-28T12:00:00Z',
+          },
+        ]
+        await watcher.pollAll()
+        assert.equal(issueCalls, 4)
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 3)
+        assert.equal(watcher.getCachedQueue(project.id)?.issues.length, 2)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('handles unavailable gh gracefully and skips unavailable projects during background pollAll', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+
+      let availCalls = 0
+      let listCalls = 0
+      const watcher = createGitHubQueueWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        isGhAvailableFn: async () => {
+          availCalls += 1
+          return false
+        },
+        listIssuesFn: async () => {
+          listCalls += 1
+          return []
+        },
+        listPrsFn: async () => {
+          listCalls += 1
+          return []
+        },
+      })
+
+      try {
+        const snap = await watcher.getQueue(project.id)
+        assert.ok(snap)
+        assert.equal(snap.available, false)
+        assert.deepEqual(snap.issues, [])
+        assert.deepEqual(snap.prs, [])
+        assert.equal(snap.syncedAt, null)
+        assert.equal(snap.error, null)
+        assert.equal(availCalls, 1)
+        assert.equal(listCalls, 0)
+
+        // Background pollAll should skip projects cached as available: false
+        await watcher.pollAll()
+        assert.equal(availCalls, 1)
+        assert.equal(listCalls, 0)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('passes project.github_queue_limit (default 50) to issue/PR fetchers and invalidates cache on change', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+
+      const seenIssueLimits = []
+      const seenPrLimits = []
+      const watcher = createGitHubQueueWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        cacheTtlMs: 60_000,
+        isGhAvailableFn: async () => true,
+        listIssuesFn: async (_path, opts) => {
+          seenIssueLimits.push(opts.limit)
+          return []
+        },
+        listPrsFn: async (_path, opts) => {
+          seenPrLimits.push(opts.limit)
+          return []
+        },
+      })
+
+      try {
+        // Default limit when github_queue_limit is null -> 50
+        await watcher.getQueue(project.id)
+        assert.deepEqual(seenIssueLimits, [50])
+        assert.deepEqual(seenPrLimits, [50])
+
+        // Update project limit to 125 -> cache miss automatically refetches with 125
+        db.updateProject(project.id, { github_queue_limit: 125 })
+        await watcher.getQueue(project.id)
+        assert.deepEqual(seenIssueLimits, [50, 125])
+        assert.deepEqual(seenPrLimits, [50, 125])
+
+        // invalidateProject clears cache so next getQueue refetches even with same limit
+        watcher.invalidateProject(project.id)
+        assert.equal(watcher.getCachedQueue(project.id), null)
+        await watcher.getQueue(project.id)
+        assert.deepEqual(seenIssueLimits, [50, 125, 125])
+        assert.deepEqual(seenPrLimits, [50, 125, 125])
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+  })
+
+  describe('inline review comments in Changes requested briefs', () => {
+    it('includes path:line inline comments in brief and nextPrompt and caps at 15 items', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'PR with inline threads',
+        pr_url: 'https://github.com/acme/owlery/pull/88',
+      })
+      const afterIso = new Date(Date.parse(task.created_at) + 60_000).toISOString()
+
+      const inlineItems = Array.from({ length: 17 }, (_, i) => ({
+        id: `inline:${i + 1}`,
+        author: `rev${i + 1}`,
+        body: `Inline fix ${i + 1}`,
+        createdAt: afterIso,
+        url: `https://github.com/acme/owlery/pull/88#discussion_r${i + 1}`,
+        kind: 'inline',
+        path: i === 1 ? 'src/only-path.ts' : i === 2 ? null : `src/file${i + 1}.ts`,
+        line: i === 1 ? null : i === 2 ? 99 : i + 10,
+      }))
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        getCurrentUserFn: async () => 'meuser',
+        fetchPrStatusFn: async () =>
+          makeSnapshot({
+            url: 'https://github.com/acme/owlery/pull/88',
+            number: 88,
+            reviewDecision: 'CHANGES_REQUESTED',
+            reviews: [
+              {
+                id: 'rev-88',
+                author: 'lead',
+                state: 'CHANGES_REQUESTED',
+                body: 'Please address inline comments.',
+                submittedAt: afterIso,
+              },
+            ],
+            comments: inlineItems,
+          }),
+      })
+
+      try {
+        await watcher.refreshTask(task.id)
+        const approvals = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals.length, 1)
+        const { brief, next_prompt } = approvals[0]
+
+        for (const text of [brief, next_prompt]) {
+          assert.match(text, /Inline review comments:/)
+          assert.match(text, /- `src\/file1\.ts:10` \(@rev1\): Inline fix 1/)
+          assert.match(text, /- `src\/only-path\.ts` \(@rev2\): Inline fix 2/)
+          assert.match(text, /- `line 99` \(@rev3\): Inline fix 3/)
+          assert.match(text, /Inline fix 15/)
+          assert.doesNotMatch(text, /Inline fix 16/)
+          assert.doesNotMatch(text, /Inline fix 17/)
+        }
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+  })
+
+  describe('settled CI failure deferral', () => {
+    it('defers CI failure alerts while checks are pending and emits one consolidated alert once settled, without blocking CHANGES_REQUESTED', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Deferred CI test',
+        pr_url: 'https://github.com/acme/owlery/pull/91',
+      })
+
+      let currentSnapshot = makeSnapshot({
+        url: 'https://github.com/acme/owlery/pull/91',
+        number: 91,
+        ciSummary: 'failing',
+        failedChecks: [
+          {
+            name: 'lint',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+            detailsUrl: 'https://github.com/acme/owlery/runs/1',
+          },
+        ],
+        pendingChecks: [
+          { name: 'build', status: 'IN_PROGRESS', conclusion: null, detailsUrl: null },
+        ],
+      })
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => currentSnapshot,
+      })
+
+      try {
+        // Poll 1: lint failed, build still pending -> no CI alert yet
+        await watcher.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+
+        // Poll 2: unit-tests also fails, build still pending, AND CHANGES_REQUESTED arrives -> CR fires, CI still deferred
+        currentSnapshot = makeSnapshot({
+          url: 'https://github.com/acme/owlery/pull/91',
+          number: 91,
+          ciSummary: 'failing',
+          reviewDecision: 'CHANGES_REQUESTED',
+          reviews: [
+            {
+              id: 'r-91',
+              author: 'alice',
+              state: 'CHANGES_REQUESTED',
+              body: 'Fix naming.',
+              submittedAt: '2026-12-28T18:00:00Z',
+            },
+          ],
+          failedChecks: [
+            {
+              name: 'lint',
+              status: 'COMPLETED',
+              conclusion: 'FAILURE',
+              detailsUrl: 'https://github.com/acme/owlery/runs/1',
+            },
+            {
+              name: 'unit-tests',
+              status: 'COMPLETED',
+              conclusion: 'FAILURE',
+              detailsUrl: 'https://github.com/acme/owlery/runs/2',
+            },
+          ],
+          pendingChecks: [
+            { name: 'build', status: 'IN_PROGRESS', conclusion: null, detailsUrl: null },
+          ],
+        })
+        await watcher.refreshTask(task.id)
+        const midApprovals = db.listApprovals(project.id, 'pending')
+        assert.equal(midApprovals.length, 1)
+        assert.equal(midApprovals[0].title, 'Changes requested on PR #91')
+
+        // Poll 3: build finishes -> ONE consolidated CI failure alert covering lint and unit-tests (and CR not duplicated)
+        currentSnapshot = makeSnapshot({
+          ...currentSnapshot,
+          pendingChecks: [],
+        })
+        await watcher.refreshTask(task.id)
+        const finalApprovals = db.listApprovals(project.id, 'pending')
+        assert.equal(finalApprovals.length, 2)
+        const ciApproval = finalApprovals.find((a) => a.title === 'CI failed on PR #91')
+        assert.ok(ciApproval)
+        assert.match(ciApproval.next_prompt, /lint/)
+        assert.match(ciApproval.next_prompt, /unit-tests/)
+
+        const ciMsgs = db
+          .listMessages(project.id, 20, undefined, task.id)
+          .filter((m) => m.body.startsWith('CI failed on PR #91:'))
+        assert.equal(ciMsgs.length, 1)
+        assert.match(ciMsgs[0].body, /lint, unit-tests/)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('defers CI failure alerts while isTaskWorkerActiveFn returns true and fires once idle', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Worker active CI test',
+        pr_url: 'https://github.com/acme/owlery/pull/92',
+      })
+
+      let workerActive = true
+      const snap = makeSnapshot({
+        url: 'https://github.com/acme/owlery/pull/92',
+        number: 92,
+        ciSummary: 'failing',
+        failedChecks: [
+          { name: 'typecheck', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+        ],
+        pendingChecks: [],
+      })
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        isTaskWorkerActiveFn: (id) => id === task.id && workerActive,
+        fetchPrStatusFn: async () => snap,
+      })
+
+      try {
+        await watcher.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+
+        // Calling markCommentsSeen while deferred must not swallow the pending CI alert
+        watcher.markCommentsSeen(task.id, new Date().toISOString())
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+
+        workerActive = false
+        await watcher.refreshTask(task.id)
+        const approvals = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals.length, 1)
+        assert.equal(approvals[0].title, 'CI failed on PR #92')
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+  })
+
+  describe('findLinkedPrForIssue', () => {
+    it('returns null for invalid issue numbers and finds most recently updated matching PR', async () => {
+      const calls = []
+      const prs = [
+        {
+          number: 10,
+          title: 'Unrelated #4470',
+          body: 'See https://github.com/acme/owlery/issues/4471',
+          url: 'https://github.com/acme/owlery/pull/10',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: '1447-other',
+          baseRefName: 'main',
+          author: { login: 'a' },
+          reviewDecision: null,
+          updatedAt: '2026-12-29T12:00:00Z',
+        },
+        {
+          number: 11,
+          title: 'Older fix for #447',
+          body: '',
+          url: 'https://github.com/acme/owlery/pull/11',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/older',
+          baseRefName: 'main',
+          author: { login: 'b' },
+          reviewDecision: null,
+          updatedAt: '2026-12-28T10:00:00Z',
+        },
+        {
+          number: 12,
+          title: 'Branch match PR',
+          body: '',
+          url: 'https://github.com/acme/owlery/pull/12',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: '447-feat-linked-pr',
+          baseRefName: 'main',
+          author: { login: 'c' },
+          reviewDecision: null,
+          updatedAt: '2026-12-29T10:00:00Z',
+        },
+        {
+          number: 13,
+          title: 'URL match PR',
+          body: 'Closes https://github.com/acme/owlery/issues/447',
+          url: 'https://github.com/acme/owlery/pull/13',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/url-ref',
+          baseRefName: 'main',
+          author: { login: 'd' },
+          reviewDecision: null,
+          updatedAt: '2026-12-29T11:00:00Z',
+        },
+      ]
+
+      const execFn = async (_file, args) => {
+        calls.push(args)
+        return { stdout: JSON.stringify(prs), stderr: '' }
+      }
+
+      assert.equal(await findLinkedPrForIssue('/tmp/repo', 0, { execFn }), null)
+      assert.equal(await findLinkedPrForIssue('/tmp/repo', -5, { execFn }), null)
+      assert.equal(calls.length, 0)
+
+      const found = await findLinkedPrForIssue('/tmp/repo', 447, { execFn })
+      assert.equal(found?.number, 13)
+      assert.ok(calls[0].includes('--state'))
+      assert.ok(calls[0].includes('open'))
+      assert.ok(!calls[0].includes('--author'))
+      assert.ok(!calls[0].includes('--search'))
+
+      const notFound = await findLinkedPrForIssue('/tmp/repo', 999, { execFn })
+      assert.equal(notFound, null)
+    })
+  })
+
+  describe('extractPrRefFromText', () => {
+    it('extracts direct PR URLs and falls back to repoUrlHint for prose PR references', () => {
+      assert.equal(
+        extractPrRefFromText('See https://github.com/acme/owlery/pull/123.'),
+        'https://github.com/acme/owlery/pull/123',
+      )
+      assert.equal(
+        extractPrRefFromText('Check (https://ghe.internal/org/repo/pull/77) for details'),
+        'https://ghe.internal/org/repo/pull/77',
+      )
+      assert.equal(
+        extractPrRefFromText(
+          'Fixed in PR #456 earlier.',
+          'https://github.com/acme/owlery/issues/10',
+        ),
+        'https://github.com/acme/owlery/pull/456',
+      )
+      assert.equal(
+        extractPrRefFromText(
+          'Follow-up to pull request #789',
+          'https://github.com/acme/owlery/pull/12',
+        ),
+        'https://github.com/acme/owlery/pull/789',
+      )
+      assert.equal(extractPrRefFromText('Fixed in PR #456 earlier.'), null)
+      assert.equal(
+        extractPrRefFromText('No PR mentioned here', 'https://github.com/acme/owlery/issues/10'),
+        null,
+      )
     })
   })
 })

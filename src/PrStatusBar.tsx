@@ -132,7 +132,10 @@ export function PrStatusBar({
   const ciMeta = ciBadgeMeta(status);
   const revMeta = reviewBadgeMeta(status?.reviewDecision);
   const hasBuilder = agents.some((a) => a.name.toLowerCase() === 'builder');
-  const hasPrReviewTemplate = workflows.some((w) => /pr\s*review/i.test(w.name));
+  const prCommentsWorkflow =
+    workflows.find((w) => /address\s*pr\s*comments/i.test(w.name)) ??
+    workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
+  const hasAddressPrCommentsTemplate = Boolean(prCommentsWorkflow);
   const isOpenTask = task.status === 'open';
 
   const buildFixPrompt = (): string => {
@@ -345,7 +348,7 @@ export function PrStatusBar({
                 </div>
               )}
 
-            {isOpenTask && (hasBuilder || (!hasActiveWorkflow && hasPrReviewTemplate)) && (
+            {isOpenTask && (hasBuilder || (!hasActiveWorkflow && hasAddressPrCommentsTemplate)) && (
               <div className="pr-popover-actions">
                 {hasBuilder && (
                   <button
@@ -362,7 +365,7 @@ export function PrStatusBar({
                     Wake @builder to fix
                   </button>
                 )}
-                {!hasActiveWorkflow && hasPrReviewTemplate && (
+                {!hasActiveWorkflow && hasAddressPrCommentsTemplate && (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -374,7 +377,7 @@ export function PrStatusBar({
                     ) : (
                       <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     )}
-                    Start PR Review &amp; Fix workflow
+                    Start {prCommentsWorkflow?.name ?? 'Address PR Comments'} workflow
                   </button>
                 )}
               </div>

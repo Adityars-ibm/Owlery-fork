@@ -35,6 +35,7 @@ export type OrchestratorNoticeKind =
   | 'user_message'
   | 'worker_finished'
   | 'workflow_gate'
+  | 'workflow_completed'
   | 'approval_decided'
 
 export interface WorkflowStepDef {
@@ -139,6 +140,7 @@ export interface Project {
   path: string
   description: string
   github_issues_repo: string | null
+  github_queue_limit: number | null
   created_at: string
 }
 
@@ -212,6 +214,7 @@ export interface Task {
   branch_name: string | null
   worktree_path: string | null
   pr_url: string | null
+  pr_comments_seen_at: string | null
   source_url: string | null
   orchestrator_session_id: string | null
   orchestrator_cumulative_cost_usd: number
@@ -260,6 +263,7 @@ export interface CreateTaskInput {
   branch_name?: string | null
   worktree_path?: string | null
   pr_url?: string | null
+  pr_comments_seen_at?: string | null
   source_url?: string | null
   orchestrator_session_id?: string | null
   orchestrator_cumulative_cost_usd?: number
@@ -276,6 +280,7 @@ export interface UpdateTaskInput {
   branch_name?: string | null
   worktree_path?: string | null
   pr_url?: string | null
+  pr_comments_seen_at?: string | null
   source_url?: string | null
   orchestrator_session_id?: string | null
   orchestrator_cumulative_cost_usd?: number
@@ -330,12 +335,14 @@ export interface CreateProjectInput {
   path: string
   description?: string
   github_issues_repo?: string | null
+  github_queue_limit?: number | null
 }
 
 export interface UpdateProjectInput {
   name?: string
   description?: string
   github_issues_repo?: string | null
+  github_queue_limit?: number | null
 }
 
 export interface ResetProjectOptions {
@@ -520,10 +527,38 @@ export function normalizeGitHubRepo(raw: unknown): string | null {
   return value
 }
 
+export const GITHUB_QUEUE_LIMIT_MIN = 10
+export const GITHUB_QUEUE_LIMIT_MAX = 200
+
+function normalizeGitHubQueueLimit(raw: number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    throw makeDbError(
+      `github_queue_limit must be an integer between ${GITHUB_QUEUE_LIMIT_MIN} and ${GITHUB_QUEUE_LIMIT_MAX}`,
+      400,
+    )
+  }
+  if (raw < GITHUB_QUEUE_LIMIT_MIN || raw > GITHUB_QUEUE_LIMIT_MAX) {
+    throw makeDbError(
+      `github_queue_limit must be an integer between ${GITHUB_QUEUE_LIMIT_MIN} and ${GITHUB_QUEUE_LIMIT_MAX}`,
+      400,
+    )
+  }
+  return raw
+}
+
 function toProject(row: Record<string, unknown>): Project {
   const rawIssuesRepo =
     typeof row.github_issues_repo === 'string' && row.github_issues_repo.trim()
       ? row.github_issues_repo.trim()
+      : null
+  const rawQueueLimit =
+    row.github_queue_limit === null || row.github_queue_limit === undefined
+      ? null
+      : Number(row.github_queue_limit)
+  const github_queue_limit =
+    rawQueueLimit !== null && Number.isInteger(rawQueueLimit)
+      ? Math.min(GITHUB_QUEUE_LIMIT_MAX, Math.max(GITHUB_QUEUE_LIMIT_MIN, rawQueueLimit))
       : null
   return {
     id: String(row.id),
@@ -531,6 +566,7 @@ function toProject(row: Record<string, unknown>): Project {
     path: String(row.path),
     description: String(row.description ?? ''),
     github_issues_repo: rawIssuesRepo,
+    github_queue_limit,
     created_at: String(row.created_at),
   }
 }
@@ -924,6 +960,10 @@ function toTask(row: Record<string, unknown>): Task {
         ? null
         : String(row.worktree_path),
     pr_url: row.pr_url === null || row.pr_url === undefined ? null : String(row.pr_url),
+    pr_comments_seen_at:
+      row.pr_comments_seen_at === null || row.pr_comments_seen_at === undefined
+        ? null
+        : String(row.pr_comments_seen_at),
     source_url:
       row.source_url === null || row.source_url === undefined ? null : String(row.source_url),
     orchestrator_session_id:
@@ -993,6 +1033,7 @@ function toOrchestratorNotice(row: Record<string, unknown>): OrchestratorNotice 
   const kind: OrchestratorNoticeKind =
     rawKind === 'worker_finished' ||
     rawKind === 'workflow_gate' ||
+    rawKind === 'workflow_completed' ||
     rawKind === 'approval_decided'
       ? rawKind
       : 'user_message'
@@ -1071,6 +1112,7 @@ export function createDb(dbPath?: string) {
       path TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       github_issues_repo TEXT,
+      github_queue_limit INTEGER,
       created_at TEXT NOT NULL
     );
 
@@ -1100,6 +1142,7 @@ export function createDb(dbPath?: string) {
       branch_name TEXT,
       worktree_path TEXT,
       pr_url TEXT,
+      pr_comments_seen_at TEXT,
       source_url TEXT,
       orchestrator_session_id TEXT,
       orchestrator_cumulative_cost_usd REAL NOT NULL DEFAULT 0,
@@ -1290,11 +1333,17 @@ export function createDb(dbPath?: string) {
   if (!hasColumn('projects', 'github_issues_repo')) {
     sqlite.exec('ALTER TABLE projects ADD COLUMN github_issues_repo TEXT;')
   }
+  if (!hasColumn('projects', 'github_queue_limit')) {
+    sqlite.exec('ALTER TABLE projects ADD COLUMN github_queue_limit INTEGER;')
+  }
   if (!hasColumn('tasks', 'scope')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN scope TEXT NOT NULL DEFAULT '';")
   }
   if (!hasColumn('tasks', 'source_url')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN source_url TEXT;')
+  }
+  if (!hasColumn('tasks', 'pr_comments_seen_at')) {
+    sqlite.exec('ALTER TABLE tasks ADD COLUMN pr_comments_seen_at TEXT;')
   }
   if (!hasColumn('tasks', 'orchestrator_session_id')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN orchestrator_session_id TEXT;')
@@ -1489,17 +1538,30 @@ export function createDb(dbPath?: string) {
       input.github_issues_repo !== undefined
         ? normalizeGitHubRepo(input.github_issues_repo)
         : null
+    const github_queue_limit =
+      input.github_queue_limit !== undefined
+        ? normalizeGitHubQueueLimit(input.github_queue_limit)
+        : null
 
     runSql(
-      'INSERT INTO projects (id, name, path, description, github_issues_repo, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO projects (id, name, path, description, github_issues_repo, github_queue_limit, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       id,
       name,
       projectPath,
       description,
       github_issues_repo,
+      github_queue_limit,
       created_at,
     )
-    return { id, name, path: projectPath, description, github_issues_repo, created_at }
+    return {
+      id,
+      name,
+      path: projectPath,
+      description,
+      github_issues_repo,
+      github_queue_limit,
+      created_at,
+    }
   }
 
   function updateProject(id: string, input: UpdateProjectInput): Project | null {
@@ -1517,11 +1579,17 @@ export function createDb(dbPath?: string) {
         ? normalizeGitHubRepo(input.github_issues_repo)
         : existing.github_issues_repo
 
+    const github_queue_limit =
+      input.github_queue_limit !== undefined
+        ? normalizeGitHubQueueLimit(input.github_queue_limit)
+        : existing.github_queue_limit
+
     runSql(
-      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ? WHERE id = ?',
+      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ?, github_queue_limit = ? WHERE id = ?',
       name,
       description,
       github_issues_repo,
+      github_queue_limit,
       id,
     )
     return getProject(id)
@@ -1922,6 +1990,7 @@ export function createDb(dbPath?: string) {
     const branch_name = input.branch_name ?? null
     const worktree_path = input.worktree_path ?? null
     const pr_url = input.pr_url ?? null
+    const pr_comments_seen_at = input.pr_comments_seen_at ?? null
     const source_url = input.source_url ?? null
     const orchestrator_session_id = input.orchestrator_session_id ?? null
     const orchestrator_cumulative_cost_usd =
@@ -1941,8 +2010,8 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO tasks
-        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, source_url, orchestrator_session_id, orchestrator_cumulative_cost_usd, max_cost_usd, max_consecutive_wakes, consecutive_wakes, created_at, closed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, pr_comments_seen_at, source_url, orchestrator_session_id, orchestrator_cumulative_cost_usd, max_cost_usd, max_consecutive_wakes, consecutive_wakes, created_at, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       title,
@@ -1952,6 +2021,7 @@ export function createDb(dbPath?: string) {
       branch_name,
       worktree_path,
       pr_url,
+      pr_comments_seen_at,
       source_url,
       orchestrator_session_id,
       orchestrator_cumulative_cost_usd,
@@ -1971,6 +2041,7 @@ export function createDb(dbPath?: string) {
       branch_name,
       worktree_path,
       pr_url,
+      pr_comments_seen_at,
       source_url,
       orchestrator_session_id,
       orchestrator_cumulative_cost_usd,
@@ -1997,6 +2068,10 @@ export function createDb(dbPath?: string) {
     const nextWorktreePath =
       input.worktree_path !== undefined ? input.worktree_path : existing.worktree_path
     const nextPrUrl = input.pr_url !== undefined ? input.pr_url : existing.pr_url
+    const nextPrCommentsSeenAt =
+      input.pr_comments_seen_at !== undefined
+        ? input.pr_comments_seen_at
+        : existing.pr_comments_seen_at
     const nextSourceUrl = input.source_url !== undefined ? input.source_url : existing.source_url
     const nextOrchestratorSessionId =
       input.orchestrator_session_id !== undefined
@@ -2031,7 +2106,7 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE tasks
-       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, source_url = ?,
+       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, pr_comments_seen_at = ?, source_url = ?,
            orchestrator_session_id = ?, orchestrator_cumulative_cost_usd = ?, max_cost_usd = ?, max_consecutive_wakes = ?, consecutive_wakes = ?, closed_at = ?
        WHERE id = ?`,
       nextTitle,
@@ -2041,6 +2116,7 @@ export function createDb(dbPath?: string) {
       nextBranchName,
       nextWorktreePath,
       nextPrUrl,
+      nextPrCommentsSeenAt,
       nextSourceUrl,
       nextOrchestratorSessionId,
       nextOrchestratorCumulativeCostUsd,
@@ -2059,6 +2135,7 @@ export function createDb(dbPath?: string) {
       branch_name: nextBranchName,
       worktree_path: nextWorktreePath,
       pr_url: nextPrUrl,
+      pr_comments_seen_at: nextPrCommentsSeenAt,
       source_url: nextSourceUrl,
       orchestrator_session_id: nextOrchestratorSessionId,
       orchestrator_cumulative_cost_usd: nextOrchestratorCumulativeCostUsd,
@@ -2066,6 +2143,17 @@ export function createDb(dbPath?: string) {
       max_consecutive_wakes: nextMaxConsecutiveWakes,
       consecutive_wakes: nextConsecutiveWakes,
       closed_at: nextClosedAt,
+    }
+  }
+
+  function markTaskPrCommentsSeen(taskId: string, seenAt?: string): Task | null {
+    const existing = getTask(taskId)
+    if (!existing) return null
+    const nextSeenAt = seenAt && seenAt.trim() ? seenAt.trim() : new Date().toISOString()
+    runSql('UPDATE tasks SET pr_comments_seen_at = ? WHERE id = ?', nextSeenAt, taskId)
+    return {
+      ...existing,
+      pr_comments_seen_at: nextSeenAt,
     }
   }
 
@@ -2747,6 +2835,21 @@ export function createDb(dbPath?: string) {
     return Number(row?.cnt ?? 0)
   }
 
+  function getLastOrchestratorRunStartedAt(
+    taskId: string,
+    sessionId?: string | null,
+  ): string | null {
+    if (!sessionId || !sessionId.trim()) return null
+    const row = getRow(
+      `SELECT started_at FROM runs
+       WHERE task_id = ? AND actor_type = 'orchestrator' AND status = 'completed'
+       ORDER BY started_at DESC, rowid DESC
+       LIMIT 1`,
+      taskId,
+    )
+    return row && typeof row.started_at === 'string' && row.started_at ? row.started_at : null
+  }
+
   function failRunningRunsOnStartup(): Run[] {
     const stale = allRows("SELECT * FROM runs WHERE status = 'running'").map(toRun)
     if (stale.length === 0) return []
@@ -2971,6 +3074,37 @@ export function createDb(dbPath?: string) {
       decision_note,
       decided_at,
     }
+  }
+
+  function resolvePendingWorkflowApprovals(
+    taskId: string,
+    decisionStatus: 'approved' | 'rejected',
+    note?: string | null,
+  ): Approval[] {
+    const pendingRows = allRows(
+      `SELECT * FROM approvals
+       WHERE task_id = ? AND workflow_step_index IS NOT NULL AND status = 'pending'
+       ORDER BY created_at ASC, rowid ASC`,
+      taskId,
+    )
+    if (pendingRows.length === 0) return []
+    const decision_note = note?.trim() || null
+    const decided_at = new Date().toISOString()
+    runSql(
+      `UPDATE approvals
+       SET status = ?, decision_note = ?, decided_at = ?
+       WHERE task_id = ? AND workflow_step_index IS NOT NULL AND status = 'pending'`,
+      decisionStatus,
+      decision_note,
+      decided_at,
+      taskId,
+    )
+    return pendingRows.map((row) => ({
+      ...toApproval(row),
+      status: decisionStatus,
+      decision_note,
+      decided_at,
+    }))
   }
 
   // Workflows (Project Templates)
@@ -3327,6 +3461,7 @@ export function createDb(dbPath?: string) {
     getTask,
     createTask,
     updateTask,
+    markTaskPrCommentsSeen,
     deleteTask,
     getTaskSession,
     listTaskSessions,
@@ -3357,6 +3492,7 @@ export function createDb(dbPath?: string) {
     createRun,
     updateRun,
     countOrchestratorRunsForTask,
+    getLastOrchestratorRunStartedAt,
     deleteRunsForTask,
     failRunningRunsOnStartup,
     reconcileStaleStateOnStartup,
@@ -3366,6 +3502,7 @@ export function createDb(dbPath?: string) {
     findPendingGuardrailApproval,
     linkApprovalToWorkflowStep,
     decideApproval,
+    resolvePendingWorkflowApprovals,
     listWorkflows,
     getWorkflow,
     getWorkflowByName,

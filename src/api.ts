@@ -4,6 +4,7 @@ export interface Project {
   path: string;
   description: string;
   github_issues_repo?: string | null;
+  github_queue_limit?: number | null;
   created_at: string;
 }
 
@@ -76,6 +77,7 @@ export interface Task {
   branch_name: string | null;
   worktree_path: string | null;
   pr_url: string | null;
+  pr_comments_seen_at?: string | null;
   source_url?: string | null;
   orchestrator_session_id?: string | null;
   max_cost_usd?: number | null;
@@ -239,6 +241,7 @@ export interface Approval {
 
 export interface DecideApprovalInput {
   decision: 'approved' | 'rejected';
+  action?: 'skip' | 'dismiss';
   note?: string;
   new_max_cost_usd?: number;
   unlimited?: boolean;
@@ -293,6 +296,8 @@ export interface TaskGitStatus {
   worktreePath: string | null;
   changedFiles: TaskGitFile[];
   diffStat: string;
+  unpushedCommits?: number;
+  hasUncommittedChanges?: boolean;
 }
 
 export interface GitHubIssue {
@@ -327,6 +332,16 @@ export interface GitHubListResult<T> {
   error?: string;
 }
 
+export interface GitHubQueueSnapshot {
+  projectId: string;
+  available: boolean;
+  issues: GitHubIssue[];
+  prs: GitHubPullRequest[];
+  syncedAt: string | null;
+  error: string | null;
+  repo: string | null;
+}
+
 export interface PrCheck {
   name: string;
   status: string;
@@ -340,6 +355,17 @@ export interface PrReview {
   state: string;
   body: string;
   submittedAt: string;
+}
+
+export type PrCommentKind = 'comment' | 'review' | 'inline';
+
+export interface PrCommentSummary {
+  id: string;
+  author: string;
+  body: string;
+  createdAt: string;
+  url: string | null;
+  kind: PrCommentKind;
 }
 
 export type CiSummary = 'passing' | 'failing' | 'pending' | 'none';
@@ -362,6 +388,10 @@ export interface PrStatusSnapshot {
   latestFeedback: string | null;
   fetchedAt: string;
   error?: string | null;
+  comments?: PrCommentSummary[];
+  unaddressedCommentCount?: number;
+  unaddressedComments?: PrCommentSummary[];
+  latestUnaddressedComment?: PrCommentSummary | null;
 }
 
 export interface Health {
@@ -369,6 +399,54 @@ export interface Health {
   bobAvailable: boolean;
   platform?: string;
   native_folder_picker?: boolean;
+}
+
+export interface PublicUserProfile {
+  handle: string | null;
+  display_name: string;
+  relay_url: string | null;
+  has_relay_token: boolean;
+  token_preview: string | null;
+  registered_at: string | null;
+  updated_at: string | null;
+  configured: boolean;
+  env_locked: boolean;
+}
+
+export interface SuggestedIdentity {
+  handle: string;
+  display_name: string;
+}
+
+export interface UserProfileResponse {
+  profile: PublicUserProfile;
+  suggested: SuggestedIdentity;
+}
+
+export interface VerifyRelayResult {
+  ok: boolean;
+  connected: boolean;
+  handle: string | null;
+  display_name: string | null;
+  relay_url: string | null;
+  error: string | null;
+}
+
+export interface UpdateUserProfileInput {
+  display_name?: string;
+  handle?: string;
+}
+
+export interface RegisterUserProfileInput {
+  relay_url: string;
+  handle: string;
+  display_name?: string;
+}
+
+export interface ConnectRelayProfileInput {
+  relay_url: string;
+  relay_token: string;
+  display_name?: string;
 }
 
 export interface BrowseFolderEntry {
@@ -399,12 +477,14 @@ export interface CreateProjectInput {
   path: string;
   description?: string;
   github_issues_repo?: string | null;
+  github_queue_limit?: number | null;
 }
 
 export interface UpdateProjectInput {
   name?: string;
   description?: string;
   github_issues_repo?: string | null;
+  github_queue_limit?: number | null;
 }
 
 export interface ResetProjectOptions {
@@ -526,6 +606,50 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function getHealth(): Promise<Health> {
   return apiFetch<Health>('/api/health');
+}
+
+export function getUserProfile(): Promise<UserProfileResponse> {
+  return apiFetch<UserProfileResponse>('/api/profile');
+}
+
+export function updateUserProfile(
+  input: UpdateUserProfileInput
+): Promise<{ profile: PublicUserProfile }> {
+  return apiFetch<{ profile: PublicUserProfile }>('/api/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function registerUserProfile(
+  input: RegisterUserProfileInput
+): Promise<{ profile: PublicUserProfile }> {
+  return apiFetch<{ profile: PublicUserProfile }>('/api/profile/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function connectRelayProfile(
+  input: ConnectRelayProfileInput
+): Promise<{ profile: PublicUserProfile }> {
+  return apiFetch<{ profile: PublicUserProfile }>('/api/profile/connect', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function verifyRelayProfile(): Promise<VerifyRelayResult> {
+  return apiFetch<VerifyRelayResult>('/api/profile/verify', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function disconnectRelayProfile(): Promise<{ profile: PublicUserProfile }> {
+  return apiFetch<{ profile: PublicUserProfile }>('/api/profile/relay', {
+    method: 'DELETE',
+  });
 }
 
 export function pickFolder(): Promise<PickFolderResult> {
@@ -732,6 +856,15 @@ export function listGitHubPrs(
   );
 }
 
+export function getLinkedPrForIssue(
+  projectId: string,
+  issueNumber: number
+): Promise<{ available: boolean; pr: GitHubPullRequest | null }> {
+  return apiFetch<{ available: boolean; pr: GitHubPullRequest | null }>(
+    `/api/projects/${encodeURIComponent(projectId)}/github/issues/${issueNumber}/linked-pr`
+  );
+}
+
 export function getTaskPrStatus(taskId: string): Promise<PrStatusSnapshot | null> {
   return apiFetch<PrStatusSnapshot | null>(`/api/tasks/${encodeURIComponent(taskId)}/pr-status`);
 }
@@ -739,6 +872,40 @@ export function getTaskPrStatus(taskId: string): Promise<PrStatusSnapshot | null
 export function refreshTaskPrStatus(taskId: string): Promise<PrStatusSnapshot | null> {
   return apiFetch<PrStatusSnapshot | null>(
     `/api/tasks/${encodeURIComponent(taskId)}/pr-status/refresh`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+}
+
+export function getGitHubQueue(
+  projectId: string,
+  opts?: { refresh?: boolean }
+): Promise<GitHubQueueSnapshot> {
+  const qs = opts?.refresh ? '?refresh=1' : '';
+  return apiFetch<GitHubQueueSnapshot>(
+    `/api/projects/${encodeURIComponent(projectId)}/github/queue${qs}`
+  );
+}
+
+export function refreshGitHubQueue(projectId: string): Promise<GitHubQueueSnapshot> {
+  return apiFetch<GitHubQueueSnapshot>(
+    `/api/projects/${encodeURIComponent(projectId)}/github/queue/refresh`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+}
+
+export function listProjectPrStatuses(
+  projectId: string
+): Promise<Record<string, PrStatusSnapshot>> {
+  return apiFetch<Record<string, PrStatusSnapshot>>(
+    `/api/projects/${encodeURIComponent(projectId)}/pr-statuses`
+  );
+}
+
+export function markTaskPrCommentsSeen(
+  taskId: string
+): Promise<{ ok: true; pr_comments_seen_at: string }> {
+  return apiFetch<{ ok: true; pr_comments_seen_at: string }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/pr-comments-seen`,
     { method: 'POST', body: JSON.stringify({}) }
   );
 }

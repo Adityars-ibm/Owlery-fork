@@ -14,7 +14,11 @@ import {
   formatToolActivity,
   parseBobResult,
   parseOrchestratorActions,
+  shouldSkipResumeFreshFallback,
+  TASK_MEMORY_MAX_ENTRY_CHARS,
+  TASK_MEMORY_MAX_TOTAL_CHARS,
 } from '../server/bob.ts'
+import { AGENT_TEMPLATES } from '../src/agentTemplates.ts'
 
 function createFakeChild() {
   const child = new EventEmitter()
@@ -387,7 +391,7 @@ describe('server/bob.ts', () => {
                 type: 'result',
                 status: 'failed',
                 last_message: '',
-                stats: { session_costs: 0.01 },
+                stats: { session_costs: 0 },
               }) + '\n',
             )
             child.stdout.end()
@@ -443,7 +447,7 @@ describe('server/bob.ts', () => {
       status: 'completed',
       output: 'Fresh success',
       error: null,
-      costUsd: 0.04,
+      costUsd: 0.03,
       sessionCostUsd: 0.03,
       sessionId: 'task-new-99',
       usedFreshFallback: true,
@@ -551,7 +555,7 @@ describe('server/bob.ts', () => {
                 type: 'result',
                 status: 'success',
                 last_message: '# Resumed Session Update\nAgent: builder',
-                stats: { session_costs: 0.01, task_id: 'stale-sess' },
+                stats: { session_costs: 0, task_id: 'stale-sess' },
               }) + '\n',
             )
           } else {
@@ -631,15 +635,16 @@ describe('server/bob.ts', () => {
         apiUrl: 'http://127.0.0.1:8787',
       })
 
-    // 1. status: 'success' with session_costs >= max_cost must fail
+    // 1. status: 'success' with session_costs >= max_cost must fail while preserving partial output & sessionId when cost > 0
     const maxCostRes = await runWithPayload({
       type: 'result',
       status: 'success',
       last_message: 'Looks done but hit cost cap',
-      stats: { session_costs: 2.0, max_cost: 2.0 },
+      stats: { session_costs: 2.0, max_cost: 2.0, task_id: 'cost-sess-1' },
     })
     assert.equal(maxCostRes.status, 'failed')
-    assert.equal(maxCostRes.output, '')
+    assert.equal(maxCostRes.output, 'Looks done but hit cost cap')
+    assert.equal(maxCostRes.sessionId, 'cost-sess-1')
     assert.match(maxCostRes.error, /max cost limit/i)
 
     // 2. Raw tool-output leaks must fail with empty output
@@ -1346,7 +1351,7 @@ describe('server/bob.ts', () => {
                 type: 'result',
                 status: 'success',
                 last_message: '# Task Orchestrator Update\nTask: demo',
-                stats: { session_costs: 0.01, task_id: 'orch-stale' },
+                stats: { session_costs: 0, task_id: 'orch-stale' },
               }) + '\n',
             )
           } else {
@@ -1399,11 +1404,11 @@ describe('server/bob.ts', () => {
     assert.equal(res.status, 'completed')
     assert.equal(res.usedFreshFallback, true)
     assert.equal(res.sessionId, 'orch-fresh')
-    assert.ok(Math.abs(res.costUsd - 0.03) < 1e-9)
+    assert.ok(Math.abs(res.costUsd - 0.02) < 1e-9)
   })
 
   it('buildOrchestratorPrompt fences untrusted data and caps Task Memory sizes', () => {
-    const huge = 'A'.repeat(6000)
+    const huge = 'A'.repeat(13000)
     const input = {
       project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
       task: {
@@ -2060,5 +2065,461 @@ describe('server/bob.ts', () => {
     assert.equal((await p1).status, 'cancelled')
     assert.equal((await p2).status, 'cancelled')
     assert.deepEqual(runner.getActiveRunIds(), [])
+  })
+
+  it('buildContinuationPrompt is delta-only: omits Task Scope, filters memories by lastRunCutoff, and strips orchestrator echo messages', () => {
+    const baseTask = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Fix auth',
+      description: 'OAuth fix',
+      scope: 'Only touch auth/',
+      status: 'open',
+      branch_name: 'owlery/fix-auth',
+      worktree_path: '/tmp/wt',
+      pr_url: null,
+      source_url: null,
+      orchestrator_session_id: null,
+      max_cost_usd: 10,
+      max_consecutive_wakes: 12,
+      consecutive_wakes: 0,
+      created_at: '2026-01-01T00:00:00Z',
+      closed_at: null,
+    }
+    const baseProject = { id: 'p1', name: 'Owlery', path: '/tmp/owlery', description: '', created_at: '' }
+    const baseAgent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'builder',
+      role_prompt: 'Build',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      created_at: '',
+    }
+
+    const full = buildPrompt({
+      project: baseProject,
+      agent: baseAgent,
+      task: baseTask,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      promptOverride: 'Start',
+    })
+    assert.match(full, /## Task Scope/)
+    assert.match(full, /Only touch auth\//)
+
+    const contAllFiltered = buildContinuationPrompt({
+      project: baseProject,
+      agent: baseAgent,
+      task: baseTask,
+      projectMemories: [
+        { id: 'pm1', project_id: 'p1', agent_id: null, key: 'old-pm', content: 'old', updated_at: '2026-01-01T00:00:00Z' },
+      ],
+      agentMemories: [
+        { id: 'am1', project_id: 'p1', agent_id: 'a1', key: 'old-am', content: 'old', updated_at: '2026-01-01T01:00:00Z' },
+      ],
+      recentMessages: [
+        {
+          id: 'echo-1',
+          project_id: 'p1',
+          thread_id: null,
+          channel: 'agents',
+          author_type: 'agent',
+          author_name: 'orchestrator',
+          body: 'Delegating to @builder: fix tests',
+          event_type: null,
+          mentions: ['builder'],
+          hop_count: 1,
+          created_at: '2026-01-01T01:05:00Z',
+        },
+      ],
+      lastRunCutoff: '2026-01-01T01:00:00Z',
+      isOrchestratorDelegation: true,
+      promptOverride: 'Run tests',
+    })
+    assert.doesNotMatch(contAllFiltered, /## Task Scope/)
+    assert.doesNotMatch(contAllFiltered, /Only touch auth\//)
+    assert.doesNotMatch(contAllFiltered, /## Project Memory \(Shared\)/)
+    assert.doesNotMatch(contAllFiltered, /## Agent Memory \(builder\)/)
+    assert.doesNotMatch(contAllFiltered, /## Recent Board Messages/)
+    assert.doesNotMatch(contAllFiltered, /Delegating to @builder/)
+
+    const contWithUpdates = buildContinuationPrompt({
+      project: baseProject,
+      agent: baseAgent,
+      task: baseTask,
+      projectMemories: [
+        { id: 'pm1', project_id: 'p1', agent_id: null, key: 'old-pm', content: 'old', updated_at: '2026-01-01T00:00:00Z' },
+        { id: 'pm2', project_id: 'p1', agent_id: null, key: 'new-pm', content: 'fresh shared', updated_at: '2026-01-01T02:00:00Z' },
+      ],
+      agentMemories: [
+        { id: 'am1', project_id: 'p1', agent_id: 'a1', key: 'old-am', content: 'old', updated_at: '2026-01-01T00:00:00Z' },
+        { id: 'am2', project_id: 'p1', agent_id: 'a1', key: 'new-am', content: 'fresh private', updated_at: '2026-01-01T02:00:00Z' },
+      ],
+      recentMessages: [
+        {
+          id: 'echo-1',
+          project_id: 'p1',
+          thread_id: null,
+          channel: 'agents',
+          author_type: 'agent',
+          author_name: 'orchestrator',
+          body: 'Delegating to @builder: fix tests',
+          event_type: null,
+          mentions: ['builder'],
+          hop_count: 1,
+          created_at: '2026-01-01T02:01:00Z',
+        },
+        {
+          id: 'real-1',
+          project_id: 'p1',
+          thread_id: null,
+          channel: 'user',
+          author_type: 'user',
+          author_name: 'user',
+          body: 'Please also check edge case',
+          event_type: null,
+          mentions: [],
+          hop_count: 0,
+          created_at: '2026-01-01T02:02:00Z',
+        },
+      ],
+      lastRunCutoff: '2026-01-01T01:00:00Z',
+      isOrchestratorDelegation: true,
+      promptOverride: 'Run tests',
+    })
+    assert.match(contWithUpdates, /## Project Memory \(Shared\)/)
+    assert.match(contWithUpdates, /new-pm: fresh shared/)
+    assert.doesNotMatch(contWithUpdates, /old-pm/)
+    assert.match(contWithUpdates, /## Agent Memory \(builder\)/)
+    assert.match(contWithUpdates, /new-am: fresh private/)
+    assert.doesNotMatch(contWithUpdates, /old-am/)
+    assert.match(contWithUpdates, /## Recent Board Messages/)
+    assert.match(contWithUpdates, /Please also check edge case/)
+    assert.doesNotMatch(contWithUpdates, /Delegating to @builder/)
+  })
+
+  it('buildOrchestratorContinuationPrompt inlines only changed Task Memory entries and summarizes unchanged keys', () => {
+    const cont = buildOrchestratorContinuationPrompt({
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
+      task: {
+        id: 't1',
+        project_id: 'p1',
+        title: 'Delta memory',
+        description: '',
+        scope: '',
+        status: 'open',
+        branch_name: null,
+        worktree_path: null,
+        pr_url: null,
+        source_url: null,
+        orchestrator_session_id: 'orch-1',
+        max_cost_usd: 10,
+        max_consecutive_wakes: 12,
+        consecutive_wakes: 1,
+        created_at: '',
+        closed_at: null,
+      },
+      availableAgents: [],
+      activeWorkers: [],
+      taskMemories: [
+        { id: 'tm1', project_id: 'p1', task_id: 't1', key: 'plan', content: 'OLD_PLAN_BODY', source_type: 'orchestrator', source_name: 'orchestrator', updated_at: '2026-01-01T01:00:00Z' },
+        { id: 'tm2', project_id: 'p1', task_id: 't1', key: 'worker:builder:latest', content: 'OLD_BUILDER_BODY', source_type: 'worker', source_name: 'builder', updated_at: '2026-01-01T01:30:00Z' },
+        { id: 'tm3', project_id: 'p1', task_id: 't1', key: 'worker:reviewer:latest', content: 'NEW_REVIEWER_FINDINGS', source_type: 'worker', source_name: 'reviewer', updated_at: '2026-01-01T02:00:00Z' },
+      ],
+      recentMessages: [],
+      pendingNotices: [],
+      lastOrchestratorTurnAt: '2026-01-01T01:30:00Z',
+    })
+    assert.match(cont, /NEW_REVIEWER_FINDINGS/)
+    assert.doesNotMatch(cont, /OLD_PLAN_BODY/)
+    assert.doesNotMatch(cont, /OLD_BUILDER_BODY/)
+    assert.match(cont, /- Unchanged keys in session history: plan, worker:builder:latest/)
+  })
+
+  it('keeps long agent:reviewer findings untruncated and raises Task Memory limits', () => {
+    assert.equal(TASK_MEMORY_MAX_ENTRY_CHARS, 12000)
+    assert.equal(TASK_MEMORY_MAX_TOTAL_CHARS, 28000)
+
+    const reviewerBody = `Blocking findings:\n${'server/app.ts:42 fix null check\n'.repeat(180)}END_MARKER`
+    assert.ok(reviewerBody.length > 5000 && reviewerBody.length < 10000)
+    const builderBody = `B${'x'.repeat(1000)}BUILDER_END`
+    const userReviewerBody = `U${'y'.repeat(1000)}USER_END`
+    const msgs = [
+      {
+        id: 'm1',
+        project_id: 'p1',
+        thread_id: null,
+        channel: 'agents',
+        author_type: 'agent',
+        author_name: 'reviewer',
+        body: reviewerBody,
+        event_type: null,
+        mentions: [],
+        hop_count: 1,
+        created_at: '2026-01-01T00:00:01Z',
+      },
+      {
+        id: 'm2',
+        project_id: 'p1',
+        thread_id: null,
+        channel: 'agents',
+        author_type: 'agent',
+        author_name: 'builder',
+        body: builderBody,
+        event_type: null,
+        mentions: [],
+        hop_count: 1,
+        created_at: '2026-01-01T00:00:02Z',
+      },
+      {
+        id: 'm3',
+        project_id: 'p1',
+        thread_id: null,
+        channel: 'user',
+        author_type: 'user',
+        author_name: 'reviewer',
+        body: userReviewerBody,
+        event_type: null,
+        mentions: [],
+        hop_count: 0,
+        created_at: '2026-01-01T00:00:03Z',
+      },
+    ]
+
+    const agentPrompt = buildPrompt({
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
+      agent: { id: 'a1', project_id: 'p1', name: 'builder', role_prompt: 'Build', subscriptions: [], status: 'idle', max_turns: null, max_cost_usd: null, created_at: '' },
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: msgs,
+      promptOverride: 'Fix findings',
+    })
+    assert.match(agentPrompt, /END_MARKER/)
+    assert.doesNotMatch(agentPrompt, /BUILDER_END/)
+    assert.doesNotMatch(agentPrompt, /USER_END/)
+
+    const mem6k = `M${'z'.repeat(6000)}MEM6K_END`
+    const orchPrompt = buildOrchestratorPrompt({
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
+      task: {
+        id: 't1', project_id: 'p1', title: 'Review task', description: '', scope: '', status: 'open',
+        branch_name: null, worktree_path: null, pr_url: null, source_url: null,
+        orchestrator_session_id: null, max_cost_usd: 10, max_consecutive_wakes: 12, consecutive_wakes: 0, created_at: '', closed_at: null,
+      },
+      availableAgents: [],
+      activeWorkers: [],
+      taskMemories: [
+        { id: 'tm1', project_id: 'p1', task_id: 't1', key: 'worker:reviewer:latest', content: mem6k, source_type: 'worker', source_name: 'reviewer', updated_at: '2026-01-01T00:00:04Z' },
+      ],
+      recentMessages: msgs,
+      pendingNotices: [],
+    })
+    assert.match(orchPrompt, /END_MARKER/)
+    assert.doesNotMatch(orchPrompt, /BUILDER_END/)
+    assert.doesNotMatch(orchPrompt, /USER_END/)
+    assert.match(orchPrompt, /MEM6K_END/)
+  })
+
+  it('shouldSkipResumeFreshFallback and --max-cost / raw-tool-output preserve active sessionId without double-budget fallback', async () => {
+    const baseRes = { status: 'failed', output: '', error: 'stale session', costUsd: 0, sessionCostUsd: 0, sessionId: null }
+    assert.equal(shouldSkipResumeFreshFallback(baseRes), false)
+    assert.equal(shouldSkipResumeFreshFallback({ ...baseRes, costUsd: 0.01 }), true)
+    for (const err of [
+      'Bob run timed out after 100ms',
+      'Bob run exceeded wall-clock timeout of 100ms',
+      'Bob run stopped early: reached max cost limit ($2.00 / $2.00)',
+      'Bob run stopped mid-tool execution without a final response',
+      'likely hit turn/cost limit',
+      'Zero-tool violation: Orchestrator attempted to emit a tool_use event',
+    ]) {
+      assert.equal(shouldSkipResumeFreshFallback({ ...baseRes, error: err }), true, `expected skip for: ${err}`)
+    }
+
+    // run() hitting --max-cost with incrementalCost > 0 preserves output & sessionId and does NOT retry fresh
+    let runSpawns = 0
+    const runner = createBobRunner({
+      spawnFn: () => {
+        runSpawns += 1
+        const child = createFakeChild()
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              status: 'success',
+              last_message: 'Partial progress saved',
+              stats: { session_costs: 2.5, max_cost: 2.5, task_id: 'active-sess' },
+            }) + '\n',
+          )
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+    const maxCostRes = await runner.run({
+      runId: 'run-maxcost-no-fallback',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: { id: 'a', project_id: 'p', name: 'builder', role_prompt: 'Build', subscriptions: [], status: 'running', max_turns: null, max_cost_usd: 2.0, created_at: '' },
+      prompt: 'continue',
+      fallbackPrompt: 'fresh should not run',
+      resumeSessionId: 'active-sess',
+      resumeCumulativeCostUsd: 0.5,
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+    })
+    assert.equal(runSpawns, 1)
+    assert.equal(maxCostRes.status, 'failed')
+    assert.equal(maxCostRes.output, 'Partial progress saved')
+    assert.equal(maxCostRes.sessionId, 'active-sess')
+    assert.equal(maxCostRes.costUsd, 2.0)
+
+    // --max-cost with $0 incremental cost rotates sessionId to null and still skips fresh fallback
+    let zeroSpawns = 0
+    const zeroRunner = createBobRunner({
+      spawnFn: () => {
+        zeroSpawns += 1
+        const child = createFakeChild()
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              status: 'success',
+              last_message: 'Nothing ran',
+              stats: { session_costs: 2.0, max_cost: 2.0, task_id: 'stale-sess' },
+            }) + '\n',
+          )
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+    const zeroRes = await zeroRunner.runOrchestrator({
+      runId: 'orch-maxcost-zero',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      task: {
+        id: 't1', project_id: 'p', title: 'T', description: '', scope: '', status: 'open',
+        branch_name: null, worktree_path: null, pr_url: null, source_url: null,
+        orchestrator_session_id: 'stale-sess', max_cost_usd: 5, max_consecutive_wakes: 12, consecutive_wakes: 0, created_at: '', closed_at: null,
+      },
+      prompt: 'decide',
+      fallbackPrompt: 'fresh should not run',
+      resumeSessionId: 'stale-sess',
+      resumeCumulativeCostUsd: 2.0,
+      maxCostUsd: 0.5,
+    })
+    assert.equal(zeroSpawns, 1)
+    assert.equal(zeroRes.status, 'failed')
+    assert.equal(zeroRes.sessionId, null)
+
+    // isRawToolOutputOnly preserves sessionId when incrementalCost > 0 and clears when 0
+    const rawRunner = (cost) =>
+      createBobRunner({
+        spawnFn: () => {
+          const child = createFakeChild()
+          setImmediate(() => {
+            child.stdout.write(
+              JSON.stringify({
+                type: 'result',
+                status: 'success',
+                last_message: 'Found 3 matches in server/bob.ts',
+                stats: { session_costs: cost, task_id: 'raw-sess' },
+              }) + '\n',
+            )
+            child.stdout.end()
+            child.emit('close', 0, null)
+          })
+          return child
+        },
+      }).run({
+        runId: `run-raw-${cost}`,
+        project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+        agent: { id: 'a', project_id: 'p', name: 'builder', role_prompt: 'Build', subscriptions: [], status: 'running', max_turns: null, max_cost_usd: null, created_at: '' },
+        prompt: 'go',
+        fallbackPrompt: 'fresh',
+        resumeSessionId: 'raw-sess',
+        resumeCumulativeCostUsd: 0,
+        hopCount: 0,
+        apiUrl: 'http://127.0.0.1:8787',
+      })
+    const rawSpent = await rawRunner(0.25)
+    assert.equal(rawSpent.sessionId, 'raw-sess')
+    const rawZero = await rawRunner(0)
+    assert.equal(rawZero.sessionId, null)
+  })
+
+  it('supports workflow waiting_approval steering actions and includes push/gh and cost-cap guidance', () => {
+    const baseCtx = { availableAgents: ['builder', 'reviewer'], activeWorkerAgents: [] }
+    const waitApprovalLocked = { ...baseCtx, workflowStatus: 'waiting_approval' }
+    const waitApprovalSteer = { ...baseCtx, workflowStatus: 'waiting_approval', allowWaitingApprovalActions: true }
+
+    const delErr = parseOrchestratorActions(
+      JSON.stringify({ actions: [{ type: 'delegate', agent: 'builder', prompt: 'x' }] }),
+      waitApprovalLocked,
+    )
+    assert.equal(delErr.ok, false)
+    assert.match(delErr.error, /workflow_advance/)
+    assert.match(delErr.error, /reply_user/)
+
+    const compErr = parseOrchestratorActions(
+      JSON.stringify({ actions: [{ type: 'complete', summary: 'x' }] }),
+      waitApprovalLocked,
+    )
+    assert.equal(compErr.ok, false)
+    assert.match(compErr.error, /workflow_complete/)
+
+    assert.equal(
+      parseOrchestratorActions(JSON.stringify({ actions: [{ type: 'reply_user', message: 'Still waiting' }] }), waitApprovalLocked).ok,
+      true,
+    )
+    for (const action of [
+      { type: 'workflow_advance', note: 'user approved' },
+      { type: 'workflow_send_back', target: 'builder', feedback: 'address feedback' },
+      { type: 'workflow_pause', reason: 'hold' },
+      { type: 'workflow_complete', summary: 'done' },
+    ]) {
+      assert.equal(
+        parseOrchestratorActions(JSON.stringify({ actions: [action] }), waitApprovalLocked).ok,
+        false,
+        `expected ${action.type} blocked without allowWaitingApprovalActions`,
+      )
+      assert.equal(
+        parseOrchestratorActions(JSON.stringify({ actions: [action] }), waitApprovalSteer).ok,
+        true,
+        `expected ${action.type} allowed with allowWaitingApprovalActions`,
+      )
+    }
+
+    const orchPrompt = buildOrchestratorPrompt({
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
+      task: {
+        id: 't1', project_id: 'p1', title: 'PR task', description: '', scope: '', status: 'open',
+        branch_name: null, worktree_path: null, pr_url: null, source_url: null,
+        orchestrator_session_id: null, max_cost_usd: 15, max_consecutive_wakes: 12, consecutive_wakes: 0, created_at: '', closed_at: null,
+      },
+      availableAgents: [
+        { id: 'a1', project_id: 'p1', name: 'builder', role_prompt: 'Build', subscriptions: [], status: 'idle', max_turns: 50, max_cost_usd: 4, allow_mcp: false, created_at: '' },
+        { id: 'a2', project_id: 'p1', name: 'reviewer', role_prompt: 'Review', subscriptions: [], status: 'idle', max_turns: 35, max_cost_usd: null, allow_mcp: false, created_at: '' },
+      ],
+      activeWorkers: [],
+      taskMemories: [],
+      recentMessages: [],
+      pendingNotices: [],
+    })
+    assert.match(orchPrompt, /default_max_cost=\$4/)
+    assert.match(orchPrompt, /default_max_cost=task-budget/)
+    assert.match(orchPrompt, /git push origin HEAD:<pr-head-branch>/)
+    assert.match(orchPrompt, /gh pr edit --body-file/)
+    assert.match(orchPrompt, /max_cost_usd.*single-worker/i)
+
+    const builderTemplate = AGENT_TEMPLATES.find((t) => t.id === 'builder')
+    assert.ok(builderTemplate)
+    assert.match(builderTemplate.role_prompt, /git push origin HEAD:<pr-head-branch>/)
+    assert.match(builderTemplate.role_prompt, /gh pr edit --body-file/)
+    assert.match(builderTemplate.role_prompt, /never ask the user to push or edit PR descriptions manually/i)
   })
 })
