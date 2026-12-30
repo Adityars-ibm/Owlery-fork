@@ -9,12 +9,14 @@ import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { checkBobAvailableAsync, createBobRunner } from './bob.ts'
 import type { SpawnFn } from './bob.ts'
-import { createDb } from './db.ts'
+import { createDb, normalizeWorktreeSetupCommand } from './db.ts'
 import type {
   AgentStatus,
+  Approval,
   ApprovalStatus,
   MessageAuthorType,
   MessageChannel,
+  Run,
   Task,
   TaskSession,
   TaskStatus,
@@ -205,6 +207,11 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   })
 }
 
+function parseOptionalWorktreeSetupCommand(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined
+  return normalizeWorktreeSetupCommand(value)
+}
+
 function parseOptionalGitHubQueueLimit(value: unknown): number | null | undefined {
   if (value === undefined) return undefined
   if (value === null || value === '') return null
@@ -316,7 +323,7 @@ export function createApp(options: CreateAppOptions = {}) {
   })
 
   const sseClients = new Set<ServerResponse>()
-  const emit = (event: SseEvent): void => {
+  const broadcastSse = (event: SseEvent): void => {
     const payload = `data: ${JSON.stringify(event)}\n\n`
     for (const client of sseClients) {
       if (client.writableEnded || client.destroyed) {
@@ -329,6 +336,98 @@ export function createApp(options: CreateAppOptions = {}) {
         sseClients.delete(client)
       }
     }
+  }
+
+  const truncateNotificationText = (text: string, maxLen = 200): string => {
+    const cleaned = text.trim().replace(/\s+/g, ' ')
+    if (!cleaned) return ''
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned
+  }
+
+  const recordNotificationForEvent = (event: SseEvent): void => {
+    try {
+      if (event.type === 'approval.created' && event.payload && typeof event.payload === 'object') {
+        const approval = event.payload as Approval
+        if (!approval.id || !approval.project_id || !approval.title) return
+        if (
+          approval.agent_name === 'github' &&
+          (approval.title.startsWith('CI failed on ') ||
+            approval.title.startsWith('Changes requested on '))
+        ) {
+          return
+        }
+        const taskTitle = approval.task_id ? db.getTask(approval.task_id)?.title ?? null : null
+        const notif = db.createNotification({
+          project_id: approval.project_id,
+          task_id: approval.task_id ?? null,
+          kind: 'approval_requested',
+          title: approval.title,
+          body: truncateNotificationText(approval.brief || 'Approval requested', 200),
+          dedupe_key: `approval:${approval.id}`,
+          metadata_json: JSON.stringify({
+            approval_id: approval.id,
+            agent_name: approval.agent_name,
+            kind: approval.kind,
+            task_title: taskTitle,
+          }),
+        })
+        if (notif) {
+          broadcastSse({
+            type: 'notification.created',
+            projectId: notif.project_id,
+            payload: notif,
+          })
+        }
+        return
+      }
+
+      if (event.type === 'run.updated' && event.payload && typeof event.payload === 'object') {
+        const run = event.payload as Run
+        if (!run.id || !run.project_id) return
+        if (run.status !== 'completed' && run.status !== 'failed') return
+        const isOrchestrator = run.actor_type === 'orchestrator' || run.agent_id === null
+        const actorLabel = isOrchestrator
+          ? run.actor_name || 'orchestrator'
+          : run.agent_id
+            ? `@${db.getAgent(run.agent_id)?.name ?? 'agent'}`
+            : 'agent'
+        const taskTitle = run.task_id ? db.getTask(run.task_id)?.title ?? null : null
+        const body =
+          run.status === 'failed'
+            ? truncateNotificationText(run.error || 'Run failed', 200)
+            : taskTitle
+              ? `Completed work on ${taskTitle}`
+              : 'Run completed'
+        const notif = db.createNotification({
+          project_id: run.project_id,
+          task_id: run.task_id ?? null,
+          kind: run.status === 'failed' ? 'run_failed' : 'run_completed',
+          title: run.status === 'failed' ? `${actorLabel} run failed` : `${actorLabel} finished run`,
+          body,
+          dedupe_key: `run:${run.id}:${run.status}`,
+          metadata_json: JSON.stringify({
+            run_id: run.id,
+            actor_name: actorLabel,
+            status: run.status,
+            task_title: taskTitle,
+          }),
+        })
+        if (notif) {
+          broadcastSse({
+            type: 'notification.created',
+            projectId: notif.project_id,
+            payload: notif,
+          })
+        }
+      }
+    } catch {
+      // Never break event broadcasting if notification persistence fails.
+    }
+  }
+
+  const emit = (event: SseEvent): void => {
+    broadcastSse(event)
+    recordNotificationForEvent(event)
   }
 
   let server: http.Server
@@ -590,6 +689,7 @@ export function createApp(options: CreateAppOptions = {}) {
             ? body.github_issues_repo
             : undefined,
         github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
+        worktree_setup_command: parseOptionalWorktreeSetupCommand(body.worktree_setup_command),
       })
       emit({ type: 'project.created', projectId: project.id, payload: project })
       sendJson(res, 201, project)
@@ -612,6 +712,7 @@ export function createApp(options: CreateAppOptions = {}) {
             ? body.github_issues_repo
             : undefined,
         github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
+        worktree_setup_command: parseOptionalWorktreeSetupCommand(body.worktree_setup_command),
       })
       if (!updated) {
         sendError(res, 404, 'Project not found')
@@ -777,14 +878,17 @@ export function createApp(options: CreateAppOptions = {}) {
           typeof body.branch_name === 'string' && body.branch_name.trim()
             ? body.branch_name.trim()
             : null
+        let worktreeSetupError: string | null | undefined = null
         if (body.createWorktree !== false) {
-          const { worktreePath, branchName } = await createTaskWorktreeAsync(
+          const { worktreePath, branchName, setupError } = await createTaskWorktreeAsync(
             project.path,
             task.id,
             task.title,
             options.worktreeRoot,
             requestedBranch,
+            { setupCommand: project.worktree_setup_command },
           )
+          worktreeSetupError = setupError
           if (worktreePath || branchName || prUrl) {
             task =
               db.updateTask(task.id, {
@@ -802,6 +906,20 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         const enriched = enrichTask(task)
         emit({ type: 'task.created', projectId: project.id, payload: enriched })
+        if (worktreeSetupError) {
+          const sysMsg = db.createMessage({
+            project_id: project.id,
+            task_id: task.id,
+            author_type: 'system',
+            author_name: 'System',
+            body: `Worktree setup command failed: ${worktreeSetupError}`,
+            channel: 'user',
+            event_type: null,
+            mentions: [],
+            hop_count: 0,
+          })
+          emit({ type: 'message.created', projectId: project.id, payload: sysMsg })
+        }
         sendJson(res, 201, enriched)
         return
       }
@@ -872,6 +990,16 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         const enriched = enrichTask(updated)
         emit({ type: 'task.updated', projectId: updated.project_id, payload: enriched })
+        if (transitioningToDone) {
+          const markedRead = db.markTaskNotificationsRead(existing.id, ['pr_merged', 'pr_closed'])
+          if (markedRead > 0) {
+            emit({
+              type: 'notification.bulk_updated',
+              projectId: updated.project_id,
+              payload: { action: 'read_task', taskId: existing.id },
+            })
+          }
+        }
         sendJson(res, 200, enriched)
         return
       }
@@ -945,6 +1073,14 @@ export function createApp(options: CreateAppOptions = {}) {
 
       const enriched = enrichTask(updated)
       emit({ type: 'task.updated', projectId: updated.project_id, payload: enriched })
+      const markedRead = db.markTaskNotificationsRead(existing.id, ['pr_merged', 'pr_closed'])
+      if (markedRead > 0) {
+        emit({
+          type: 'notification.bulk_updated',
+          projectId: updated.project_id,
+          payload: { action: 'read_task', taskId: existing.id },
+        })
+      }
       sendJson(res, 200, enriched)
       return
     }
@@ -2012,6 +2148,25 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       emit({ type: 'approval.updated', projectId: updated.project_id, payload: updated })
 
+      if (
+        existing.task_id &&
+        existing.agent_name === 'github' &&
+        existing.title.startsWith('Changes requested on ') &&
+        (effectiveDecision === 'approved' || effectiveDecision === 'rejected')
+      ) {
+        const updatedTask = db.markTaskPrCommentsSeen(existing.task_id, new Date().toISOString())
+        if (updatedTask) {
+          if (updatedTask.pr_comments_seen_at) {
+            prWatcher.markCommentsSeen(existing.task_id, updatedTask.pr_comments_seen_at)
+          }
+          emit({
+            type: 'task.updated',
+            projectId: updatedTask.project_id,
+            payload: enrichTask(updatedTask),
+          })
+        }
+      }
+
       if (isGuardrailApproval && existing.task_id && body.decision === 'approved') {
         if (existing.kind === 'guardrail_budget') {
           const updatedTask = db.updateTask(existing.task_id, {
@@ -2424,6 +2579,89 @@ export function createApp(options: CreateAppOptions = {}) {
     if (params && method === 'POST') {
       const retried = bus.retryRun(params.runId)
       sendJson(res, 201, retried)
+      return
+    }
+
+    // Notifications
+    if (method === 'GET' && pathname === '/api/notifications') {
+      const projectId = parsedUrl.searchParams.get('projectId') || undefined
+      const unreadParam = parsedUrl.searchParams.get('unreadOnly')
+      const unreadOnly = unreadParam === '1' || unreadParam === 'true'
+      const rawLimit = parsedUrl.searchParams.get('limit')
+      const limit = rawLimit !== null ? Number(rawLimit) : 100
+      const notifications = db.listNotifications({
+        projectId,
+        unreadOnly,
+        limit: Number.isFinite(limit) ? limit : 100,
+      })
+      const unreadCount = db.getUnreadNotificationCount(projectId)
+      sendJson(res, 200, { notifications, unreadCount })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/notifications/read-all') {
+      const body = await readJsonBody(req)
+      const projectId =
+        typeof body.projectId === 'string' && body.projectId.trim()
+          ? body.projectId.trim()
+          : undefined
+      const updated = db.markAllNotificationsRead(projectId)
+      emit({
+        type: 'notification.bulk_updated',
+        projectId: projectId ?? null,
+        payload: { action: 'read_all', projectId: projectId ?? null, updated },
+      })
+      sendJson(res, 200, { updated })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/notifications/clear') {
+      const body = await readJsonBody(req)
+      const projectId =
+        typeof body.projectId === 'string' && body.projectId.trim()
+          ? body.projectId.trim()
+          : undefined
+      const cleared = db.clearNotifications(projectId)
+      emit({
+        type: 'notification.bulk_updated',
+        projectId: projectId ?? null,
+        payload: { action: 'clear', projectId: projectId ?? null, cleared },
+      })
+      sendJson(res, 200, { cleared })
+      return
+    }
+
+    params = matchPath(pathname, '/api/notifications/:notificationId/read')
+    if (params && method === 'POST') {
+      const body = await readJsonBody(req)
+      const read = body.read === undefined ? true : Boolean(body.read)
+      const updated = db.markNotificationRead(params.notificationId, read)
+      if (!updated) {
+        sendError(res, 404, 'Notification not found')
+        return
+      }
+      emit({
+        type: 'notification.updated',
+        projectId: updated.project_id,
+        payload: updated,
+      })
+      sendJson(res, 200, updated)
+      return
+    }
+
+    params = matchPath(pathname, '/api/notifications/:notificationId/dismiss')
+    if (params && method === 'POST') {
+      const dismissed = db.dismissNotification(params.notificationId)
+      if (!dismissed) {
+        sendError(res, 404, 'Notification not found')
+        return
+      }
+      emit({
+        type: 'notification.dismissed',
+        projectId: dismissed.project_id,
+        payload: { id: dismissed.id },
+      })
+      sendJson(res, 200, { ok: true, id: dismissed.id })
       return
     }
 

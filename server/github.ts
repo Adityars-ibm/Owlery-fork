@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
-import type { OwleryDb } from './db.ts'
+import type { CreateNotificationInput, OwleryDb } from './db.ts'
 import type { SseEvent } from './events.ts'
 
 const execFileAsync = promisify(execFile)
@@ -178,7 +178,6 @@ const FAILED_CONCLUSIONS = new Set([
   'FAILURE',
   'ERROR',
   'TIMED_OUT',
-  'CANCELLED',
   'ACTION_REQUIRED',
   'STARTUP_FAILURE',
 ])
@@ -263,13 +262,25 @@ function extractPrNumberFromUrl(prUrlOrNumber: string): number {
   return match ? Number(match[1]) : 0
 }
 
-function parseCheckItem(raw: Record<string, unknown>): PrCheck {
+function isRawStatusContext(raw: Record<string, unknown>): boolean {
   const typename = typeof raw.__typename === 'string' ? raw.__typename : ''
-  const isStatusContext =
+  return (
     typename === 'StatusContext' ||
     (raw.context !== undefined && raw.status === undefined && raw.conclusion === undefined)
+  )
+}
 
-  if (isStatusContext) {
+function parseCheckTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const ms = Date.parse(trimmed)
+  // Filter out invalid dates and Go zero-time ("0001-01-01T00:00:00Z") emitted by gh
+  return Number.isFinite(ms) && ms > 0 ? ms : null
+}
+
+function parseCheckItem(raw: Record<string, unknown>): PrCheck {
+  if (isRawStatusContext(raw)) {
     const name =
       (typeof raw.context === 'string' && raw.context.trim()) ||
       (typeof raw.name === 'string' && raw.name.trim()) ||
@@ -320,6 +331,69 @@ function isPendingCheck(check: PrCheck): boolean {
   const st = check.status.toUpperCase()
   if (PENDING_STATUSES.has(st)) return true
   return st !== 'COMPLETED' && check.conclusion === null
+}
+
+interface IndexedCheckEntry {
+  check: PrCheck
+  primaryTs: number | null
+  completedAtMs: number | null
+}
+
+function shouldReplaceCheck(existing: IndexedCheckEntry, candidate: IndexedCheckEntry): boolean {
+  // Newly queued/unstarted re-run supersedes an older completed run
+  if (
+    isPendingCheck(candidate.check) &&
+    candidate.primaryTs === null &&
+    !isPendingCheck(existing.check)
+  ) {
+    return true
+  }
+  if (
+    isPendingCheck(existing.check) &&
+    existing.primaryTs === null &&
+    !isPendingCheck(candidate.check)
+  ) {
+    return false
+  }
+  if (candidate.primaryTs !== null && existing.primaryTs !== null) {
+    if (candidate.primaryTs !== existing.primaryTs) {
+      return candidate.primaryTs > existing.primaryTs
+    }
+    if (candidate.completedAtMs !== null && existing.completedAtMs !== null) {
+      if (candidate.completedAtMs !== existing.completedAtMs) {
+        return candidate.completedAtMs > existing.completedAtMs
+      }
+      return true
+    }
+    if (candidate.completedAtMs !== null) return true
+    if (existing.completedAtMs !== null) return false
+    return true
+  }
+  if (candidate.primaryTs !== null) return true
+  if (existing.primaryTs !== null) return false
+  return true
+}
+
+function dedupeCheckItems(rawItems: Record<string, unknown>[]): PrCheck[] {
+  const byKey = new Map<string, IndexedCheckEntry>()
+  for (const raw of rawItems) {
+    const check = parseCheckItem(raw)
+    const key = isRawStatusContext(raw)
+      ? `statuscontext:${check.name.toLowerCase()}`
+      : `checkrun:${(typeof raw.workflowName === 'string' ? raw.workflowName.trim() : '').toLowerCase()}\0${check.name.toLowerCase()}`
+    const startedAtMs = parseCheckTimestampMs(raw.startedAt ?? raw.createdAt)
+    const completedAtMs = parseCheckTimestampMs(raw.completedAt)
+    const candidate: IndexedCheckEntry = {
+      check,
+      primaryTs: startedAtMs ?? completedAtMs,
+      completedAtMs,
+    }
+    const existing = byKey.get(key)
+    if (!existing || shouldReplaceCheck(existing, candidate)) {
+      byKey.set(key, candidate)
+    }
+  }
+  return Array.from(byKey.values(), (entry) => entry.check)
 }
 
 function computeCiSummary(
@@ -754,9 +828,10 @@ export async function fetchPrStatus(
   const raw = (stdout.trim() ? JSON.parse(stdout) : {}) as Record<string, unknown>
 
   const rollupRaw = Array.isArray(raw.statusCheckRollup) ? raw.statusCheckRollup : []
-  const checks: PrCheck[] = rollupRaw
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map(parseCheckItem)
+  const rawCheckItems = rollupRaw.filter(
+    (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'),
+  )
+  const checks: PrCheck[] = dedupeCheckItems(rawCheckItems)
 
   const failedChecks = checks.filter(isFailedCheck)
   const pendingChecks = checks.filter(isPendingCheck)
@@ -829,6 +904,55 @@ function buildFingerprintKey(
   fp: Omit<PrFingerprint, 'key'>,
 ): string {
   return `${fp.state}|${fp.failedKey}|${fp.reviewDecision ?? ''}|${fp.latestChangesRequestedReviewId ?? ''}|${fp.unaddressedKey}`
+}
+
+function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprint | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rec = parsed as Record<string, unknown>
+    const {
+      state,
+      failedKey,
+      reviewDecision,
+      latestChangesRequestedReviewId,
+      unaddressedKey,
+    } = rec
+    if (typeof state !== 'string') return null
+    if (typeof failedKey !== 'string') return null
+    if (reviewDecision !== null && typeof reviewDecision !== 'string') return null
+    if (
+      latestChangesRequestedReviewId !== null &&
+      typeof latestChangesRequestedReviewId !== 'string'
+    ) {
+      return null
+    }
+    if (typeof unaddressedKey !== 'string') return null
+    const base: Omit<PrFingerprint, 'key'> = {
+      state,
+      failedKey,
+      reviewDecision,
+      latestChangesRequestedReviewId,
+      unaddressedKey,
+    }
+    return {
+      ...base,
+      key: buildFingerprintKey(base),
+    }
+  } catch {
+    return null
+  }
+}
+
+function serializeFingerprint(fp: PrFingerprint): string {
+  return JSON.stringify({
+    state: fp.state,
+    failedKey: fp.failedKey,
+    reviewDecision: fp.reviewDecision,
+    latestChangesRequestedReviewId: fp.latestChangesRequestedReviewId,
+    unaddressedKey: fp.unaddressedKey,
+  })
 }
 
 function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
@@ -928,6 +1052,47 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     emit({ type: 'message.created', projectId, payload: msg })
   }
 
+  function emitNotification(input: CreateNotificationInput): void {
+    try {
+      const notif = db.createNotification?.(input)
+      if (notif) {
+        emit({ type: 'notification.created', projectId: input.project_id, payload: notif })
+      }
+    } catch {
+      // Partial or mock db objects may omit createNotification.
+    }
+  }
+
+  function persistFingerprint(taskId: string, fp: PrFingerprint): void {
+    try {
+      db.updateTaskPrWatcherState?.(taskId, serializeFingerprint(fp))
+    } catch {
+      // Partial or mock db objects may omit updateTaskPrWatcherState.
+    }
+  }
+
+  function hasPendingApproval(projectId: string, taskId: string, title: string): boolean {
+    return db
+      .listApprovals(projectId, 'pending')
+      .some((a) => a.task_id === taskId && a.title === title)
+  }
+
+  function hasExistingChangesRequestedApprovalForReview(
+    projectId: string,
+    taskId: string,
+    title: string,
+    reviewSubmittedAt: string | null,
+  ): boolean {
+    const reviewMs =
+      reviewSubmittedAt && reviewSubmittedAt.trim() ? Date.parse(reviewSubmittedAt) : Number.NaN
+    return db.listApprovals(projectId).some((a) => {
+      if (a.task_id !== taskId || a.title !== title) return false
+      if (!Number.isFinite(reviewMs)) return true
+      const createdMs = Date.parse(a.created_at)
+      return Number.isFinite(createdMs) && createdMs >= reviewMs
+    })
+  }
+
   function createApprovalIfMissing(input: {
     projectId: string
     taskId: string
@@ -936,11 +1101,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     nextAgent: string
     nextPrompt: string
   }): void {
-    const pending = db.listApprovals(input.projectId, 'pending')
-    const exists = pending.some(
-      (a) => a.task_id === input.taskId && a.title === input.title,
-    )
-    if (exists) return
+    if (hasPendingApproval(input.projectId, input.taskId, input.title)) return
 
     const approval = db.createApproval({
       project_id: input.projectId,
@@ -964,13 +1125,24 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     projectId: string,
     taskId: string,
     snapshot: PrStatusSnapshot,
+    persistedStateJson?: string | null,
   ): void {
-    const prev = fingerprints.get(taskId)
+    const prev =
+      fingerprints.get(taskId) ?? parsePersistedFingerprint(persistedStateJson) ?? undefined
     const next = buildFingerprint(snapshot)
-    if (prev && prev.key === next.key) return
+    if (prev && prev.key === next.key) {
+      fingerprints.set(taskId, prev)
+      return
+    }
 
     const isOpenPr = next.state !== 'MERGED' && next.state !== 'CLOSED'
     const prLabel = snapshot.number > 0 ? `PR #${snapshot.number}` : 'PR'
+    let taskTitle: string | null = null
+    try {
+      taskTitle = db.getTask?.(taskId)?.title ?? null
+    } catch {
+      taskTitle = null
+    }
 
     const hasNewCiFailure =
       isOpenPr && next.failedKey !== '' && next.failedKey !== (prev?.failedKey ?? '')
@@ -978,16 +1150,19 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       hasNewCiFailure &&
       (snapshot.pendingChecks.length > 0 || options.isTaskWorkerActiveFn?.(taskId) === true)
 
+    let nextToStore: PrFingerprint
     if (deferCiFailure) {
       const deferredFailedKey = prev?.failedKey ?? ''
       const deferredBase = { ...next, failedKey: deferredFailedKey }
-      fingerprints.set(taskId, {
+      nextToStore = {
         ...deferredBase,
         key: buildFingerprintKey(deferredBase),
-      })
+      }
     } else {
-      fingerprints.set(taskId, next)
+      nextToStore = next
     }
+    fingerprints.set(taskId, nextToStore)
+    persistFingerprint(taskId, nextToStore)
 
     // 1. PR merged
     if (next.state === 'MERGED' && prev?.state !== 'MERGED') {
@@ -996,37 +1171,83 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         taskId,
         `${prLabel} was merged! You can now Complete & Offboard this task.`,
       )
+      emitNotification({
+        project_id: projectId,
+        task_id: taskId,
+        kind: 'pr_merged',
+        title: `${prLabel} merged`,
+        body: `${prLabel} was merged! Ready to Complete & Offboard.`,
+        dedupe_key: `pr_merged:${taskId}:${snapshot.number || snapshot.url}`,
+        metadata_json: JSON.stringify({
+          pr_number: snapshot.number,
+          pr_url: snapshot.url,
+          task_title: taskTitle,
+        }),
+      })
+    }
+
+    // 1b. PR closed without merging
+    if (next.state === 'CLOSED' && prev?.state !== 'CLOSED') {
+      emitNotification({
+        project_id: projectId,
+        task_id: taskId,
+        kind: 'pr_closed',
+        title: `${prLabel} closed`,
+        body: `${prLabel} was closed without merging.`,
+        dedupe_key: `pr_closed:${taskId}:${snapshot.number || snapshot.url}`,
+        metadata_json: JSON.stringify({
+          pr_number: snapshot.number,
+          pr_url: snapshot.url,
+          task_title: taskTitle,
+        }),
+      })
     }
 
     // 2. New CI failure (deferred while checks are pending or task worker is active)
     if (hasNewCiFailure && !deferCiFailure) {
-      const checkNames = snapshot.failedChecks.map((c) => c.name)
-      const checkDetails = snapshot.failedChecks
-        .map((c) => (c.detailsUrl ? `- ${c.name}: ${c.detailsUrl}` : `- ${c.name}`))
-        .join('\n')
-
-      postTaskSystemMessage(
-        projectId,
-        taskId,
-        `CI failed on ${prLabel}: ${checkNames.join(', ')}.`,
-      )
-
       const title = `CI failed on ${prLabel}`
-      const brief = `Failing checks on ${prLabel} (${snapshot.url}):\n${checkDetails}`
-      const nextPrompt = [
-        `Fix the failing CI checks on ${prLabel} (${snapshot.url}).`,
-        `Failing checks:\n${checkDetails}`,
-        'Investigate the failures, push fixes to the branch, and verify tests pass.',
-      ].join('\n\n')
+      if (!hasPendingApproval(projectId, taskId, title)) {
+        const checkNames = snapshot.failedChecks.map((c) => c.name)
+        const checkDetails = snapshot.failedChecks
+          .map((c) => (c.detailsUrl ? `- ${c.name}: ${c.detailsUrl}` : `- ${c.name}`))
+          .join('\n')
 
-      createApprovalIfMissing({
-        projectId,
-        taskId,
-        title,
-        brief,
-        nextAgent: 'builder',
-        nextPrompt,
-      })
+        postTaskSystemMessage(
+          projectId,
+          taskId,
+          `CI failed on ${prLabel}: ${checkNames.join(', ')}.`,
+        )
+
+        emitNotification({
+          project_id: projectId,
+          task_id: taskId,
+          kind: 'pr_ci_failed',
+          title,
+          body: checkNames.join(', '),
+          dedupe_key: `pr_ci_failed:${taskId}:${next.failedKey}`,
+          metadata_json: JSON.stringify({
+            pr_number: snapshot.number,
+            pr_url: snapshot.url,
+            task_title: taskTitle,
+          }),
+        })
+
+        const brief = `Failing checks on ${prLabel} (${snapshot.url}):\n${checkDetails}`
+        const nextPrompt = [
+          `Fix the failing CI checks on ${prLabel} (${snapshot.url}).`,
+          `Failing checks:\n${checkDetails}`,
+          'Investigate the failures, push fixes to the branch, and verify tests pass.',
+        ].join('\n\n')
+
+        createApprovalIfMissing({
+          projectId,
+          taskId,
+          title,
+          brief,
+          nextAgent: 'builder',
+          nextPrompt,
+        })
+      }
     }
 
     // 3. New CHANGES_REQUESTED review
@@ -1043,66 +1264,116 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
 
     if (isNewChangesRequested) {
       const latestCr = findLatestChangesRequestedReview(snapshot.reviews)
-      const reviewer = latestCr?.author ? `@${latestCr.author}` : 'A reviewer'
-      const feedback =
-        latestCr?.body || snapshot.latestFeedback || 'Reviewer requested changes on the PR.'
-
-      const unaddressedInline = (snapshot.unaddressedComments ?? []).filter(
-        (c) => c.kind === 'inline',
-      )
-      const inlineComments =
-        unaddressedInline.length > 0
-          ? unaddressedInline
-          : (snapshot.comments ?? []).filter((c) => c.kind === 'inline')
-      const inlineBlock =
-        inlineComments.length > 0
-          ? [
-              'Inline review comments:',
-              ...inlineComments.slice(0, 15).map((c) => {
-                const loc =
-                  c.path && typeof c.line === 'number'
-                    ? `\`${c.path}:${c.line}\` `
-                    : c.path
-                      ? `\`${c.path}\` `
-                      : typeof c.line === 'number'
-                        ? `\`line ${c.line}\` `
-                        : ''
-                const who = c.author ? `@${c.author}` : 'reviewer'
-                return `- ${loc}(${who}): ${c.body.trim()}`
-              }),
-            ].join('\n')
-          : ''
-
-      postTaskSystemMessage(
-        projectId,
-        taskId,
-        `Changes requested on ${prLabel} by ${reviewer}: ${truncateText(feedback, 240)}`,
-      )
-
       const title = `Changes requested on ${prLabel}`
-      const brief = [
-        `${reviewer} requested changes on ${prLabel} (${snapshot.url}):\n${feedback}`,
-        inlineBlock,
-      ]
-        .filter(Boolean)
-        .join('\n\n')
-      const nextPrompt = [
-        `Address the review feedback on ${prLabel} (${snapshot.url}).`,
-        `Reviewer: ${reviewer}`,
-        `Feedback:\n${feedback}`,
-        inlineBlock,
-        'Make the requested changes, push updates, and report back.',
-      ]
-        .filter(Boolean)
-        .join('\n\n')
+      const skipForLegacyUpgrade =
+        prev === undefined &&
+        hasExistingChangesRequestedApprovalForReview(
+          projectId,
+          taskId,
+          title,
+          latestCr?.submittedAt ?? null,
+        )
 
-      createApprovalIfMissing({
-        projectId,
-        taskId,
-        title,
-        brief,
-        nextAgent: 'builder',
-        nextPrompt,
+      if (!skipForLegacyUpgrade && !hasPendingApproval(projectId, taskId, title)) {
+        const reviewer = latestCr?.author ? `@${latestCr.author}` : 'A reviewer'
+        const feedback =
+          latestCr?.body || snapshot.latestFeedback || 'Reviewer requested changes on the PR.'
+
+        const unaddressedInline = (snapshot.unaddressedComments ?? []).filter(
+          (c) => c.kind === 'inline',
+        )
+        const inlineComments =
+          unaddressedInline.length > 0
+            ? unaddressedInline
+            : (snapshot.comments ?? []).filter((c) => c.kind === 'inline')
+        const inlineBlock =
+          inlineComments.length > 0
+            ? [
+                'Inline review comments:',
+                ...inlineComments.slice(0, 15).map((c) => {
+                  const loc =
+                    c.path && typeof c.line === 'number'
+                      ? `\`${c.path}:${c.line}\` `
+                      : c.path
+                        ? `\`${c.path}\` `
+                        : typeof c.line === 'number'
+                          ? `\`line ${c.line}\` `
+                          : ''
+                  const who = c.author ? `@${c.author}` : 'reviewer'
+                  return `- ${loc}(${who}): ${c.body.trim()}`
+                }),
+              ].join('\n')
+            : ''
+
+        postTaskSystemMessage(
+          projectId,
+          taskId,
+          `Changes requested on ${prLabel} by ${reviewer}: ${truncateText(feedback, 240)}`,
+        )
+
+        emitNotification({
+          project_id: projectId,
+          task_id: taskId,
+          kind: 'pr_changes_requested',
+          title,
+          body: `${reviewer}: ${truncateText(feedback, 180)}`,
+          dedupe_key: `pr_changes_requested:${taskId}:${next.latestChangesRequestedReviewId ?? next.reviewDecision}`,
+          metadata_json: JSON.stringify({
+            pr_number: snapshot.number,
+            pr_url: snapshot.url,
+            task_title: taskTitle,
+          }),
+        })
+
+        const brief = [
+          `${reviewer} requested changes on ${prLabel} (${snapshot.url}):\n${feedback}`,
+          inlineBlock,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+        const nextPrompt = [
+          `Address the review feedback on ${prLabel} (${snapshot.url}).`,
+          `Reviewer: ${reviewer}`,
+          `Feedback:\n${feedback}`,
+          inlineBlock,
+          'Make the requested changes, push updates, and report back.',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+
+        createApprovalIfMissing({
+          projectId,
+          taskId,
+          title,
+          brief,
+          nextAgent: 'builder',
+          nextPrompt,
+        })
+      }
+    }
+
+    // 4. New unaddressed PR comments
+    const hasNewUnaddressedComments =
+      isOpenPr &&
+      next.unaddressedKey !== '' &&
+      next.unaddressedKey !== (prev?.unaddressedKey ?? '') &&
+      (snapshot.unaddressedComments?.length ?? 0) > 0
+    if (hasNewUnaddressedComments) {
+      const latest = snapshot.unaddressedComments[0]
+      const count = snapshot.unaddressedComments.length
+      emitNotification({
+        project_id: projectId,
+        task_id: taskId,
+        kind: 'pr_comment',
+        title: count === 1 ? `New comment on ${prLabel}` : `${count} new comments on ${prLabel}`,
+        body: `${latest.author ? `@${latest.author}` : 'Reviewer'}: ${truncateText(latest.body, 180)}`,
+        dedupe_key: `pr_comment:${taskId}:${latest.kind}:${latest.id || latest.createdAt}`,
+        metadata_json: JSON.stringify({
+          pr_number: snapshot.number,
+          pr_url: snapshot.url,
+          task_title: taskTitle,
+          count,
+        }),
       })
     }
   }
@@ -1136,7 +1407,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         projectId: task.project_id,
         payload: { task_id: task.id, status: snapshot },
       })
-      handleTransitions(task.project_id, task.id, snapshot)
+      handleTransitions(task.project_id, task.id, snapshot, currentTask.pr_watcher_state_json)
       return snapshot
     } catch (err) {
       if (stopped) return null
@@ -1193,17 +1464,21 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     if (!task) return null
     const updated = applyUnaddressedToSnapshot(existing, seenAt, cachedCurrentUser)
     cache.set(taskId, updated)
-    const prev = fingerprints.get(taskId)
+    const prev =
+      fingerprints.get(taskId) ?? parsePersistedFingerprint(task.pr_watcher_state_json) ?? undefined
     const next = buildFingerprint(updated)
+    let nextFp: PrFingerprint
     if (prev && prev.failedKey !== next.failedKey) {
       const preserved = { ...next, failedKey: prev.failedKey }
-      fingerprints.set(taskId, {
+      nextFp = {
         ...preserved,
         key: buildFingerprintKey(preserved),
-      })
+      }
     } else {
-      fingerprints.set(taskId, next)
+      nextFp = next
     }
+    fingerprints.set(taskId, nextFp)
+    persistFingerprint(taskId, nextFp)
     emit({
       type: 'task.pr_status',
       projectId: task.project_id,

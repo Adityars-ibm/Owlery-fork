@@ -21,12 +21,14 @@ export interface CreateWorktreeOptions {
   prUrl?: string | null
   readOnlyPr?: boolean
   fetchRemote?: boolean
+  setupCommand?: string | null
 }
 
 export interface CreateWorktreeResult {
   worktreePath: string | null
   branchName: string | null
   targetBranch?: string | null
+  setupError?: string | null
 }
 
 export function isGitRepo(repoPath: string): boolean {
@@ -274,6 +276,110 @@ async function fetchOriginRefAsync(repoPath: string, refspec: string): Promise<b
   }
 }
 
+const ORIGIN_REMOTE_PREFIX = 'refs/remotes/origin/'
+
+function fetchOriginDefaultBranch(repoPath: string): void {
+  const defaultRef = getOriginDefaultBranchRef(repoPath)
+  try {
+    if (defaultRef && defaultRef.startsWith(ORIGIN_REMOTE_PREFIX)) {
+      const branchName = defaultRef.slice(ORIGIN_REMOTE_PREFIX.length)
+      if (branchName) {
+        execFileSync('git', ['-C', repoPath, 'fetch', '--quiet', 'origin', branchName], {
+          stdio: 'ignore',
+          ...GIT_FETCH_OPTIONS,
+        })
+        return
+      }
+    }
+    execFileSync('git', ['-C', repoPath, 'fetch', '--quiet', 'origin'], {
+      stdio: 'ignore',
+      ...GIT_FETCH_OPTIONS,
+    })
+  } catch {
+    // Best-effort fetch; fall back to local origin/HEAD or HEAD when offline or remote is broken.
+  }
+}
+
+async function fetchOriginDefaultBranchAsync(repoPath: string): Promise<void> {
+  const defaultRef = await getOriginDefaultBranchRefAsync(repoPath)
+  try {
+    if (defaultRef && defaultRef.startsWith(ORIGIN_REMOTE_PREFIX)) {
+      const branchName = defaultRef.slice(ORIGIN_REMOTE_PREFIX.length)
+      if (branchName) {
+        await execFileAsync('git', ['-C', repoPath, 'fetch', '--quiet', 'origin', branchName], {
+          ...GIT_FETCH_OPTIONS,
+        })
+        return
+      }
+    }
+    await execFileAsync('git', ['-C', repoPath, 'fetch', '--quiet', 'origin'], {
+      ...GIT_FETCH_OPTIONS,
+    })
+  } catch {
+    // Best-effort fetch; fall back to local origin/HEAD or HEAD when offline or remote is broken.
+  }
+}
+
+const SETUP_COMMAND_TIMEOUT_MS = 120_000
+const SETUP_ERROR_MAX_CHARS = 1000
+
+function formatSetupCommandError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const e = err as {
+      stderr?: unknown
+      stdout?: unknown
+      message?: unknown
+      killed?: boolean
+      signal?: string
+    }
+    const readOutput = (val: unknown): string => {
+      if (typeof val === 'string') return val.trim()
+      if (Buffer.isBuffer(val)) return val.toString('utf8').trim()
+      return ''
+    }
+    const raw = readOutput(e.stderr) || readOutput(e.stdout) || readOutput(e.message)
+    const fallback = e.killed
+      ? `Setup command timed out${e.signal ? ` (${e.signal})` : ''}`
+      : 'Setup command failed'
+    const text = raw || fallback
+    return text.length > SETUP_ERROR_MAX_CHARS
+      ? `${text.slice(0, SETUP_ERROR_MAX_CHARS - 3)}...`
+      : text
+  }
+  const text = String(err ?? '').trim() || 'Setup command failed'
+  return text.length > SETUP_ERROR_MAX_CHARS
+    ? `${text.slice(0, SETUP_ERROR_MAX_CHARS - 3)}...`
+    : text
+}
+
+export async function runWorktreeSetupCommandAsync(
+  repoPath: string,
+  worktreePath: string,
+  setupCommand: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const trimmed = setupCommand.trim()
+  if (!trimmed) {
+    return { ok: true, error: null }
+  }
+  const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
+  const args = process.platform === 'win32' ? ['/d', '/s', '/c', trimmed] : ['-c', trimmed]
+  try {
+    await execFileAsync(shell, args, {
+      cwd: worktreePath,
+      timeout: SETUP_COMMAND_TIMEOUT_MS,
+      maxBuffer: 10 * 1024 * 1024,
+      env: {
+        ...process.env,
+        OWLERY_PROJECT_PATH: repoPath,
+        OWLERY_WORKTREE_PATH: worktreePath,
+      },
+    })
+    return { ok: true, error: null }
+  } catch (err) {
+    return { ok: false, error: formatSetupCommandError(err) }
+  }
+}
+
 function parseCommitCount(raw: string): number {
   const trimmed = raw.trim()
   if (!/^\d+$/.test(trimmed)) return 0
@@ -402,7 +508,7 @@ export function createTaskWorktree(
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true })
   const prNum = parsePrNumber(opts?.prUrl)
   const shouldFetch = opts?.fetchRemote !== false
-  const originExists = (trimmedExisting || (opts?.readOnlyPr && prNum)) ? hasOriginRemote(repoPath) : false
+  const originExists = (trimmedExisting || shouldFetch) ? hasOriginRemote(repoPath) : false
 
   // No existing branch specified: optional read-only PR detach, otherwise branch off origin/HEAD or HEAD.
   if (!trimmedExisting) {
@@ -415,6 +521,9 @@ export function createTaskWorktree(
         })
         return { worktreePath, branchName: null }
       }
+    }
+    if (shouldFetch && originExists) {
+      fetchOriginDefaultBranch(repoPath)
     }
     const baseRef = getOriginDefaultBranchRef(repoPath) ?? 'HEAD'
     execFileSync(
@@ -509,6 +618,9 @@ export function createTaskWorktree(
     return { worktreePath, branchName: trimmedExisting }
   }
 
+  if (shouldFetch && originExists) {
+    fetchOriginDefaultBranch(repoPath)
+  }
   const baseRef = getOriginDefaultBranchRef(repoPath) ?? 'HEAD'
   execFileSync(
     'git',
@@ -541,7 +653,13 @@ export async function createTaskWorktreeAsync(
   await fs.promises.mkdir(path.dirname(worktreePath), { recursive: true })
   const prNum = parsePrNumber(opts?.prUrl)
   const shouldFetch = opts?.fetchRemote !== false
-  const originExists = (trimmedExisting || (opts?.readOnlyPr && prNum))
+  const setupCommand = opts?.setupCommand?.trim() || ''
+  const finalizeResult = async (result: CreateWorktreeResult): Promise<CreateWorktreeResult> => {
+    if (!result.worktreePath || !setupCommand) return result
+    const setupResult = await runWorktreeSetupCommandAsync(repoPath, result.worktreePath, setupCommand)
+    return setupResult.ok ? result : { ...result, setupError: setupResult.error }
+  }
+  const originExists = (trimmedExisting || shouldFetch)
     ? await hasOriginRemoteAsync(repoPath)
     : false
 
@@ -555,8 +673,11 @@ export async function createTaskWorktreeAsync(
           ['-C', repoPath, 'worktree', 'add', '--detach', worktreePath, 'FETCH_HEAD'],
           { ...GIT_EXEC_OPTIONS },
         )
-        return { worktreePath, branchName: null }
+        return finalizeResult({ worktreePath, branchName: null })
       }
+    }
+    if (shouldFetch && originExists) {
+      await fetchOriginDefaultBranchAsync(repoPath)
     }
     const baseRef = (await getOriginDefaultBranchRefAsync(repoPath)) ?? 'HEAD'
     await execFileAsync(
@@ -564,7 +685,7 @@ export async function createTaskWorktreeAsync(
       ['-C', repoPath, 'worktree', 'add', '-b', fallbackBranch, worktreePath, baseRef],
       { ...GIT_EXEC_OPTIONS },
     )
-    return { worktreePath, branchName: fallbackBranch }
+    return finalizeResult({ worktreePath, branchName: fallbackBranch })
   }
 
   const localRef = `refs/heads/${trimmedExisting}`
@@ -603,7 +724,7 @@ export async function createTaskWorktreeAsync(
         ['-C', repoPath, 'worktree', 'add', '--detach', worktreePath, detachRef],
         { ...GIT_EXEC_OPTIONS },
       )
-      return { worktreePath, branchName: trimmedExisting }
+      return finalizeResult({ worktreePath, branchName: trimmedExisting })
     }
   }
 
@@ -623,14 +744,14 @@ export async function createTaskWorktreeAsync(
       ['-C', repoPath, 'worktree', 'add', '-b', fallbackBranch, worktreePath, startPoint],
       { ...GIT_EXEC_OPTIONS },
     )
-    return { worktreePath, branchName: fallbackBranch, targetBranch: trimmedExisting }
+    return finalizeResult({ worktreePath, branchName: fallbackBranch, targetBranch: trimmedExisting })
   }
 
   if (localExists) {
     await execFileAsync('git', ['-C', repoPath, 'worktree', 'add', worktreePath, trimmedExisting], {
       ...GIT_EXEC_OPTIONS,
     })
-    return { worktreePath, branchName: trimmedExisting }
+    return finalizeResult({ worktreePath, branchName: trimmedExisting })
   }
 
   if (remoteExists) {
@@ -639,7 +760,7 @@ export async function createTaskWorktreeAsync(
       ['-C', repoPath, 'worktree', 'add', '-b', trimmedExisting, '--track', worktreePath, remoteRef],
       { ...GIT_EXEC_OPTIONS },
     )
-    return { worktreePath, branchName: trimmedExisting }
+    return finalizeResult({ worktreePath, branchName: trimmedExisting })
   }
 
   if (fetchedPullHead && (await revExistsAsync(repoPath, 'FETCH_HEAD'))) {
@@ -648,16 +769,19 @@ export async function createTaskWorktreeAsync(
       ['-C', repoPath, 'worktree', 'add', '-b', trimmedExisting, worktreePath, 'FETCH_HEAD'],
       { ...GIT_EXEC_OPTIONS },
     )
-    return { worktreePath, branchName: trimmedExisting }
+    return finalizeResult({ worktreePath, branchName: trimmedExisting })
   }
 
+  if (shouldFetch && originExists) {
+    await fetchOriginDefaultBranchAsync(repoPath)
+  }
   const baseRef = (await getOriginDefaultBranchRefAsync(repoPath)) ?? 'HEAD'
   await execFileAsync(
     'git',
     ['-C', repoPath, 'worktree', 'add', '-b', trimmedExisting, worktreePath, baseRef],
     { ...GIT_EXEC_OPTIONS },
   )
-  return { worktreePath, branchName: trimmedExisting }
+  return finalizeResult({ worktreePath, branchName: trimmedExisting })
 }
 
 export function removeTaskWorktree(repoPath: string, worktreePath: string | null): void {

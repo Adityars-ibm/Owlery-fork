@@ -409,6 +409,213 @@ describe('server/github.ts', () => {
       assert.equal(noneSnap.ciSummary, 'none')
       assert.deepEqual(noneSnap.checks, [])
     })
+
+    it('deduplicates re-run checks, ignores CANCELLED runs, and handles Go zero-time timestamps', async () => {
+      const makeExec = (statusCheckRollup) => async () => ({
+        stdout: JSON.stringify({
+          number: 1033,
+          title: 'feat(vectordb): add Chroma provider',
+          url: 'https://github.com/acme/owlery/pull/1033',
+          state: 'OPEN',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          reviewDecision: null,
+          headRefName: 'feat/chroma',
+          baseRefName: 'main',
+          statusCheckRollup,
+          reviews: [],
+          comments: [],
+        }),
+        stderr: '',
+      })
+
+      // 1. Superseded FAILURE and CANCELLED CheckRuns replaced by newer SUCCESS regardless of order
+      const dedupedPassSnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'unit-tests',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            startedAt: '2026-12-30T03:00:00Z',
+            completedAt: '2026-12-30T03:05:00Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/2',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'unit-tests',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+            startedAt: '2026-12-30T02:50:00Z',
+            completedAt: '2026-12-30T02:54:00Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/1',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'AI PR Triage',
+            name: 'context',
+            status: 'COMPLETED',
+            conclusion: 'CANCELLED',
+            startedAt: '2026-12-30T02:55:45Z',
+            completedAt: '2026-12-30T02:55:46Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/3',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'AI PR Triage',
+            name: 'context',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            startedAt: '2026-12-30T02:55:53Z',
+            completedAt: '2026-12-30T02:55:57Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/4',
+          },
+        ]),
+      })
+      assert.equal(dedupedPassSnap.ciSummary, 'passing')
+      assert.equal(dedupedPassSnap.failedChecks.length, 0)
+      assert.equal(dedupedPassSnap.checks.length, 2)
+      assert.equal(dedupedPassSnap.checks[0].detailsUrl, 'https://github.com/acme/owlery/runs/2')
+      assert.equal(dedupedPassSnap.checks[1].detailsUrl, 'https://github.com/acme/owlery/runs/4')
+
+      // 2. Newer IN_PROGRESS run with Go zero-time completedAt supersedes older SUCCESS even when earlier in array
+      const inProgressSnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'Test Suite (Python 3.12)',
+            status: 'IN_PROGRESS',
+            conclusion: '',
+            startedAt: '2026-12-30T05:52:49Z',
+            completedAt: '0001-01-01T00:00:00Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/20',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'Test Suite (Python 3.12)',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            startedAt: '2026-12-30T05:19:24Z',
+            completedAt: '2026-12-30T05:39:12Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/10',
+          },
+        ]),
+      })
+      assert.equal(inProgressSnap.ciSummary, 'pending')
+      assert.equal(inProgressSnap.checks.length, 1)
+      assert.equal(inProgressSnap.pendingChecks.length, 1)
+      assert.equal(inProgressSnap.pendingChecks[0].detailsUrl, 'https://github.com/acme/owlery/runs/20')
+
+      // 3. Newer QUEUED run with Go zero-time startedAt/completedAt supersedes older FAILURE
+      const queuedSnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'build',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+            startedAt: '2026-12-30T05:00:00Z',
+            completedAt: '2026-12-30T05:02:00Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/30',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'build',
+            status: 'QUEUED',
+            conclusion: '',
+            startedAt: '0001-01-01T00:00:00Z',
+            completedAt: '0001-01-01T00:00:00Z',
+            detailsUrl: 'https://github.com/acme/owlery/runs/31',
+          },
+        ]),
+      })
+      assert.equal(queuedSnap.ciSummary, 'pending')
+      assert.equal(queuedSnap.failedChecks.length, 0)
+      assert.equal(queuedSnap.pendingChecks.length, 1)
+      assert.equal(queuedSnap.pendingChecks[0].detailsUrl, 'https://github.com/acme/owlery/runs/31')
+
+      // 4. Same check name in different workflows is NOT collapsed
+      const distinctWorkflowSnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'CheckRun',
+            workflowName: 'Workflow A',
+            name: 'lint',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+            startedAt: '2026-12-30T05:00:00Z',
+            completedAt: '2026-12-30T05:01:00Z',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'Workflow B',
+            name: 'lint',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            startedAt: '2026-12-30T05:05:00Z',
+            completedAt: '2026-12-30T05:06:00Z',
+          },
+        ]),
+      })
+      assert.equal(distinctWorkflowSnap.checks.length, 2)
+      assert.equal(distinctWorkflowSnap.ciSummary, 'failing')
+      assert.equal(distinctWorkflowSnap.failedChecks.length, 1)
+
+      // 5. Standalone CANCELLED CheckRun (e.g. unexpanded matrix placeholder) does not fail CI
+      const cancelledOnlySnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'Test Suite (Python ${{ matrix.python-version }})',
+            status: 'COMPLETED',
+            conclusion: 'CANCELLED',
+            startedAt: '2026-12-30T05:10:00Z',
+            completedAt: '2026-12-30T05:10:01Z',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: 'CI Pipeline',
+            name: 'Test Suite (Python 3.12)',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            startedAt: '2026-12-30T05:11:00Z',
+            completedAt: '2026-12-30T05:20:00Z',
+          },
+        ]),
+      })
+      assert.equal(cancelledOnlySnap.ciSummary, 'passing')
+      assert.equal(cancelledOnlySnap.failedChecks.length, 0)
+
+      // 6. Duplicate StatusContext entries deduplicate to the latest run
+      const statusContextSnap = await fetchPrStatus('/tmp/repo', '1033', {
+        execFn: makeExec([
+          {
+            __typename: 'StatusContext',
+            context: 'ci/external',
+            state: 'FAILURE',
+            startedAt: '2026-12-30T05:00:00Z',
+            targetUrl: 'https://ci.example.com/1',
+          },
+          {
+            __typename: 'StatusContext',
+            context: 'ci/external',
+            state: 'SUCCESS',
+            startedAt: '2026-12-30T05:10:00Z',
+            targetUrl: 'https://ci.example.com/2',
+          },
+        ]),
+      })
+      assert.equal(statusContextSnap.ciSummary, 'passing')
+      assert.equal(statusContextSnap.checks.length, 1)
+      assert.equal(statusContextSnap.checks[0].detailsUrl, 'https://ci.example.com/2')
+    })
   })
 
   describe('createPrWatcher', () => {
@@ -497,7 +704,8 @@ describe('server/github.ts', () => {
         assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
 
-        // Poll 3 with a second failing check added: new system message, still no duplicate pending approval with same title
+        // Poll 3 with a second failing check added while approval is still pending:
+        // must NOT post duplicate system message or duplicate pending approval
         currentSnapshot = makeSnapshot({
           ciSummary: 'failing',
           failedChecks: [
@@ -516,7 +724,7 @@ describe('server/github.ts', () => {
           ],
         })
         await watcher.pollAll()
-        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 3)
+        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
       } finally {
         watcher.stop()
@@ -1409,6 +1617,312 @@ describe('server/github.ts', () => {
     })
   })
 
+  describe('PrWatcher restart persistence & deduplication', () => {
+    it('does not re-notify CHANGES_REQUESTED across restart after approval/rejection, but notifies for a newer review', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'PR #448 restart test',
+        pr_url: 'https://github.com/acme/owlery/pull/448',
+      })
+
+      let currentSnapshot = makeSnapshot({
+        url: 'https://github.com/acme/owlery/pull/448',
+        number: 448,
+        reviewDecision: 'CHANGES_REQUESTED',
+        reviews: [
+          {
+            id: 'rev-1',
+            author: 'alice',
+            state: 'CHANGES_REQUESTED',
+            body: 'Initial requested change.',
+            submittedAt: '2026-12-30T05:00:00.000Z',
+          },
+        ],
+      })
+
+      const watcher1 = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => currentSnapshot,
+      })
+
+      const watcher2 = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => currentSnapshot,
+      })
+
+      try {
+        await watcher1.refreshTask(task.id)
+        const persisted1 = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
+        assert.equal(persisted1?.latestChangesRequestedReviewId, 'rev-1')
+        assert.equal(persisted1?.reviewDecision, 'CHANGES_REQUESTED')
+
+        const approvals1 = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals1.length, 1)
+        assert.equal(approvals1[0].title, 'Changes requested on PR #448')
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+
+        // User rejects/approves the approval before server restart
+        db.decideApproval(approvals1[0].id, {
+          status: 'rejected',
+          decision_note: 'Handled manually',
+        })
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+
+        // Simulate restart: new watcher with empty in-memory fingerprints polls same PR & review ID
+        watcher1.stop()
+        await watcher2.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id).length, 1)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+
+        // A genuinely newer CHANGES_REQUESTED review DOES trigger a new approval and system message
+        currentSnapshot = makeSnapshot({
+          url: 'https://github.com/acme/owlery/pull/448',
+          number: 448,
+          reviewDecision: 'CHANGES_REQUESTED',
+          reviews: [
+            ...currentSnapshot.reviews,
+            {
+              id: 'rev-2',
+              author: 'alice',
+              state: 'CHANGES_REQUESTED',
+              body: 'One more fix needed.',
+              submittedAt: '2026-12-30T06:00:00.000Z',
+            },
+          ],
+        })
+        await watcher2.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 1)
+        assert.equal(db.listApprovals(project.id).length, 2)
+        const msgsAfterRev2 = db.listMessages(project.id, 20, undefined, task.id)
+        assert.equal(msgsAfterRev2.length, 4)
+        assert.match(msgsAfterRev2[2].body, /Changes requested on PR #448.*One more fix needed/)
+        assert.match(
+          msgsAfterRev2[3].body,
+          /Needs your approval: \*\*Changes requested on PR #448\*\*/,
+        )
+        const persisted2 = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
+        assert.equal(persisted2?.latestChangesRequestedReviewId, 'rev-2')
+      } finally {
+        watcher1.stop()
+        watcher2.stop()
+        db.close()
+      }
+    })
+
+    it('does not re-notify CI failure across restart after approval/dismissal', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'PR CI restart test',
+        pr_url: 'https://github.com/acme/owlery/pull/449',
+      })
+
+      const failingSnapshot = makeSnapshot({
+        url: 'https://github.com/acme/owlery/pull/449',
+        number: 449,
+        ciSummary: 'failing',
+        failedChecks: [
+          {
+            name: 'unit-tests',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+            detailsUrl: 'https://github.com/acme/owlery/runs/449',
+          },
+        ],
+      })
+
+      const watcher1 = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => failingSnapshot,
+      })
+      const watcher2 = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => failingSnapshot,
+      })
+
+      try {
+        await watcher1.refreshTask(task.id)
+        const approvals1 = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals1.length, 1)
+        assert.equal(approvals1[0].title, 'CI failed on PR #449')
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+
+        const persisted = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
+        assert.equal(persisted?.failedKey, 'unit-tests')
+
+        db.decideApproval(approvals1[0].id, {
+          status: 'approved',
+          decision_note: 'Fixing now',
+        })
+        watcher1.stop()
+
+        await watcher2.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id).length, 1)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+      } finally {
+        watcher1.stop()
+        watcher2.stop()
+        db.close()
+      }
+    })
+
+    it('suppresses re-notification on legacy DB upgrade when existing CHANGES_REQUESTED approval post-dates review.submittedAt and persists fingerprint', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Legacy upgrade PR task',
+        pr_url: 'https://github.com/acme/owlery/pull/450',
+      })
+      assert.equal(task.pr_watcher_state_json, null)
+
+      // Existing decided approval created AFTER review.submittedAt (2020 is safely before now)
+      const oldApproval = db.createApproval({
+        project_id: project.id,
+        task_id: task.id,
+        agent_id: null,
+        agent_name: 'github',
+        title: 'Changes requested on PR #450',
+        brief: 'Already handled before upgrade',
+        next_agent: 'builder',
+        next_prompt: 'Already handled',
+      })
+      db.decideApproval(oldApproval.id, {
+        status: 'rejected',
+        decision_note: 'Already handled',
+      })
+
+      let currentSnapshot = makeSnapshot({
+        url: 'https://github.com/acme/owlery/pull/450',
+        number: 450,
+        reviewDecision: 'CHANGES_REQUESTED',
+        reviews: [
+          {
+            id: 'rev-legacy',
+            author: 'reviewer',
+            state: 'CHANGES_REQUESTED',
+            body: 'Old review already handled.',
+            submittedAt: '2020-01-01T00:00:00.000Z',
+          },
+        ],
+      })
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () => currentSnapshot,
+      })
+
+      try {
+        await watcher.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id).length, 1)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+
+        // Fingerprint must now be persisted so future new reviews DO trigger
+        const persisted = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
+        assert.equal(persisted?.latestChangesRequestedReviewId, 'rev-legacy')
+
+        // Newer review arriving after upgrade triggers normally
+        currentSnapshot = makeSnapshot({
+          url: 'https://github.com/acme/owlery/pull/450',
+          number: 450,
+          reviewDecision: 'CHANGES_REQUESTED',
+          reviews: [
+            ...currentSnapshot.reviews,
+            {
+              id: 'rev-after-upgrade',
+              author: 'reviewer',
+              state: 'CHANGES_REQUESTED',
+              body: 'New review after upgrade.',
+              submittedAt: '2099-01-01T00:00:00.000Z',
+            },
+          ],
+        })
+        await watcher.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 1)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('does not post duplicate system messages when a pending approval already exists for CI failed or CHANGES_REQUESTED', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Pending approval dedupe test',
+        pr_url: 'https://github.com/acme/owlery/pull/451',
+      })
+
+      // Pre-seed pending approvals for both titles with null pr_watcher_state_json
+      db.createApproval({
+        project_id: project.id,
+        task_id: task.id,
+        agent_id: null,
+        agent_name: 'github',
+        title: 'CI failed on PR #451',
+        brief: 'Existing pending CI approval',
+        next_agent: 'builder',
+        next_prompt: 'Fix CI',
+      })
+      db.createApproval({
+        project_id: project.id,
+        task_id: task.id,
+        agent_id: null,
+        agent_name: 'github',
+        title: 'Changes requested on PR #451',
+        brief: 'Existing pending CR approval',
+        next_agent: 'builder',
+        next_prompt: 'Fix review',
+      })
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () =>
+          makeSnapshot({
+            url: 'https://github.com/acme/owlery/pull/451',
+            number: 451,
+            ciSummary: 'failing',
+            failedChecks: [
+              { name: 'build', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+            ],
+            reviewDecision: 'CHANGES_REQUESTED',
+            reviews: [
+              {
+                id: 'rev-451',
+                author: 'bob',
+                state: 'CHANGES_REQUESTED',
+                body: 'Please revise.',
+                submittedAt: '2099-01-01T00:00:00.000Z',
+              },
+            ],
+          }),
+      })
+
+      try {
+        await watcher.refreshTask(task.id)
+        assert.equal(db.listApprovals(project.id, 'pending').length, 2)
+        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+  })
+
   describe('findLinkedPrForIssue', () => {
     it('returns null for invalid issue numbers and finds most recently updated matching PR', async () => {
       const calls = []
@@ -1517,6 +2031,125 @@ describe('server/github.ts', () => {
         extractPrRefFromText('No PR mentioned here', 'https://github.com/acme/owlery/issues/10'),
         null,
       )
+    })
+  })
+
+  describe('createPrWatcher notifications', () => {
+    it('emits deduplicated notifications for merged, closed, CI failed, changes requested, and new comments', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'NotifRepo', path: '/tmp/notif-repo' })
+        const taskMerged = db.createTask({
+          project_id: project.id,
+          title: 'PR Merged Task',
+          pr_url: 'https://github.com/acme/repo/pull/10',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+        const taskClosed = db.createTask({
+          project_id: project.id,
+          title: 'PR Closed Task',
+          pr_url: 'https://github.com/acme/repo/pull/11',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+        const taskActive = db.createTask({
+          project_id: project.id,
+          title: 'PR Active Task',
+          pr_url: 'https://github.com/acme/repo/pull/12',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+
+        const emitted = []
+        const snapshots = new Map()
+        const baseSnap = (overrides) => ({
+          url: 'https://github.com/acme/repo/pull/10',
+          number: 10,
+          title: 'Test PR',
+          state: 'OPEN',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          reviewDecision: null,
+          headRefName: 'feat/test',
+          baseRefName: 'main',
+          ciSummary: 'passing',
+          checks: [],
+          failedChecks: [],
+          pendingChecks: [],
+          reviews: [],
+          comments: [],
+          unaddressedCommentCount: 0,
+          unaddressedComments: [],
+          latestUnaddressedComment: null,
+          latestFeedback: null,
+          fetchedAt: new Date().toISOString(),
+          error: null,
+          ...overrides,
+        })
+
+        snapshots.set(
+          taskMerged.pr_url,
+          baseSnap({ url: taskMerged.pr_url, number: 10, state: 'MERGED' }),
+        )
+        snapshots.set(
+          taskClosed.pr_url,
+          baseSnap({ url: taskClosed.pr_url, number: 11, state: 'CLOSED' }),
+        )
+        snapshots.set(
+          taskActive.pr_url,
+          baseSnap({
+            url: taskActive.pr_url,
+            number: 12,
+            state: 'OPEN',
+            ciSummary: 'failing',
+            failedChecks: [{ name: 'ci/tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null }],
+            reviewDecision: 'CHANGES_REQUESTED',
+            reviews: [
+              {
+                id: 'rev-1',
+                author: 'reviewer1',
+                state: 'CHANGES_REQUESTED',
+                body: 'Please add error handling',
+                submittedAt: '2026-12-29T10:00:00Z',
+                url: null,
+              },
+            ],
+            comments: [
+              {
+                id: 'c-1',
+                kind: 'issue',
+                author: 'reviewer1',
+                body: 'Can you clarify this?',
+                createdAt: new Date(Date.now() + 60_000).toISOString(),
+                url: null,
+              },
+            ],
+          }),
+        )
+
+        const watcher = createPrWatcher({
+          db,
+          emit: (ev) => emitted.push(ev),
+          getCurrentUserFn: async () => 'me',
+          fetchPrStatusFn: async (_repoPath, prUrl) => snapshots.get(prUrl),
+        })
+
+        await watcher.pollAll()
+        // Poll a second time with identical state — must not duplicate notifications
+        await watcher.pollAll()
+
+        const notifs = db.listNotifications()
+        const kinds = new Set(notifs.map((n) => n.kind))
+        assert.ok(kinds.has('pr_merged'))
+        assert.ok(kinds.has('pr_closed'))
+        assert.ok(kinds.has('pr_ci_failed'))
+        assert.ok(kinds.has('pr_changes_requested'))
+        assert.ok(kinds.has('pr_comment'))
+        assert.equal(notifs.length, 5)
+
+        const notifEvents = emitted.filter((e) => e.type === 'notification.created')
+        assert.equal(notifEvents.length, 5)
+      } finally {
+        db.close()
+      }
     })
   })
 })

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDb } from '../server/db.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { createDb, normalizeWorktreeSetupCommand } from '../server/db.ts'
 
 function withTempDb(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-db-test-'))
@@ -1367,6 +1368,184 @@ describe('server/db.ts', () => {
       assert.equal(db.getApproval(alreadyDecided.id).status, 'approved')
       assert.equal(db.getApproval(alreadyDecided.id).decision_note, 'prior')
       assert.equal(db.getApproval(otherTaskWf.id).status, 'pending')
+    })
+  })
+
+  it('persists, migrates, and validates projects.worktree_setup_command', () => {
+    withTempDb((db) => {
+      const pDefault = db.createProject({ name: 'NoSetup', path: '/tmp/no-setup' })
+      assert.equal(pDefault.worktree_setup_command, null)
+      assert.equal(db.getProject(pDefault.id).worktree_setup_command, null)
+
+      const pWithSetup = db.createProject({
+        name: 'WithSetup',
+        path: '/tmp/with-setup',
+        worktree_setup_command: '  uv sync --frozen  ',
+      })
+      assert.equal(pWithSetup.worktree_setup_command, 'uv sync --frozen')
+      assert.equal(db.getProject(pWithSetup.id).worktree_setup_command, 'uv sync --frozen')
+
+      const preserved = db.updateProject(pWithSetup.id, { description: 'Updated desc' })
+      assert.equal(preserved.worktree_setup_command, 'uv sync --frozen')
+
+      const updated = db.updateProject(pWithSetup.id, { worktree_setup_command: 'npm ci' })
+      assert.equal(updated.worktree_setup_command, 'npm ci')
+
+      const maxLen = 'x'.repeat(1000)
+      const atMax = db.updateProject(pWithSetup.id, { worktree_setup_command: maxLen })
+      assert.equal(atMax.worktree_setup_command, maxLen)
+
+      const blankCleared = db.updateProject(pWithSetup.id, { worktree_setup_command: '   ' })
+      assert.equal(blankCleared.worktree_setup_command, null)
+
+      const nullCleared = db.updateProject(pWithSetup.id, { worktree_setup_command: null })
+      assert.equal(nullCleared.worktree_setup_command, null)
+
+      assert.equal(normalizeWorktreeSetupCommand(null), null)
+      assert.equal(normalizeWorktreeSetupCommand(undefined), null)
+      assert.equal(normalizeWorktreeSetupCommand('  '), null)
+      assert.equal(normalizeWorktreeSetupCommand('  echo hi  '), 'echo hi')
+
+      for (const bad of [123, true, false, {}, ['uv', 'sync'], 'a'.repeat(1001)]) {
+        assert.throws(
+          () => normalizeWorktreeSetupCommand(bad),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () => db.createProject({ name: 'Bad', path: '/tmp/bad', worktree_setup_command: bad }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () => db.updateProject(pDefault.id, { worktree_setup_command: bad }),
+          (err) => err.statusCode === 400,
+        )
+      }
+    })
+
+    // Migration: legacy projects table without worktree_setup_command column.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-db-mig-test-'))
+    const legacyDbPath = path.join(dir, 'legacy.sqlite')
+    try {
+      const legacy = new DatabaseSync(legacyDbPath)
+      legacy.exec(`
+        CREATE TABLE projects (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          path TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          github_issues_repo TEXT,
+          github_queue_limit INTEGER,
+          created_at TEXT NOT NULL
+        );
+      `)
+      legacy
+        .prepare(
+          'INSERT INTO projects (id, name, path, description, created_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('legacy-1', 'Legacy', '/tmp/legacy', 'Old schema', new Date().toISOString())
+      legacy.close()
+
+      const migrated = createDb(legacyDbPath)
+      try {
+        const proj = migrated.getProject('legacy-1')
+        assert.ok(proj)
+        assert.equal(proj.worktree_setup_command, null)
+        const updated = migrated.updateProject('legacy-1', { worktree_setup_command: 'uv sync' })
+        assert.equal(updated.worktree_setup_command, 'uv sync')
+      } finally {
+        migrated.close()
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('supports notifications CRUD, dedupe_key idempotency, read/dismiss, and project reset cleanup', () => {
+    withTempDb((db) => {
+      const p1 = db.createProject({ name: 'NotifP1', path: '/tmp/notif-p1' })
+      const p2 = db.createProject({ name: 'NotifP2', path: '/tmp/notif-p2' })
+      const t1 = db.createTask({ project_id: p1.id, title: 'Review PR #42' })
+
+      const n1 = db.createNotification({
+        project_id: p1.id,
+        task_id: t1.id,
+        kind: 'pr_merged',
+        title: 'PR #42 merged',
+        body: 'Ready to Complete & Offboard.',
+        dedupe_key: `pr_merged:${t1.id}:42`,
+      })
+      assert.ok(n1)
+      assert.equal(n1.read_at, null)
+      assert.equal(n1.dismissed_at, null)
+
+      // Duplicate dedupe_key returns null and does not insert a second row
+      const dup = db.createNotification({
+        project_id: p1.id,
+        task_id: t1.id,
+        kind: 'pr_merged',
+        title: 'PR #42 merged',
+        body: 'Duplicate',
+        dedupe_key: `pr_merged:${t1.id}:42`,
+      })
+      assert.equal(dup, null)
+
+      const n2 = db.createNotification({
+        project_id: p1.id,
+        task_id: t1.id,
+        kind: 'pr_comment',
+        title: 'New comment on PR #42',
+        body: '@alice: Looks good!',
+      })
+      assert.ok(n2)
+
+      const n3 = db.createNotification({
+        project_id: p2.id,
+        task_id: null,
+        kind: 'approval_requested',
+        title: 'Approve deploy',
+        body: 'Need approval',
+      })
+      assert.ok(n3)
+
+      assert.equal(db.getUnreadNotificationCount(), 3)
+      assert.equal(db.getUnreadNotificationCount(p1.id), 2)
+      assert.equal(db.getUnreadNotificationCount(p2.id), 1)
+      assert.equal(db.listNotifications({ projectId: p1.id }).length, 2)
+      assert.equal(db.listNotifications({ unreadOnly: true }).length, 3)
+
+      // Mark single read / unread
+      const read1 = db.markNotificationRead(n1.id, true)
+      assert.ok(read1?.read_at)
+      assert.equal(db.getUnreadNotificationCount(p1.id), 1)
+
+      const unread1 = db.markNotificationRead(n1.id, false)
+      assert.equal(unread1?.read_at, null)
+      assert.equal(db.getUnreadNotificationCount(p1.id), 2)
+
+      // markTaskNotificationsRead scoped to kinds
+      assert.equal(db.markTaskNotificationsRead(t1.id, ['pr_merged', 'pr_closed']), 1)
+      assert.ok(db.getNotification(n1.id)?.read_at)
+      assert.equal(db.getNotification(n2.id)?.read_at, null)
+
+      // markAllNotificationsRead scoped to p1
+      assert.equal(db.markAllNotificationsRead(p1.id), 1)
+      assert.equal(db.getUnreadNotificationCount(p1.id), 0)
+      assert.equal(db.getUnreadNotificationCount(p2.id), 1)
+
+      // dismissNotification hides from default list
+      const dismissed = db.dismissNotification(n2.id)
+      assert.ok(dismissed?.dismissed_at)
+      assert.equal(db.listNotifications({ projectId: p1.id }).length, 1)
+      assert.equal(db.listNotifications({ projectId: p1.id, includeDismissed: true }).length, 2)
+
+      // resetProjectData deletes p1 notifications but leaves p2 intact
+      db.resetProjectData(p1.id)
+      assert.equal(db.listNotifications({ projectId: p1.id, includeDismissed: true }).length, 0)
+      assert.equal(db.listNotifications({ projectId: p2.id }).length, 1)
+
+      // clearNotifications clears remaining
+      assert.equal(db.clearNotifications(p2.id), 1)
+      assert.equal(db.listNotifications().length, 0)
     })
   })
 })

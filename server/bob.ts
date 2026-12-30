@@ -6,7 +6,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import type { Agent, Memory, Message, OrchestratorNotice, Project, Task, TaskMemory } from './db.ts'
+import type { Agent, Memory, Message, OrchestratorNotice, Project, Task, TaskMemory, Workflow } from './db.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -92,10 +92,21 @@ export type OrchestratorAction =
   | { type: 'workflow_send_back'; target: number | string; feedback: string }
   | { type: 'workflow_complete'; summary?: string }
   | { type: 'workflow_pause'; reason?: string }
+  | { type: 'workflow_start'; workflow?: string; prompt?: string }
+  | { type: 'workflow_resume' }
+
+export interface AvailableWorkflowInfo {
+  id: string
+  name: string
+  stepAgents: string[]
+}
 
 export interface OrchestratorValidationContext {
   availableAgents: string[]
   activeWorkerAgents: string[]
+  availableWorkflows?: AvailableWorkflowInfo[]
+  workflowId?: string | null
+  workflowName?: string | null
   workflowStatus?: string | null
   workflowStepCount?: number
   workflowStepAgents?: string[]
@@ -110,6 +121,7 @@ export interface BuildOrchestratorPromptInput {
   project: Project
   task: Task
   availableAgents: Array<Agent & { hasTaskSession?: boolean }>
+  availableWorkflows?: Workflow[]
   activeWorkers: ActiveWorkerSnapshot[]
   taskMemories: TaskMemory[]
   workflowContext?: WorkflowContext | null
@@ -583,6 +595,35 @@ function formatPendingNotices(notices: OrchestratorNotice[]): string {
     .join('\n')
 }
 
+function formatAvailableWorkflows(
+  workflows: Workflow[],
+  availableAgents: Array<Agent & { hasTaskSession?: boolean }>,
+): string {
+  if (workflows.length === 0) return '(none)'
+  const activeAgentNames = new Set(
+    availableAgents.filter((a) => a.status !== 'paused').map((a) => a.name.toLowerCase()),
+  )
+  return workflows
+    .map((w) => {
+      const stepsStr = w.steps.map((s) => `${s.agent} [${s.gate}]`).join(' -> ')
+      const missing: string[] = []
+      const seenMissing = new Set<string>()
+      for (const s of w.steps) {
+        const key = s.agent.toLowerCase()
+        if (!activeAgentNames.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key)
+          missing.push(s.agent)
+        }
+      }
+      const unavailableSuffix =
+        missing.length > 0
+          ? ` [unavailable: missing/paused agents: ${missing.join(', ')}]`
+          : ''
+      return `- ${w.name} (id=${w.id}): ${truncateText(w.description || 'No description', 160)} | steps: ${stepsStr} | final_review=${w.final_orchestrator_review ? 'yes' : 'no'} | max_loops=${w.max_loops}${unavailableSuffix}`
+    })
+    .join('\n')
+}
+
 function orchestratorProtocolInstructions(): string[] {
   return [
     `## Response Format (STRICT JSON ONLY)`,
@@ -602,6 +643,8 @@ function orchestratorProtocolInstructions(): string[] {
     `- \`{ "type": "workflow_send_back", "target": <stepIndexOrAgentName>, "feedback": "<required>" }\` (when workflow is waiting_orchestrator, running, paused, or waiting_approval when steering on a user message)`,
     `- \`{ "type": "workflow_complete", "summary": "<optional>" }\` (when workflow status is waiting_orchestrator, or waiting_approval when steering on a user message)`,
     `- \`{ "type": "workflow_pause", "reason": "<optional>" }\` (when workflow is waiting_orchestrator, running, or waiting_approval when steering on a user message)`,
+    `- \`{ "type": "workflow_start", "workflow": "<available-workflow-name-or-id>", "prompt": "<optional initial step prompt>" }\` (attach & start a saved workflow from \`## Available Workflows\` when no active workflow is running, or start an already-attached \`idle\` workflow where \`workflow\` may be omitted)`,
+    `- \`{ "type": "workflow_resume" }\` (when workflow status is \`paused\`)`,
     ``,
     `Validation rules:`,
     `- Never combine multiple terminal/blocking actions (\`complete\`, \`ask_user\`, \`workflow_*\`) or combine them with \`delegate\`.`,
@@ -610,6 +653,7 @@ function orchestratorProtocolInstructions(): string[] {
     `- Never emit \`wait\` alone when no workers are active.`,
     ``,
     `Delegation guidance:`,
+    `- Use \`workflow_start\` when the user asks to run a workflow or when the task clearly fits a saved project workflow and no active workflow is attached; for quick questions, one-off investigations, or tasks that do not fit a saved workflow, use \`delegate\` or \`reply_user\` directly.`,
     `- \`builder\` owns \`git push\` (including \`git push origin HEAD:<pr-head-branch>\`) and \`gh pr create\` / \`gh pr edit --body-file\` / \`gh api\` — never ask the user to push or edit PR descriptions manually.`,
     `- Do not set tight arbitrary \`max_cost_usd\` overrides on single-worker delegations unless parallelizing near the task ceiling (omit \`max_cost_usd\` to use the agent's \`default_max_cost\` / task budget).`,
   ]
@@ -638,6 +682,13 @@ export function buildOrchestratorPrompt(input: BuildOrchestratorPromptInput): st
     ``,
     `## Available Agents`,
     formatAvailableAgents(input.availableAgents),
+    ...(input.availableWorkflows !== undefined
+      ? [
+          ``,
+          `## Available Workflows`,
+          formatAvailableWorkflows(input.availableWorkflows, input.availableAgents),
+        ]
+      : []),
     ``,
     `## Live Active Workers`,
     formatActiveWorkers(input.activeWorkers),
@@ -690,6 +741,13 @@ export function buildOrchestratorContinuationPrompt(input: BuildOrchestratorProm
     ``,
     `## Available Agents`,
     formatAvailableAgents(input.availableAgents),
+    ...(input.availableWorkflows !== undefined
+      ? [
+          ``,
+          `## Available Workflows`,
+          formatAvailableWorkflows(input.availableWorkflows, input.availableAgents),
+        ]
+      : []),
     ``,
     `## Live Active Workers`,
     formatActiveWorkers(input.activeWorkers),
@@ -946,6 +1004,84 @@ export function parseOrchestratorActions(
       }
       const reason = typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim() : undefined
       actions.push({ type: 'workflow_pause', ...(reason ? { reason } : {}) })
+    } else if (type === 'workflow_start') {
+      terminalCount += 1
+      if (
+        wfStatus === 'running' ||
+        wfStatus === 'paused' ||
+        wfStatus === 'waiting_approval' ||
+        wfStatus === 'waiting_orchestrator'
+      ) {
+        return {
+          ok: false,
+          error: `Cannot use "workflow_start" while workflow is already active (status: ${wfStatus})`,
+        }
+      }
+      const rawWorkflow = typeof item.workflow === 'string' ? item.workflow.trim() : ''
+      const prompt =
+        typeof item.prompt === 'string' && item.prompt.trim() ? item.prompt.trim() : undefined
+      if (wfStatus === 'idle') {
+        if (rawWorkflow) {
+          const matchesId = Boolean(ctx.workflowId && rawWorkflow === ctx.workflowId)
+          const matchesName = Boolean(
+            ctx.workflowName && rawWorkflow.toLowerCase() === ctx.workflowName.toLowerCase(),
+          )
+          if (!matchesId && !matchesName) {
+            return {
+              ok: false,
+              error: `Task already has an idle workflow "${ctx.workflowName ?? ctx.workflowId ?? 'attached'}" attached; omit "workflow" or pass its name to start it`,
+            }
+          }
+        }
+        actions.push({
+          type: 'workflow_start',
+          ...(rawWorkflow ? { workflow: ctx.workflowName ?? rawWorkflow } : {}),
+          ...(prompt ? { prompt } : {}),
+        })
+      } else {
+        if (!rawWorkflow) {
+          return { ok: false, error: `actions[${i}].workflow is required for workflow_start` }
+        }
+        const availableWfs = ctx.availableWorkflows ?? []
+        const matched = availableWfs.find(
+          (w) => w.id === rawWorkflow || w.name.toLowerCase() === rawWorkflow.toLowerCase(),
+        )
+        if (!matched) {
+          return {
+            ok: false,
+            error: `actions[${i}].workflow "${rawWorkflow}" is not an available project workflow (available: ${availableWfs.map((w) => w.name).join(', ') || 'none'})`,
+          }
+        }
+        const missing: string[] = []
+        const seenMissing = new Set<string>()
+        for (const stepAgent of matched.stepAgents) {
+          const key = stepAgent.toLowerCase()
+          if (!availableSet.has(key) && !seenMissing.has(key)) {
+            seenMissing.add(key)
+            missing.push(stepAgent)
+          }
+        }
+        if (missing.length > 0) {
+          return {
+            ok: false,
+            error: `Cannot start workflow "${matched.name}": required agent(s) unavailable or paused: ${missing.join(', ')}`,
+          }
+        }
+        actions.push({
+          type: 'workflow_start',
+          workflow: matched.name,
+          ...(prompt ? { prompt } : {}),
+        })
+      }
+    } else if (type === 'workflow_resume') {
+      terminalCount += 1
+      if (wfStatus !== 'paused') {
+        return {
+          ok: false,
+          error: `workflow_resume requires workflow status "paused" (got ${wfStatus ?? 'none'})`,
+        }
+      }
+      actions.push({ type: 'workflow_resume' })
     } else {
       return { ok: false, error: `Unknown action type "${type}" in actions[${i}]` }
     }

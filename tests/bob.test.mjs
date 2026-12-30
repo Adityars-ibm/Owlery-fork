@@ -2522,4 +2522,251 @@ describe('server/bob.ts', () => {
     assert.match(builderTemplate.role_prompt, /gh pr edit --body-file/)
     assert.match(builderTemplate.role_prompt, /never ask the user to push or edit PR descriptions manually/i)
   })
+
+  it('renders Available Workflows in orchestrator prompts and annotates unavailable agents', () => {
+    const baseInput = {
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owl', description: '', created_at: '' },
+      task: {
+        id: 't1', project_id: 'p1', title: 'New feature', description: '', scope: '', status: 'open',
+        branch_name: null, worktree_path: null, pr_url: null, source_url: null,
+        orchestrator_session_id: null, max_cost_usd: 20, max_consecutive_wakes: 12, consecutive_wakes: 0, created_at: '', closed_at: null,
+      },
+      availableAgents: [
+        { id: 'a1', project_id: 'p1', name: 'researcher', role_prompt: 'Research', subscriptions: [], status: 'idle', max_turns: 10, max_cost_usd: 2, allow_mcp: false, created_at: '' },
+        { id: 'a2', project_id: 'p1', name: 'builder', role_prompt: 'Build', subscriptions: [], status: 'paused', max_turns: 20, max_cost_usd: 5, allow_mcp: false, created_at: '' },
+      ],
+      availableWorkflows: [
+        {
+          id: 'wf-1',
+          project_id: 'p1',
+          name: 'Quick Research',
+          description: 'Research the problem thoroughly',
+          final_orchestrator_review: true,
+          max_loops: 1,
+          max_cost_usd: null,
+          steps: [{ agent: 'researcher', gate: 'orchestrator' }],
+          created_at: '',
+          updated_at: '',
+        },
+        {
+          id: 'wf-2',
+          project_id: 'p1',
+          name: 'Feature Pipeline',
+          description: 'Research, build, and review',
+          final_orchestrator_review: false,
+          max_loops: 2,
+          max_cost_usd: null,
+          steps: [
+            { agent: 'researcher', gate: 'auto' },
+            { agent: 'builder', gate: 'auto' },
+            { agent: 'reviewer', gate: 'orchestrator' },
+          ],
+          created_at: '',
+          updated_at: '',
+        },
+      ],
+      activeWorkers: [],
+      taskMemories: [],
+      recentMessages: [],
+      pendingNotices: [],
+    }
+
+    const full = buildOrchestratorPrompt(baseInput)
+    assert.match(full, /## Available Workflows/)
+    assert.match(full, /Quick Research \(id=wf-1\): Research the problem thoroughly \| steps: researcher \[orchestrator\] \| final_review=yes \| max_loops=1/)
+    assert.match(full, /Feature Pipeline \(id=wf-2\): Research, build, and review \| steps: researcher \[auto\] -> builder \[auto\] -> reviewer \[orchestrator\] \| final_review=no \| max_loops=2 \[unavailable: missing\/paused agents: builder, reviewer\]/)
+    assert.doesNotMatch(full.split('\n').find((l) => l.includes('Quick Research')) ?? '', /unavailable/)
+    assert.match(full, /"type": "workflow_start"/)
+    assert.match(full, /"type": "workflow_resume"/)
+
+    const cont = buildOrchestratorContinuationPrompt(baseInput)
+    assert.match(cont, /## Available Workflows/)
+    assert.match(cont, /Quick Research \(id=wf-1\)/)
+    assert.match(cont, /\[unavailable: missing\/paused agents: builder, reviewer\]/)
+
+    const empty = buildOrchestratorPrompt({ ...baseInput, availableWorkflows: [] })
+    assert.match(empty, /## Available Workflows\n\(none\)/)
+
+    const omitted = buildOrchestratorPrompt({ ...baseInput, availableWorkflows: undefined })
+    assert.doesNotMatch(omitted, /^## Available Workflows$/m)
+  })
+
+  it('parseOrchestratorActions validates workflow_start and workflow_resume rules', () => {
+    const baseCtx = {
+      availableAgents: ['researcher', 'builder', 'reviewer'],
+      activeWorkerAgents: [],
+      availableWorkflows: [
+        { id: 'wf-bug', name: 'Bug Fix Pipeline', stepAgents: ['researcher', 'builder', 'reviewer'] },
+        { id: 'wf-ghost', name: 'Broken Pipeline', stepAgents: ['researcher', 'ghost', 'ghost'] },
+      ],
+    }
+
+    // Matches by name case-insensitively and preserves optional prompt
+    const byName = parseOrchestratorActions(
+      JSON.stringify({
+        actions: [
+          { type: 'update_task_memory', key: 'plan', content: 'Run bug fix' },
+          { type: 'reply_user', message: 'Starting Bug Fix Pipeline.' },
+          { type: 'workflow_start', workflow: 'bug fix pipeline', prompt: 'Reproduce the login crash' },
+        ],
+      }),
+      baseCtx,
+    )
+    assert.equal(byName.ok, true)
+    assert.deepEqual(byName.actions[2], {
+      type: 'workflow_start',
+      workflow: 'Bug Fix Pipeline',
+      prompt: 'Reproduce the login crash',
+    })
+
+    // Matches by exact id
+    const byId = parseOrchestratorActions(
+      JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'wf-bug' }] }),
+      baseCtx,
+    )
+    assert.equal(byId.ok, true)
+    assert.deepEqual(byId.actions, [{ type: 'workflow_start', workflow: 'Bug Fix Pipeline' }])
+
+    // Allowed after completed, cancelled, or failed workflow
+    for (const status of ['completed', 'cancelled', 'failed']) {
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Bug Fix Pipeline' }] }),
+          { ...baseCtx, workflowStatus: status },
+        ).ok,
+        true,
+        `expected workflow_start allowed when previous workflow is ${status}`,
+      )
+    }
+
+    // Allowed on idle attached workflow without or with matching workflow name/id
+    const idleCtx = {
+      ...baseCtx,
+      workflowStatus: 'idle',
+      workflowId: 'tw-1',
+      workflowName: 'Bug Fix Pipeline',
+    }
+    const startIdleOmit = parseOrchestratorActions(
+      JSON.stringify({ actions: [{ type: 'workflow_start', prompt: 'Go' }] }),
+      idleCtx,
+    )
+    assert.equal(startIdleOmit.ok, true)
+    assert.deepEqual(startIdleOmit.actions, [{ type: 'workflow_start', prompt: 'Go' }])
+
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'bug fix pipeline' }] }),
+        idleCtx,
+      ).ok,
+      true,
+    )
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'tw-1' }] }),
+        idleCtx,
+      ).ok,
+      true,
+    )
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Other Workflow' }] }),
+        idleCtx,
+      ).ok,
+      false,
+    )
+
+    // Rejects missing workflow when none attached
+    assert.equal(
+      parseOrchestratorActions(JSON.stringify({ actions: [{ type: 'workflow_start' }] }), baseCtx).ok,
+      false,
+    )
+
+    // Rejects unknown workflow
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Nonexistent' }] }),
+        baseCtx,
+      ).ok,
+      false,
+    )
+
+    // Rejects workflow with unavailable/paused step agent
+    const missingAgent = parseOrchestratorActions(
+      JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Broken Pipeline' }] }),
+      baseCtx,
+    )
+    assert.equal(missingAgent.ok, false)
+    assert.match(missingAgent.error, /ghost/)
+
+    // Rejects while workflow is active
+    for (const status of ['running', 'paused', 'waiting_approval', 'waiting_orchestrator']) {
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Bug Fix Pipeline' }] }),
+          { ...baseCtx, workflowStatus: status },
+        ).ok,
+        false,
+        `expected workflow_start blocked when status is ${status}`,
+      )
+    }
+
+    // Rejects combining workflow_start with delegate or another terminal action
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({
+          actions: [
+            { type: 'workflow_start', workflow: 'Bug Fix Pipeline' },
+            { type: 'delegate', agent: 'builder', prompt: 'dup' },
+          ],
+        }),
+        baseCtx,
+      ).ok,
+      false,
+    )
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({
+          actions: [
+            { type: 'workflow_start', workflow: 'Bug Fix Pipeline' },
+            { type: 'complete', summary: 'nope' },
+          ],
+        }),
+        baseCtx,
+      ).ok,
+      false,
+    )
+
+    // workflow_start may be combined with cancel
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({
+          actions: [
+            { type: 'cancel', agent: 'researcher', reason: 'switch to workflow' },
+            { type: 'workflow_start', workflow: 'Bug Fix Pipeline' },
+          ],
+        }),
+        { ...baseCtx, activeWorkerAgents: ['researcher'] },
+      ).ok,
+      true,
+    )
+
+    // workflow_resume only allowed when paused
+    assert.equal(
+      parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'workflow_resume' }] }),
+        { ...baseCtx, workflowStatus: 'paused' },
+      ).ok,
+      true,
+    )
+    for (const status of [null, 'idle', 'running', 'waiting_approval', 'waiting_orchestrator', 'completed']) {
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'workflow_resume' }] }),
+          { ...baseCtx, workflowStatus: status },
+        ).ok,
+        false,
+        `expected workflow_resume blocked when status is ${status}`,
+      )
+    }
+  })
 })

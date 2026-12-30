@@ -797,6 +797,7 @@ export function createEventBus(options: EventBusOptions) {
         }
 
         const projectAgents = db.listAgents(project.id)
+        const projectWorkflows = db.listWorkflows(project.id)
         const sessionMap = new Map(
           db.listTaskSessions(activeTask.id).map((s) => [s.agent_id, s.bob_session_id]),
         )
@@ -835,6 +836,7 @@ export function createEventBus(options: EventBusOptions) {
           project,
           task: activeTask,
           availableAgents,
+          availableWorkflows: projectWorkflows,
           activeWorkers,
           taskMemories,
           workflowContext,
@@ -866,6 +868,13 @@ export function createEventBus(options: EventBusOptions) {
         const validationCtx = {
           availableAgents: projectAgents.filter((a) => a.status !== 'paused').map((a) => a.name),
           activeWorkerAgents: activeWorkers.map((w) => w.agent),
+          availableWorkflows: projectWorkflows.map((w) => ({
+            id: w.id,
+            name: w.name,
+            stepAgents: w.steps.map((s) => s.agent),
+          })),
+          workflowId: wf?.id ?? null,
+          workflowName: wf?.name ?? null,
           workflowStatus: wf?.status ?? null,
           workflowStepCount: wf?.steps.length ?? 0,
           workflowStepAgents: wf?.steps.map((s) => s.agent) ?? [],
@@ -1360,6 +1369,47 @@ export function createEventBus(options: EventBusOptions) {
         completeTaskWorkflow(task.id, action.summary, { notifyOrchestrator: false })
       } else if (action.type === 'workflow_pause') {
         pauseTaskWorkflow(task.id, action.reason)
+      } else if (action.type === 'workflow_start') {
+        const existingWf = db.getTaskWorkflow(task.id)
+        if (existingWf && existingWf.status === 'idle') {
+          startTaskWorkflow(task.id, action.prompt)
+        } else if (
+          existingWf &&
+          (existingWf.status === 'running' ||
+            existingWf.status === 'paused' ||
+            existingWf.status === 'waiting_approval' ||
+            existingWf.status === 'waiting_orchestrator')
+        ) {
+          throw makeHttpError(`Task already has an active workflow (${existingWf.status})`, 409)
+        } else {
+          const template = action.workflow
+            ? (db.getWorkflow(action.workflow) ?? db.getWorkflowByName(projectId, action.workflow))
+            : null
+          if (!template || template.project_id !== projectId) {
+            throw makeHttpError(`Workflow "${action.workflow ?? ''}" not found in this project`, 404)
+          }
+          const taskWorkflow = db.createTaskWorkflow({
+            project_id: projectId,
+            task_id: task.id,
+            workflow_id: template.id,
+            name: template.name,
+            final_orchestrator_review: template.final_orchestrator_review,
+            max_loops: template.max_loops,
+            max_cost_usd: template.max_cost_usd,
+            steps: template.steps,
+          })
+          emitTaskWorkflow(taskWorkflow)
+          postSystemMessage(
+            projectId,
+            task.id,
+            `Orchestrator started workflow "${template.name}".`,
+            'agents',
+            runId,
+          )
+          startTaskWorkflow(task.id, action.prompt)
+        }
+      } else if (action.type === 'workflow_resume') {
+        resumeTaskWorkflow(task.id)
       }
     }
   }
@@ -1818,13 +1868,13 @@ export function createEventBus(options: EventBusOptions) {
               activeWf &&
               !activeWf.steps.some((s) => s.agent.toLowerCase() === 'builder'),
           )
-          const { worktreePath, branchName } = await createTaskWorktreeAsync(
+          const { worktreePath, branchName, setupError } = await createTaskWorktreeAsync(
             project.path,
             task.id,
             task.title,
             options.worktreeRoot,
             task.branch_name,
-            { prUrl: task.pr_url, readOnlyPr },
+            { prUrl: task.pr_url, readOnlyPr, setupCommand: project.worktree_setup_command },
           )
           if (worktreePath || branchName) {
             task =
@@ -1837,6 +1887,20 @@ export function createEventBus(options: EventBusOptions) {
               projectId: project.id,
               payload: enrichTask(task),
             })
+          }
+          if (setupError && db.getTask(task.id)) {
+            const setupErrMsg = db.createMessage({
+              project_id: project.id,
+              task_id: task.id,
+              author_type: 'system',
+              author_name: 'System',
+              body: `Worktree setup command failed: ${setupError}`,
+              channel: 'user',
+              event_type: null,
+              mentions: [],
+              hop_count: 0,
+            })
+            safeEmit({ type: 'message.created', projectId: project.id, payload: setupErrMsg })
           }
           // Re-check run/task state after awaiting worktree creation (git fetch/add may race with cancel/shutdown/done).
           const postWtRun = db.getRun(item.runId)

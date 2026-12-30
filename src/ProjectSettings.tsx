@@ -44,6 +44,7 @@ function formatResetSummary(deleted: ResetProjectDeletedCounts): string {
 const DEFAULT_GITHUB_QUEUE_LIMIT = 50;
 const MIN_GITHUB_QUEUE_LIMIT = 10;
 const MAX_GITHUB_QUEUE_LIMIT = 200;
+const MAX_WORKTREE_SETUP_COMMAND_LENGTH = 1000;
 
 export function ProjectSettings({
   project,
@@ -63,6 +64,9 @@ export function ProjectSettings({
   const [queueLimitInput, setQueueLimitInput] = useState(
     String(project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT),
   );
+  const [worktreeSetupCommand, setWorktreeSetupCommand] = useState(
+    project.worktree_setup_command ?? '',
+  );
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -79,6 +83,7 @@ export function ProjectSettings({
     setIssuesRepoMode(project.github_issues_repo ? 'custom' : 'same');
     setCustomIssuesRepo(project.github_issues_repo ?? '');
     setQueueLimitInput(String(project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT));
+    setWorktreeSetupCommand(project.worktree_setup_command ?? '');
     setValidationError(null);
     setSaved(false);
     setDangerAction(null);
@@ -91,6 +96,7 @@ export function ProjectSettings({
     project.description,
     project.github_issues_repo,
     project.github_queue_limit,
+    project.worktree_setup_command,
   ]);
 
   const dangerModalRef = useModalFocusTrap<HTMLDivElement>({
@@ -109,7 +115,8 @@ export function ProjectSettings({
     (issuesRepoMode === 'same'
       ? Boolean(project.github_issues_repo)
       : customIssuesRepo.trim() !== (project.github_issues_repo ?? '')) ||
-    queueLimitInput.trim() !== String(currentQueueLimit);
+    queueLimitInput.trim() !== String(currentQueueLimit) ||
+    worktreeSetupCommand.trim() !== (project.worktree_setup_command ?? '');
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -146,6 +153,14 @@ export function ProjectSettings({
       return;
     }
 
+    const trimmedWorktreeSetupCommand = worktreeSetupCommand.trim();
+    if (trimmedWorktreeSetupCommand.length > MAX_WORKTREE_SETUP_COMMAND_LENGTH) {
+      setValidationError(
+        `Worktree setup command must be ${MAX_WORKTREE_SETUP_COMMAND_LENGTH} characters or fewer.`,
+      );
+      return;
+    }
+
     const queueLimitChanged = parsedQueueLimit !== currentQueueLimit;
 
     setSaving(true);
@@ -155,10 +170,12 @@ export function ProjectSettings({
         description: description.trim(),
         github_issues_repo: nextIssuesRepo,
         github_queue_limit: parsedQueueLimit,
+        worktree_setup_command: trimmedWorktreeSetupCommand || null,
       });
       setCustomIssuesRepo(updated.github_issues_repo ?? '');
       setIssuesRepoMode(updated.github_issues_repo ? 'custom' : 'same');
       setQueueLimitInput(String(updated.github_queue_limit ?? parsedQueueLimit));
+      setWorktreeSetupCommand(updated.worktree_setup_command ?? '');
       setSaved(true);
       onProjectUpdated(updated);
       if (queueLimitChanged) {
@@ -270,6 +287,39 @@ export function ProjectSettings({
             readOnly
             disabled
           />
+        </div>
+      </section>
+
+      <section className="card settings-section">
+        <div className="settings-section-header">
+          <h2 className="settings-section-title">Worktree &amp; Environment</h2>
+          <p className="field-hint">
+            Configure environment initialization for new task git worktrees.
+          </p>
+        </div>
+
+        <div className="field">
+          <label className="field-label" htmlFor="settings-worktree-setup-command">
+            Worktree Setup Command
+          </label>
+          <input
+            id="settings-worktree-setup-command"
+            type="text"
+            className="input input-mono"
+            placeholder="uv sync"
+            value={worktreeSetupCommand}
+            onChange={(e) => {
+              setWorktreeSetupCommand(e.target.value);
+              setSaved(false);
+              setValidationError(null);
+            }}
+          />
+          <p className="field-hint">
+            Runs automatically in each new task&apos;s git worktree after Owlery fetches{' '}
+            <code>origin</code> and checks out the branch.{' '}
+            <code>OWLERY_PROJECT_PATH</code> and <code>OWLERY_WORKTREE_PATH</code> are available
+            in the environment. Leave blank to skip.
+          </p>
         </div>
       </section>
 

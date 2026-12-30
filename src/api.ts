@@ -5,6 +5,7 @@ export interface Project {
   description: string;
   github_issues_repo?: string | null;
   github_queue_limit?: number | null;
+  worktree_setup_command?: string | null;
   created_at: string;
 }
 
@@ -478,6 +479,7 @@ export interface CreateProjectInput {
   description?: string;
   github_issues_repo?: string | null;
   github_queue_limit?: number | null;
+  worktree_setup_command?: string | null;
 }
 
 export interface UpdateProjectInput {
@@ -485,6 +487,7 @@ export interface UpdateProjectInput {
   description?: string;
   github_issues_repo?: string | null;
   github_queue_limit?: number | null;
+  worktree_setup_command?: string | null;
 }
 
 export interface ResetProjectOptions {
@@ -602,6 +605,81 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     return undefined as T;
   }
   return JSON.parse(text) as T;
+}
+
+export interface NotificationListResponse {
+  notifications: AppNotification[];
+  unreadCount: number;
+}
+
+export type NotificationKind =
+  | 'pr_merged'
+  | 'pr_closed'
+  | 'pr_ci_failed'
+  | 'pr_changes_requested'
+  | 'pr_comment'
+  | 'approval_requested'
+  | 'run_completed'
+  | 'run_failed';
+
+export interface AppNotification {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  metadata_json: string | null;
+  dedupe_key: string | null;
+  read_at: string | null;
+  dismissed_at: string | null;
+  created_at: string;
+}
+
+export function fetchNotifications(opts?: {
+  projectId?: string;
+  unreadOnly?: boolean;
+  limit?: number;
+}): Promise<NotificationListResponse> {
+  const params = new URLSearchParams();
+  if (opts?.projectId) params.set('projectId', opts.projectId);
+  if (opts?.unreadOnly) params.set('unreadOnly', 'true');
+  if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  return apiFetch<NotificationListResponse>(
+    qs ? `/api/notifications?${qs}` : '/api/notifications'
+  );
+}
+
+export function markNotificationRead(id: string, read = true): Promise<AppNotification> {
+  return apiFetch<AppNotification>(`/api/notifications/${encodeURIComponent(id)}/read`, {
+    method: 'POST',
+    body: JSON.stringify({ read }),
+  });
+}
+
+export function markAllNotificationsRead(projectId?: string): Promise<{ updated: number }> {
+  return apiFetch<{ updated: number }>('/api/notifications/read-all', {
+    method: 'POST',
+    body: JSON.stringify(projectId ? { projectId } : {}),
+  });
+}
+
+export function dismissNotification(id: string): Promise<{ ok: boolean; id: string }> {
+  return apiFetch<{ ok: boolean; id: string }>(
+    `/api/notifications/${encodeURIComponent(id)}/dismiss`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
+}
+
+export function clearNotifications(projectId?: string): Promise<{ cleared: number }> {
+  return apiFetch<{ cleared: number }>('/api/notifications/clear', {
+    method: 'POST',
+    body: JSON.stringify(projectId ? { projectId } : {}),
+  });
 }
 
 export function getHealth(): Promise<Health> {

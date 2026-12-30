@@ -39,6 +39,7 @@ import {
   type Workflow,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { hasUnaddressedChangesRequested } from './prStatusUtils';
 import './project-board.css';
 
 interface ProjectBoardProps {
@@ -187,7 +188,7 @@ function latestCommentFromStatus(status: PrStatusSnapshot | null): PrCommentSumm
 }
 
 function workflowStepSummary(wf: TaskWorkflow | null | undefined): string | null {
-  if (!wf) return null;
+  if (!wf || wf.status === 'cancelled') return null;
   const total = wf.steps.length;
   if (total === 0) return wf.name;
   const idx = Math.min(Math.max(wf.current_step_index, 0), total - 1);
@@ -383,9 +384,9 @@ export function ProjectBoard({
       const prStatus = prStatusByTaskId[task.id] ?? null;
       const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
       const ciFailing = prStatus?.ciSummary === 'failing';
-      const changesRequested = prStatus?.reviewDecision?.toUpperCase() === 'CHANGES_REQUESTED';
+      const unaddressedChangesRequested = hasUnaddressedChangesRequested(task, prStatus);
 
-      if (pending > 0 || unaddressedCount > 0 || ciFailing || changesRequested) {
+      if (pending > 0 || unaddressedCount > 0 || ciFailing || unaddressedChangesRequested) {
         needsYou.push(task);
       } else {
         inProgress.push(task);

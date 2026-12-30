@@ -65,6 +65,7 @@ import {
   attachTaskWorkflow,
   browseFolders,
   cancelRun,
+  clearNotifications,
   completeTask,
   createAgent,
   createProject,
@@ -73,6 +74,8 @@ import {
   decideApproval,
   deleteProject,
   deleteTask,
+  dismissNotification,
+  fetchNotifications,
   getGitHubQueue,
   getHealth,
   getTaskGitStatus,
@@ -89,6 +92,8 @@ import {
   listTaskWorkflows,
   listTasks,
   listWorkflows,
+  markAllNotificationsRead,
+  markNotificationRead,
   markTaskPrCommentsSeen,
   pickFolder,
   postMessage,
@@ -101,6 +106,7 @@ import {
   updateTask,
   wakeAgent,
   type Agent,
+  type AppNotification,
   type Approval,
   type BrowseFolderEntry,
   type GitHubQueueSnapshot,
@@ -126,6 +132,7 @@ import { Board } from './Board';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
+import { NotificationCenter, type NotificationTargetTab } from './NotificationCenter';
 import { PrStatusBar } from './PrStatusBar';
 import { ProjectBoard } from './ProjectBoard';
 import { Runs, type RunsScope } from './Runs';
@@ -423,6 +430,9 @@ export function App() {
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(
     readInitialNotificationsEnabled
   );
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [showNotificationCenter, setShowNotificationCenter] = useState(false);
+  const [completingNotificationId, setCompletingNotificationId] = useState<string | null>(null);
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -550,6 +560,15 @@ export function App() {
       setSuggestedIdentity(res.suggested);
     } catch {
       // Non-blocking: profile load failures must not break app startup.
+    }
+  }, []);
+
+  const refreshNotifications = useCallback(async () => {
+    try {
+      const res = await fetchNotifications({ limit: 100 });
+      setNotifications(res.notifications);
+    } catch {
+      // Non-blocking: notification load failures must not break app startup.
     }
   }, []);
 
@@ -753,7 +772,8 @@ export function App() {
     void refreshHealth();
     void refreshProfile();
     void refreshProjects();
-  }, [refreshHealth, refreshProfile, refreshProjects]);
+    void refreshNotifications();
+  }, [refreshHealth, refreshProfile, refreshProjects, refreshNotifications]);
 
   // Hard isolation: immediately clear all project-scoped state whenever activeProjectId changes.
   useEffect(() => {
@@ -1098,6 +1118,7 @@ export function App() {
       lastSseResyncAtRef.current = now;
       void refreshHealth();
       void refreshProfile();
+      void refreshNotifications();
       const pid = activeProjectIdRef.current;
       if (!pid) {
         void refreshProjects();
@@ -1290,7 +1311,68 @@ export function App() {
           }
         }
 
+        if (type === 'notification.created' && ev.payload && typeof ev.payload === 'object') {
+          const incoming = ev.payload as AppNotification;
+          if (typeof incoming.id === 'string' && incoming.id) {
+            setNotifications((prev) => {
+              const filtered = prev.filter((n) => n.id !== incoming.id);
+              return [incoming, ...filtered]
+                .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0))
+                .slice(0, 200);
+            });
+            if (
+              incoming.kind === 'pr_merged' &&
+              notificationsEnabledRef.current &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted' &&
+              document.hidden
+            ) {
+              try {
+                const n = new Notification(`Owlery · ${incoming.title}`, {
+                  body: incoming.body,
+                });
+                n.onclick = () => {
+                  window.focus();
+                  if (incoming.project_id !== activeProjectIdRef.current) {
+                    setActiveProjectId(incoming.project_id);
+                  }
+                  if (incoming.task_id) {
+                    setActiveTaskId(incoming.task_id);
+                    setMainMode('task');
+                    setTaskTab('chat');
+                  }
+                  n.close();
+                };
+              } catch {
+                // Ignore notification failures in restricted contexts.
+              }
+            }
+          }
+          return;
+        }
+        if (type === 'notification.updated' && ev.payload && typeof ev.payload === 'object') {
+          const incoming = ev.payload as AppNotification;
+          if (typeof incoming.id === 'string' && incoming.id) {
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === incoming.id ? incoming : n))
+            );
+          }
+          return;
+        }
+        if (type === 'notification.dismissed' && ev.payload && typeof ev.payload === 'object') {
+          const p = ev.payload as { id?: unknown };
+          if (typeof p.id === 'string' && p.id) {
+            setNotifications((prev) => prev.filter((n) => n.id !== p.id));
+          }
+          return;
+        }
+        if (type === 'notification.bulk_updated') {
+          void refreshNotifications();
+          return;
+        }
+
         if (type === 'project.reset') {
+          void refreshNotifications();
           if (pid && ev.projectId === pid) {
             setActiveTaskId(null);
             setTaskMemories([]);
@@ -1638,6 +1720,7 @@ export function App() {
     refreshHealth,
     refreshMemories,
     refreshMessages,
+    refreshNotifications,
     refreshProfile,
     refreshProjects,
     refreshRuns,
@@ -2572,6 +2655,124 @@ export function App() {
     setQuickSwitcherIndex(0);
   }, [quickSwitcherQuery, showQuickSwitcher]);
 
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((n) => !n.read_at && !n.dismissed_at).length,
+    [notifications]
+  );
+
+  const tasksById = useMemo(() => {
+    const map: Record<string, Task> = {};
+    for (const t of tasks) {
+      map[t.id] = t;
+    }
+    return map;
+  }, [tasks]);
+
+  const handleMarkNotificationRead = useCallback(
+    async (id: string, read: boolean) => {
+      try {
+        const updated = await markNotificationRead(id, read);
+        setNotifications((prev) => prev.map((n) => (n.id === id ? updated : n)));
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(
+    async (projectId?: string) => {
+      try {
+        await markAllNotificationsRead(projectId);
+        const nowIso = new Date().toISOString();
+        setNotifications((prev) =>
+          prev.map((n) =>
+            !n.read_at && (!projectId || n.project_id === projectId)
+              ? { ...n, read_at: nowIso }
+              : n
+          )
+        );
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleDismissNotification = useCallback(
+    async (id: string) => {
+      try {
+        await dismissNotification(id);
+        setNotifications((prev) => prev.filter((n) => n.id !== id));
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleClearNotifications = useCallback(
+    async (projectId?: string) => {
+      try {
+        await clearNotifications(projectId);
+        setNotifications((prev) =>
+          projectId ? prev.filter((n) => n.project_id !== projectId) : []
+        );
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleOpenNotificationTask = useCallback(
+    (notif: AppNotification, tab: NotificationTargetTab) => {
+      if (!notif.read_at) {
+        void markNotificationRead(notif.id, true)
+          .then((updated) => {
+            setNotifications((prev) => prev.map((n) => (n.id === notif.id ? updated : n)));
+          })
+          .catch(() => {
+            // Non-blocking
+          });
+      }
+      if (notif.project_id !== activeProjectIdRef.current) {
+        setActiveProjectId(notif.project_id);
+      }
+      if (notif.task_id) {
+        setActiveTaskId(notif.task_id);
+        setMainMode('task');
+        setTaskTab(tab);
+      }
+      setShowNotificationCenter(false);
+    },
+    []
+  );
+
+  const handleCompleteFromNotification = useCallback(
+    async (notif: AppNotification) => {
+      if (!notif.task_id || completingNotificationId) return;
+      setCompletingNotificationId(notif.id);
+      try {
+        await completeTask(notif.task_id, { saveToMemory: true });
+        if (!notif.read_at) {
+          const updated = await markNotificationRead(notif.id, true);
+          setNotifications((prev) => prev.map((n) => (n.id === notif.id ? updated : n)));
+        }
+        if (notif.project_id === activeProjectIdRef.current) {
+          void refreshTasks(notif.project_id);
+          void refreshMemories(notif.project_id);
+          void refreshMessages(notif.project_id);
+        }
+      } catch (err) {
+        reportError(err);
+      } finally {
+        setCompletingNotificationId(null);
+      }
+    },
+    [completingNotificationId, refreshTasks, refreshMemories, refreshMessages, reportError]
+  );
+
   const openQuickSwitcher = useCallback(() => {
     setQuickSwitcherQuery('');
     setQuickSwitcherIndex(0);
@@ -2617,7 +2818,10 @@ export function App() {
       }
 
       if (e.key === 'Escape') {
-        if (showQuickSwitcher) {
+        if (showNotificationCenter) {
+          e.preventDefault();
+          setShowNotificationCenter(false);
+        } else if (showQuickSwitcher) {
           e.preventDefault();
           closeQuickSwitcher();
         } else if (showNewTaskModal && !creatingTask) {
@@ -2648,6 +2852,7 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    showNotificationCenter,
     showQuickSwitcher,
     showNewTaskModal,
     creatingTask,
@@ -3061,6 +3266,25 @@ export function App() {
             </div>
           </div>
           <div className="brand-header-actions">
+            <button
+              type="button"
+              className={`notif-bell-btn${unreadNotificationCount > 0 ? ' has-unread' : ''}`}
+              onClick={() => setShowNotificationCenter((prev) => !prev)}
+              title="Notifications"
+              aria-label={
+                unreadNotificationCount > 0
+                  ? `Notifications (${unreadNotificationCount} unread)`
+                  : 'Notifications'
+              }
+              aria-expanded={showNotificationCenter}
+            >
+              <Bell size={13} strokeWidth={ICON_STROKE} />
+              {unreadNotificationCount > 0 && (
+                <span className="notif-bell-badge" aria-hidden="true">
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               className="sidebar-quick-open-btn"
@@ -3501,6 +3725,25 @@ export function App() {
                   ? activeProject.name
                   : 'Owlery'}
           </span>
+          <button
+            type="button"
+            className={`notif-bell-btn${unreadNotificationCount > 0 ? ' has-unread' : ''}`}
+            onClick={() => setShowNotificationCenter((prev) => !prev)}
+            title="Notifications"
+            aria-label={
+              unreadNotificationCount > 0
+                ? `Notifications (${unreadNotificationCount} unread)`
+                : 'Notifications'
+            }
+            aria-expanded={showNotificationCenter}
+          >
+            <Bell size={13} strokeWidth={ICON_STROKE} />
+            {unreadNotificationCount > 0 && (
+              <span className="notif-bell-badge" aria-hidden="true">
+                {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+              </span>
+            )}
+          </button>
         </div>
         {error && (
           <div className="error-banner" role="alert">
@@ -5547,6 +5790,23 @@ export function App() {
           </div>
         </div>
       )}
+
+      <NotificationCenter
+        open={showNotificationCenter}
+        onClose={() => setShowNotificationCenter(false)}
+        notifications={notifications}
+        unreadCount={unreadNotificationCount}
+        projects={projects}
+        tasksById={tasksById}
+        activeProjectId={activeProjectId}
+        onOpenTask={handleOpenNotificationTask}
+        onCompleteTask={(notif) => void handleCompleteFromNotification(notif)}
+        onMarkRead={(id, read) => void handleMarkNotificationRead(id, read)}
+        onMarkAllRead={(projectId) => void handleMarkAllNotificationsRead(projectId)}
+        onDismiss={(id) => void handleDismissNotification(id)}
+        onClearAll={(projectId) => void handleClearNotifications(projectId)}
+        completingNotificationId={completingNotificationId}
+      />
 
       <ConfirmDialog
         open={pendingDeleteProject !== null}

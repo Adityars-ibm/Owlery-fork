@@ -2475,4 +2475,230 @@ describe('server/events.ts', () => {
       assert.equal(db.getTaskWorkflow(task.id).status, 'completed')
     })
   })
+
+  it('allows Orchestrator to attach and start a saved project workflow and complete it', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'wf-orch', path: '/tmp/wf-orch' })
+      db.createAgent({ project_id: p.id, name: 'researcher', role_prompt: 'Research' })
+      db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const template = db.createWorkflow({
+        project_id: p.id,
+        name: 'Quick Fix',
+        description: 'Investigate and fix',
+        final_orchestrator_review: false,
+        max_loops: 1,
+        steps: [
+          { agent: 'researcher', instruction: 'Find root cause', gate: 'auto' },
+          { agent: 'builder', instruction: 'Apply fix', gate: 'auto' },
+        ],
+      })
+      const task = db.createTask({ project_id: p.id, title: 'Fix timeout bug' })
+
+      const emitted = []
+      const orchPrompts = []
+      const workerPrompts = []
+      let orchTurn = 0
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: makeRunner({
+          run: async (input) => {
+            workerPrompts.push({ agent: input.agent.name, prompt: input.prompt })
+            return {
+              status: 'completed',
+              output: `## Report\n${input.agent.name} completed step.`,
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: `sess-${input.agent.name}`,
+            }
+          },
+          runOrchestrator: async (input) => {
+            orchTurn += 1
+            orchPrompts.push(input.prompt)
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [
+                    { type: 'reply_user', message: 'Starting Quick Fix workflow.' },
+                    { type: 'workflow_start', workflow: 'Quick Fix', prompt: 'Investigate timeout in client' },
+                  ],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-wf-start',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Quick Fix workflow finished cleanly.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.02,
+              sessionId: 'orch-wf-start',
+            }
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'Please run Quick Fix for the timeout bug' })
+      await bus.waitForIdle()
+
+      assert.match(orchPrompts[0], /## Available Workflows/)
+      assert.match(orchPrompts[0], /Quick Fix/)
+      assert.equal(workerPrompts.length, 2)
+      assert.equal(workerPrompts[0].agent, 'researcher')
+      assert.match(workerPrompts[0].prompt, /Investigate timeout in client/)
+      assert.equal(workerPrompts[1].agent, 'builder')
+
+      const wf = db.getTaskWorkflow(task.id)
+      assert.ok(wf)
+      assert.equal(wf.workflow_id, template.id)
+      assert.equal(wf.status, 'completed')
+      assert.ok(emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.workflow_id === template.id))
+      assert.equal(orchTurn, 2)
+    })
+  })
+
+  it('allows Orchestrator to start an idle workflow, resume a paused workflow, and start a new workflow after completion', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'wf-orch-life', path: '/tmp/wf-orch-life' })
+      db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const secondTemplate = db.createWorkflow({
+        project_id: p.id,
+        name: 'Follow-up Review',
+        description: 'Re-review after changes',
+        final_orchestrator_review: false,
+        max_loops: 1,
+        steps: [{ agent: 'reviewer', instruction: 'Verify updates', gate: 'auto' }],
+      })
+      const task = db.createTask({ project_id: p.id, title: 'Review flow' })
+
+      // Start with an attached idle workflow
+      const idleWf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Initial Review',
+        final_orchestrator_review: false,
+        max_loops: 1,
+        steps: [{ agent: 'reviewer', instruction: 'Initial pass', gate: 'auto' }],
+      })
+      assert.equal(idleWf.status, 'idle')
+
+      let orchTurn = 0
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: () => {},
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output: '## Report\nLooks good.',
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: 'sess-rev',
+          }),
+          runOrchestrator: async () => {
+            orchTurn += 1
+            if (orchTurn === 1) {
+              // Start attached idle workflow (omitting workflow field)
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_start', prompt: 'Begin initial review' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-life',
+              }
+            }
+            if (orchTurn === 2) {
+              // After Initial Review finishes, leave summary
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Initial done.' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.02,
+                sessionId: 'orch-life',
+              }
+            }
+            if (orchTurn === 3) {
+              // Start Follow-up Review after previous workflow completed
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_start', workflow: 'Follow-up Review' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.03,
+                sessionId: 'orch-life',
+              }
+            }
+            if (orchTurn === 4) {
+              // After Follow-up Review completes
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Follow-up done.' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.04,
+                sessionId: 'orch-life',
+              }
+            }
+            if (orchTurn === 5) {
+              // Resume a paused workflow
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_resume' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.05,
+                sessionId: 'orch-life',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Resumed and finished.' }] }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.06,
+              sessionId: 'orch-life',
+            }
+          },
+        }),
+      })
+
+      // 1. Start attached idle workflow
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'start the attached workflow' })
+      await bus.waitForIdle()
+      assert.equal(db.getTaskWorkflowById(idleWf.id).status, 'completed')
+
+      // 2. Start a second saved workflow after the first completed
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'run Follow-up Review' })
+      await bus.waitForIdle()
+      const followUp = db.getTaskWorkflow(task.id)
+      assert.equal(followUp.workflow_id, secondTemplate.id)
+      assert.equal(followUp.status, 'completed')
+
+      // 3. Create a paused workflow and resume it via Orchestrator
+      const pausedWf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Paused Review',
+        status: 'paused',
+        final_orchestrator_review: false,
+        max_loops: 1,
+        steps: [{ agent: 'reviewer', instruction: 'Finish review', gate: 'auto', status: 'pending', attempts: 0 }],
+      })
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'resume the paused workflow' })
+      await bus.waitForIdle()
+      assert.equal(db.getTaskWorkflowById(pausedWf.id).status, 'completed')
+      assert.equal(orchTurn, 6)
+    })
+  })
 })

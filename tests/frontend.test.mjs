@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
-import { decideApproval, getLinkedPrForIssue } from '../src/api.ts';
+import { createProject, decideApproval, getLinkedPrForIssue, updateProject } from '../src/api.ts';
 import {
   buildVscodeUrl,
   isSafeHttpUrl,
@@ -13,6 +13,7 @@ import {
   splitTableRow,
 } from '../src/markdownParser.ts';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/guardrailUtils.ts';
+import { hasUnaddressedChangesRequested } from '../src/prStatusUtils.ts';
 
 function extractDefaultWorkflowForPr(relPath) {
   const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -363,4 +364,151 @@ test('UI workflow contracts: linked PR auto-attach, explicit Inbox actions, batc
   assert.match(appSrc, /if \(activeTask\?\.worktree_path\)\s*\{\s*void loadGitStatus\(activeTask\.id\);/);
   assert.match(appSrc, /gitStatus\.unpushedCommits \?\? 0\) > 0/);
   assert.match(appSrc, /will be removed with the local worktree/);
+});
+
+test('hasUnaddressedChangesRequested: compares latest CHANGES_REQUESTED review against seen cutoff', () => {
+  const baseTask = {
+    created_at: '2026-12-30T04:00:00.000Z',
+    pr_comments_seen_at: '2026-12-30T05:00:00.000Z',
+  };
+  const makeStatus = (overrides = {}) => ({
+    reviewDecision: 'CHANGES_REQUESTED',
+    reviews: [],
+    ...overrides,
+  });
+
+  // Newer than pr_comments_seen_at -> true
+  assert.equal(
+    hasUnaddressedChangesRequested(
+      baseTask,
+      makeStatus({
+        reviews: [
+          {
+            id: 'r1',
+            author: 'alice',
+            state: 'CHANGES_REQUESTED',
+            body: 'Fix this',
+            submittedAt: '2026-12-30T06:00:00.000Z',
+          },
+        ],
+      })
+    ),
+    true
+  );
+
+  // Older than pr_comments_seen_at -> false
+  assert.equal(
+    hasUnaddressedChangesRequested(
+      baseTask,
+      makeStatus({
+        reviews: [
+          {
+            id: 'r1',
+            author: 'alice',
+            state: 'CHANGES_REQUESTED',
+            body: 'Old',
+            submittedAt: '2026-12-30T04:30:00.000Z',
+          },
+        ],
+      })
+    ),
+    false
+  );
+
+  // Equal to pr_comments_seen_at -> false
+  assert.equal(
+    hasUnaddressedChangesRequested(
+      baseTask,
+      makeStatus({
+        reviews: [
+          {
+            id: 'r1',
+            author: 'alice',
+            state: 'CHANGES_REQUESTED',
+            body: 'Exact cutoff',
+            submittedAt: '2026-12-30T05:00:00.000Z',
+          },
+        ],
+      })
+    ),
+    false
+  );
+
+  // No review timestamps: true if pr_comments_seen_at is null, false if set
+  assert.equal(
+    hasUnaddressedChangesRequested(
+      { created_at: '2026-12-30T04:00:00.000Z', pr_comments_seen_at: null },
+      makeStatus({ reviews: [] })
+    ),
+    true
+  );
+  assert.equal(hasUnaddressedChangesRequested(baseTask, makeStatus({ reviews: [] })), false);
+
+  // Non-CHANGES_REQUESTED reviewDecision or null prStatus -> false
+  assert.equal(
+    hasUnaddressedChangesRequested(baseTask, makeStatus({ reviewDecision: 'APPROVED' })),
+    false
+  );
+  assert.equal(
+    hasUnaddressedChangesRequested(baseTask, makeStatus({ reviewDecision: null })),
+    false
+  );
+  assert.equal(hasUnaddressedChangesRequested(baseTask, null), false);
+
+  // ProjectBoard hides cancelled workflows and uses hasUnaddressedChangesRequested
+  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  assert.match(boardSrc, /if \(!wf \|\| wf\.status === 'cancelled'\) return null;/);
+  assert.match(boardSrc, /hasUnaddressedChangesRequested\(task,\s*prStatus\)/);
+});
+
+test('api: createProject and updateProject forward worktree_setup_command', async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ id: 'proj-1', worktree_setup_command: null }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    await createProject({
+      name: 'Demo',
+      path: '/tmp/demo',
+      worktree_setup_command: 'uv sync',
+    });
+    assert.equal(calls[0].url, '/api/projects');
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      name: 'Demo',
+      path: '/tmp/demo',
+      worktree_setup_command: 'uv sync',
+    });
+
+    await updateProject('proj/1', { worktree_setup_command: null });
+    assert.equal(calls[1].url, '/api/projects/proj%2F1');
+    assert.deepEqual(JSON.parse(calls[1].init.body), { worktree_setup_command: null });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('ProjectSettings: Worktree & Environment section, validation, and payload wiring', () => {
+  const settingsSrc = readFileSync(new URL('../src/ProjectSettings.tsx', import.meta.url), 'utf8');
+  const generalIdx = settingsSrc.indexOf('>General</h2>');
+  const worktreeIdx = settingsSrc.indexOf('>Worktree &amp; Environment</h2>');
+  const githubIdx = settingsSrc.indexOf('>GitHub Issues Repository</h2>');
+  assert.ok(generalIdx >= 0 && worktreeIdx > generalIdx && githubIdx > worktreeIdx);
+
+  assert.match(settingsSrc, /id="settings-worktree-setup-command"/);
+  assert.match(settingsSrc, /className="input input-mono"/);
+  assert.match(settingsSrc, /placeholder="uv sync"/);
+  assert.match(settingsSrc, /OWLERY_PROJECT_PATH/);
+  assert.match(settingsSrc, /OWLERY_WORKTREE_PATH/);
+  assert.match(settingsSrc, /origin/);
+  assert.match(settingsSrc, /Leave blank to skip\./);
+  assert.match(settingsSrc, /MAX_WORKTREE_SETUP_COMMAND_LENGTH\s*=\s*1000/);
+  assert.match(settingsSrc, /trimmedWorktreeSetupCommand\.length > MAX_WORKTREE_SETUP_COMMAND_LENGTH/);
+  assert.match(settingsSrc, /worktree_setup_command:\s*trimmedWorktreeSetupCommand \|\| null/);
+  assert.match(settingsSrc, /worktreeSetupCommand\.trim\(\) !== \(project\.worktree_setup_command \?\? ''\)/);
+  assert.match(settingsSrc, /project\.worktree_setup_command,/);
 });

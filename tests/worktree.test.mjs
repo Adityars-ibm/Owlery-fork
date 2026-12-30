@@ -12,6 +12,7 @@ import {
   isGitRepo,
   removeTaskWorktree,
   removeTaskWorktreeAsync,
+  runWorktreeSetupCommandAsync,
   slugifyTaskTitle,
 } from '../server/worktree.ts'
 
@@ -545,6 +546,182 @@ describe('server/worktree.ts', () => {
       execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'commit c'], { cwd: cloneDir, stdio: 'ignore' })
       assert.equal(getWorktreeGitStatus(cloneDir).unpushedCommits, 1)
       assert.equal((await getWorktreeGitStatusAsync(cloneDir)).unpushedCommits, 1)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-fetches origin default branch before creating worktree (and respects fetchRemote: false)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-autofetch-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# v1\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'v1'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      const v1Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Clone local repo at v1 and explicitly set origin/HEAD -> origin/main
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['remote', 'set-head', 'origin', 'main'], { cwd: localDir, stdio: 'ignore' })
+
+      // Push v2 to bare remote from seed (local origin/main is still stale at v1)
+      fs.writeFileSync(path.join(seedDir, 'latest.txt'), 'v2\n')
+      execFileSync('git', ['add', 'latest.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'v2'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      const v2Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Confirm local origin/main is stale before createTaskWorktreeAsync
+      assert.equal(
+        execFileSync('git', ['-C', localDir, 'rev-parse', 'refs/remotes/origin/main'], { encoding: 'utf8' }).trim(),
+        v1Sha,
+      )
+
+      // fetchRemote: false stays on stale local origin/main
+      const noFetchWt = await createTaskWorktreeAsync(
+        localDir,
+        'nofetch1-1111',
+        'No Fetch',
+        wtRoot,
+        null,
+        { fetchRemote: false },
+      )
+      assert.ok(noFetchWt.worktreePath)
+      assert.equal(
+        execFileSync('git', ['-C', noFetchWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v1Sha,
+      )
+      await removeTaskWorktreeAsync(localDir, noFetchWt.worktreePath)
+
+      // Default auto-fetch (async) updates origin/main to v2 and bases new worktree on v2
+      const asyncWt = await createTaskWorktreeAsync(localDir, 'autofet1-2222', 'Auto Fetch Async', wtRoot)
+      assert.ok(asyncWt.worktreePath)
+      assert.equal(
+        execFileSync('git', ['-C', asyncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v2Sha,
+      )
+      assert.equal(fs.existsSync(path.join(asyncWt.worktreePath, 'latest.txt')), true)
+      await removeTaskWorktreeAsync(localDir, asyncWt.worktreePath)
+
+      // Push v3 and verify sync path + final baseRef fallback for nonexistent branch
+      fs.writeFileSync(path.join(seedDir, 'v3.txt'), 'v3\n')
+      execFileSync('git', ['add', 'v3.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'v3'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      const v3Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      const syncWt = createTaskWorktree(localDir, 'autofet2-3333', 'Auto Fetch Sync', wtRoot, 'brand-new/missing')
+      assert.ok(syncWt.worktreePath)
+      assert.equal(syncWt.branchName, 'brand-new/missing')
+      assert.equal(
+        execFileSync('git', ['-C', syncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v3Sha,
+      )
+      removeTaskWorktree(localDir, syncWt.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back gracefully when origin remote is broken or unreachable', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-broken-remote-'))
+    const repoDir = path.join(tmpDir, 'repo')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      initGitRepo(repoDir, true)
+      const localHead = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+      // Point origin at a nonexistent local path so git fetch fails immediately without network
+      execFileSync('git', ['-C', repoDir, 'remote', 'add', 'origin', path.join(tmpDir, 'missing-remote.git')], {
+        stdio: 'ignore',
+      })
+
+      const asyncWt = await createTaskWorktreeAsync(repoDir, 'broken01-aaaa', 'Offline Async', wtRoot)
+      assert.ok(asyncWt.worktreePath && fs.existsSync(asyncWt.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', asyncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        localHead,
+      )
+      await removeTaskWorktreeAsync(repoDir, asyncWt.worktreePath)
+
+      const syncWt = createTaskWorktree(repoDir, 'broken02-bbbb', 'Offline Sync', wtRoot)
+      assert.ok(syncWt.worktreePath && fs.existsSync(syncWt.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', syncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        localHead,
+      )
+      removeTaskWorktree(repoDir, syncWt.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('executes setupCommand in worktreePath with OWLERY env vars and handles failures non-fatally', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-setup-'))
+    const repoDir = path.join(tmpDir, 'repo')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      initGitRepo(repoDir, true)
+
+      // Empty/whitespace setupCommand is a no-op
+      assert.deepEqual(await runWorktreeSetupCommandAsync(repoDir, repoDir, '   '), {
+        ok: true,
+        error: null,
+      })
+
+      // Successful setupCommand runs in worktreePath with OWLERY_PROJECT_PATH and OWLERY_WORKTREE_PATH set
+      const script =
+        process.platform === 'win32'
+          ? 'echo %CD%^|%OWLERY_PROJECT_PATH%^|%OWLERY_WORKTREE_PATH%> setup.log'
+          : 'printf "%s|%s|%s" "$PWD" "$OWLERY_PROJECT_PATH" "$OWLERY_WORKTREE_PATH" > setup.log'
+      const okWt = await createTaskWorktreeAsync(repoDir, 'setupok1-1111', 'Setup Success', wtRoot, null, {
+        setupCommand: script,
+      })
+      assert.ok(okWt.worktreePath && fs.existsSync(okWt.worktreePath))
+      assert.equal(okWt.setupError, undefined)
+
+      const logContent = fs.readFileSync(path.join(okWt.worktreePath, 'setup.log'), 'utf8').trim()
+      const [actualCwd, actualProjectPath, actualWorktreePath] = logContent.split('|')
+      assert.equal(fs.realpathSync(actualCwd), fs.realpathSync(okWt.worktreePath))
+      assert.equal(actualProjectPath, repoDir)
+      assert.equal(actualWorktreePath, okWt.worktreePath)
+      await removeTaskWorktreeAsync(repoDir, okWt.worktreePath)
+
+      // Failing setupCommand is non-fatal: worktree is returned with setupError populated
+      const failCmd =
+        process.platform === 'win32'
+          ? 'echo boom 1>&2 && exit /b 1'
+          : 'echo "setup boom" >&2 && exit 1'
+      const failWt = await createTaskWorktreeAsync(repoDir, 'setupfl1-2222', 'Setup Fail', wtRoot, null, {
+        setupCommand: failCmd,
+      })
+      assert.ok(failWt.worktreePath && fs.existsSync(failWt.worktreePath))
+      assert.equal(typeof failWt.setupError, 'string')
+      assert.match(failWt.setupError, /setup boom|boom/)
+      await removeTaskWorktreeAsync(repoDir, failWt.worktreePath)
+
+      // Very long setup errors are capped to ~1000 characters
+      const longCmd =
+        process.platform === 'win32'
+          ? 'node -e "process.stderr.write(\'x\'.repeat(1500)); process.exit(1)"'
+          : 'node -e "process.stderr.write(\'x\'.repeat(1500)); process.exit(1)"'
+      const longRes = await runWorktreeSetupCommandAsync(repoDir, repoDir, longCmd)
+      assert.equal(longRes.ok, false)
+      assert.ok(longRes.error && longRes.error.length <= 1000)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

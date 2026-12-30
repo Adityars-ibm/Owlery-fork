@@ -1885,4 +1885,274 @@ describe('Owlery HTTP E2E flow', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('advances task.pr_comments_seen_at when approving or rejecting a github Changes requested approval', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-cr-seen-e2e-'))
+    const repoDir = path.join(dir, 'repo')
+    const dbPath = path.join(dir, 'cr-seen.sqlite')
+    fs.mkdirSync(repoDir, { recursive: true })
+
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+      spawnFn: () =>
+        makeFakeChild({
+          type: 'result',
+          status: 'completed',
+          last_message: 'ok',
+          stats: { session_costs: 0.01 },
+        }),
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const project = app.db.createProject({ name: 'CrSeen', path: repoDir })
+      const task1 = app.db.createTask({
+        project_id: project.id,
+        title: 'Task approve CR',
+        pr_url: 'https://github.com/acme/owlery/pull/447',
+      })
+      const task2 = app.db.createTask({
+        project_id: project.id,
+        title: 'Task reject CR',
+        pr_url: 'https://github.com/acme/owlery/pull/448',
+      })
+      const task3 = app.db.createTask({
+        project_id: project.id,
+        title: 'Task CI approval',
+        pr_url: 'https://github.com/acme/owlery/pull/449',
+      })
+      assert.equal(task1.pr_comments_seen_at, null)
+      assert.equal(task2.pr_comments_seen_at, null)
+      assert.equal(task3.pr_comments_seen_at, null)
+
+      const apApprove = app.db.createApproval({
+        project_id: project.id,
+        task_id: task1.id,
+        agent_name: 'github',
+        title: 'Changes requested on PR #447',
+        brief: 'Please fix lint.',
+      })
+      const apReject = app.db.createApproval({
+        project_id: project.id,
+        task_id: task2.id,
+        agent_name: 'github',
+        title: 'Changes requested on PR #448',
+        brief: 'Please fix types.',
+      })
+      const apCi = app.db.createApproval({
+        project_id: project.id,
+        task_id: task3.id,
+        agent_name: 'github',
+        title: 'CI failed on PR #449',
+        brief: 'Build failed.',
+      })
+
+      const res1 = await requestJson(baseUrl, 'POST', `/api/approvals/${apApprove.id}/decide`, {
+        decision: 'approved',
+      })
+      assert.equal(res1.status, 200)
+      const updated1 = app.db.getTask(task1.id)
+      assert.ok(updated1?.pr_comments_seen_at)
+      assert.ok(Number.isFinite(Date.parse(updated1.pr_comments_seen_at)))
+
+      const res2 = await requestJson(baseUrl, 'POST', `/api/approvals/${apReject.id}/decide`, {
+        decision: 'rejected',
+        note: 'Dismissed',
+      })
+      assert.equal(res2.status, 200)
+      const updated2 = app.db.getTask(task2.id)
+      assert.ok(updated2?.pr_comments_seen_at)
+      assert.ok(Number.isFinite(Date.parse(updated2.pr_comments_seen_at)))
+
+      const res3 = await requestJson(baseUrl, 'POST', `/api/approvals/${apCi.id}/decide`, {
+        decision: 'rejected',
+      })
+      assert.equal(res3.status, 200)
+      assert.equal(app.db.getTask(task3.id)?.pr_comments_seen_at, null)
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('POST /api/projects and PATCH /api/projects/:id persist and validate worktree_setup_command', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-setup-cmd-e2e-'))
+    const repoDir = path.join(dir, 'repo')
+    const dbPath = path.join(dir, 'setup-cmd.sqlite')
+    fs.mkdirSync(repoDir, { recursive: true })
+
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const defaultRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'DefaultProj',
+        path: repoDir,
+      })
+      assert.equal(defaultRes.status, 201)
+      assert.equal(defaultRes.json.worktree_setup_command, null)
+
+      const withSetupRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'SetupProj',
+        path: repoDir,
+        worktree_setup_command: '  uv sync  ',
+      })
+      assert.equal(withSetupRes.status, 201)
+      assert.equal(withSetupRes.json.worktree_setup_command, 'uv sync')
+      const projectId = withSetupRes.json.id
+
+      for (const bad of [123, true, ['uv'], 'a'.repeat(1001)]) {
+        const badCreate = await requestJson(baseUrl, 'POST', '/api/projects', {
+          name: 'BadProj',
+          path: repoDir,
+          worktree_setup_command: bad,
+        })
+        assert.equal(badCreate.status, 400)
+      }
+
+      const preserveRes = await requestJson(baseUrl, 'PATCH', `/api/projects/${projectId}`, {
+        description: 'Keep setup command',
+      })
+      assert.equal(preserveRes.status, 200)
+      assert.equal(preserveRes.json.worktree_setup_command, 'uv sync')
+
+      const updateRes = await requestJson(baseUrl, 'PATCH', `/api/projects/${projectId}`, {
+        worktree_setup_command: 'npm ci',
+      })
+      assert.equal(updateRes.status, 200)
+      assert.equal(updateRes.json.worktree_setup_command, 'npm ci')
+
+      for (const bad of [42, {}, 'b'.repeat(1001)]) {
+        const badPatch = await requestJson(baseUrl, 'PATCH', `/api/projects/${projectId}`, {
+          worktree_setup_command: bad,
+        })
+        assert.equal(badPatch.status, 400)
+      }
+
+      const clearRes = await requestJson(baseUrl, 'PATCH', `/api/projects/${projectId}`, {
+        worktree_setup_command: '   ',
+      })
+      assert.equal(clearRes.status, 200)
+      assert.equal(clearRes.json.worktree_setup_command, null)
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('serves notification REST API and auto-records notifications for approvals', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-e2e-notif-'))
+    const repoDir = path.join(dir, 'repo')
+    fs.mkdirSync(repoDir, { recursive: true })
+
+    const app = createApp({
+      dbPath: path.join(dir, 'owlery.sqlite'),
+      port: 0,
+      host: '127.0.0.1',
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const projRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'NotifE2E',
+        path: repoDir,
+      })
+      assert.equal(projRes.status, 201)
+      const projectId = projRes.json.id
+
+      const taskRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/tasks`, {
+        title: 'Ship PR #7',
+      })
+      assert.equal(taskRes.status, 201)
+      const taskId = taskRes.json.id
+
+      // Creating an approval automatically creates an approval_requested notification
+      const approvalRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/approvals`, {
+        task_id: taskId,
+        agent_name: 'reviewer',
+        title: 'Approve PR #7',
+        brief: 'Looks clean, ready to ship.',
+      })
+      assert.equal(approvalRes.status, 201)
+
+      const listRes = await requestJson(baseUrl, 'GET', `/api/notifications?projectId=${projectId}`)
+      assert.equal(listRes.status, 200)
+      assert.equal(listRes.json.unreadCount, 1)
+      assert.equal(listRes.json.notifications.length, 1)
+      const notifId = listRes.json.notifications[0].id
+      assert.equal(listRes.json.notifications[0].kind, 'approval_requested')
+
+      // Mark read & unread
+      const readRes = await requestJson(baseUrl, 'POST', `/api/notifications/${notifId}/read`, {
+        read: true,
+      })
+      assert.equal(readRes.status, 200)
+      assert.ok(readRes.json.read_at)
+
+      const unreadRes = await requestJson(baseUrl, 'POST', `/api/notifications/${notifId}/read`, {
+        read: false,
+      })
+      assert.equal(unreadRes.status, 200)
+      assert.equal(unreadRes.json.read_at, null)
+
+      // Mark all read
+      const readAllRes = await requestJson(baseUrl, 'POST', '/api/notifications/read-all', {
+        projectId,
+      })
+      assert.equal(readAllRes.status, 200)
+      assert.equal(readAllRes.json.updated, 1)
+
+      const afterReadAll = await requestJson(baseUrl, 'GET', `/api/notifications?projectId=${projectId}`)
+      assert.equal(afterReadAll.json.unreadCount, 0)
+
+      // Dismiss single notification
+      const dismissRes = await requestJson(baseUrl, 'POST', `/api/notifications/${notifId}/dismiss`, {})
+      assert.equal(dismissRes.status, 200)
+      assert.equal(dismissRes.json.ok, true)
+
+      const afterDismiss = await requestJson(baseUrl, 'GET', `/api/notifications?projectId=${projectId}`)
+      assert.equal(afterDismiss.json.notifications.length, 0)
+
+      // 404 on unknown notification
+      const missingRes = await requestJson(baseUrl, 'POST', '/api/notifications/nonexistent/read', {
+        read: true,
+      })
+      assert.equal(missingRes.status, 404)
+
+      // Create another approval and verify clear endpoint
+      await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/approvals`, {
+        task_id: taskId,
+        agent_name: 'reviewer',
+        title: 'Second check',
+        brief: 'Verify clear.',
+      })
+      const clearRes = await requestJson(baseUrl, 'POST', '/api/notifications/clear', {
+        projectId,
+      })
+      assert.equal(clearRes.status, 200)
+      assert.equal(clearRes.json.cleared, 1)
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

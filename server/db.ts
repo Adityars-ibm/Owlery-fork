@@ -38,6 +38,47 @@ export type OrchestratorNoticeKind =
   | 'workflow_completed'
   | 'approval_decided'
 
+export type NotificationKind =
+  | 'pr_merged'
+  | 'pr_closed'
+  | 'pr_ci_failed'
+  | 'pr_changes_requested'
+  | 'pr_comment'
+  | 'approval_requested'
+  | 'run_completed'
+  | 'run_failed'
+
+export interface Notification {
+  id: string
+  project_id: string
+  task_id: string | null
+  kind: NotificationKind
+  title: string
+  body: string
+  metadata_json: string | null
+  dedupe_key: string | null
+  read_at: string | null
+  dismissed_at: string | null
+  created_at: string
+}
+
+export interface CreateNotificationInput {
+  project_id: string
+  task_id?: string | null
+  kind: NotificationKind
+  title: string
+  body: string
+  metadata_json?: string | null
+  dedupe_key?: string | null
+}
+
+export interface ListNotificationsOptions {
+  projectId?: string
+  unreadOnly?: boolean
+  includeDismissed?: boolean
+  limit?: number
+}
+
 export interface WorkflowStepDef {
   agent: string
   instruction?: string
@@ -141,6 +182,7 @@ export interface Project {
   description: string
   github_issues_repo: string | null
   github_queue_limit: number | null
+  worktree_setup_command: string | null
   created_at: string
 }
 
@@ -215,6 +257,7 @@ export interface Task {
   worktree_path: string | null
   pr_url: string | null
   pr_comments_seen_at: string | null
+  pr_watcher_state_json: string | null
   source_url: string | null
   orchestrator_session_id: string | null
   orchestrator_cumulative_cost_usd: number
@@ -264,6 +307,7 @@ export interface CreateTaskInput {
   worktree_path?: string | null
   pr_url?: string | null
   pr_comments_seen_at?: string | null
+  pr_watcher_state_json?: string | null
   source_url?: string | null
   orchestrator_session_id?: string | null
   orchestrator_cumulative_cost_usd?: number
@@ -281,6 +325,7 @@ export interface UpdateTaskInput {
   worktree_path?: string | null
   pr_url?: string | null
   pr_comments_seen_at?: string | null
+  pr_watcher_state_json?: string | null
   source_url?: string | null
   orchestrator_session_id?: string | null
   orchestrator_cumulative_cost_usd?: number
@@ -336,6 +381,7 @@ export interface CreateProjectInput {
   description?: string
   github_issues_repo?: string | null
   github_queue_limit?: number | null
+  worktree_setup_command?: string | null
 }
 
 export interface UpdateProjectInput {
@@ -343,6 +389,7 @@ export interface UpdateProjectInput {
   description?: string
   github_issues_repo?: string | null
   github_queue_limit?: number | null
+  worktree_setup_command?: string | null
 }
 
 export interface ResetProjectOptions {
@@ -547,6 +594,24 @@ function normalizeGitHubQueueLimit(raw: number | null | undefined): number | nul
   return raw
 }
 
+export const WORKTREE_SETUP_COMMAND_MAX_LENGTH = 1000
+
+export function normalizeWorktreeSetupCommand(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'string') {
+    throw makeDbError('worktree_setup_command must be a string', 400)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.length > WORKTREE_SETUP_COMMAND_MAX_LENGTH) {
+    throw makeDbError(
+      `worktree_setup_command must be at most ${WORKTREE_SETUP_COMMAND_MAX_LENGTH} characters`,
+      400,
+    )
+  }
+  return trimmed
+}
+
 function toProject(row: Record<string, unknown>): Project {
   const rawIssuesRepo =
     typeof row.github_issues_repo === 'string' && row.github_issues_repo.trim()
@@ -560,6 +625,10 @@ function toProject(row: Record<string, unknown>): Project {
     rawQueueLimit !== null && Number.isInteger(rawQueueLimit)
       ? Math.min(GITHUB_QUEUE_LIMIT_MAX, Math.max(GITHUB_QUEUE_LIMIT_MIN, rawQueueLimit))
       : null
+  const worktree_setup_command =
+    typeof row.worktree_setup_command === 'string' && row.worktree_setup_command.trim()
+      ? row.worktree_setup_command.trim()
+      : null
   return {
     id: String(row.id),
     name: String(row.name),
@@ -567,6 +636,7 @@ function toProject(row: Record<string, unknown>): Project {
     description: String(row.description ?? ''),
     github_issues_repo: rawIssuesRepo,
     github_queue_limit,
+    worktree_setup_command,
     created_at: String(row.created_at),
   }
 }
@@ -712,6 +782,40 @@ const VALID_APPROVAL_KINDS = new Set<ApprovalKind>([
   'guardrail_budget',
   'guardrail_wakes',
 ])
+const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
+  'pr_merged',
+  'pr_closed',
+  'pr_ci_failed',
+  'pr_changes_requested',
+  'pr_comment',
+  'approval_requested',
+  'run_completed',
+  'run_failed',
+])
+
+function toNotification(row: Record<string, unknown>): Notification {
+  const rawKind = String(row.kind) as NotificationKind
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    task_id: row.task_id === null || row.task_id === undefined ? null : String(row.task_id),
+    kind: VALID_NOTIFICATION_KINDS.has(rawKind) ? rawKind : 'approval_requested',
+    title: String(row.title),
+    body: String(row.body),
+    metadata_json:
+      row.metadata_json === null || row.metadata_json === undefined
+        ? null
+        : String(row.metadata_json),
+    dedupe_key:
+      row.dedupe_key === null || row.dedupe_key === undefined ? null : String(row.dedupe_key),
+    read_at: row.read_at === null || row.read_at === undefined ? null : String(row.read_at),
+    dismissed_at:
+      row.dismissed_at === null || row.dismissed_at === undefined
+        ? null
+        : String(row.dismissed_at),
+    created_at: String(row.created_at),
+  }
+}
 const TASK_MEMORY_KEY_RE = /^[a-zA-Z0-9:._-]{1,128}$/
 
 function validateTaskMemoryKey(rawKey: string): string {
@@ -964,6 +1068,10 @@ function toTask(row: Record<string, unknown>): Task {
       row.pr_comments_seen_at === null || row.pr_comments_seen_at === undefined
         ? null
         : String(row.pr_comments_seen_at),
+    pr_watcher_state_json:
+      row.pr_watcher_state_json === null || row.pr_watcher_state_json === undefined
+        ? null
+        : String(row.pr_watcher_state_json),
     source_url:
       row.source_url === null || row.source_url === undefined ? null : String(row.source_url),
     orchestrator_session_id:
@@ -1113,6 +1221,7 @@ export function createDb(dbPath?: string) {
       description TEXT NOT NULL DEFAULT '',
       github_issues_repo TEXT,
       github_queue_limit INTEGER,
+      worktree_setup_command TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -1143,6 +1252,7 @@ export function createDb(dbPath?: string) {
       worktree_path TEXT,
       pr_url TEXT,
       pr_comments_seen_at TEXT,
+      pr_watcher_state_json TEXT,
       source_url TEXT,
       orchestrator_session_id TEXT,
       orchestrator_cumulative_cost_usd REAL NOT NULL DEFAULT 0,
@@ -1286,6 +1396,28 @@ export function createDb(dbPath?: string) {
       created_at TEXT NOT NULL,
       decided_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      metadata_json TEXT,
+      dedupe_key TEXT,
+      read_at TEXT,
+      dismissed_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notifications_project_created
+      ON notifications (project_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_unread
+      ON notifications (dismissed_at, read_at, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe
+      ON notifications (dedupe_key)
+      WHERE dedupe_key IS NOT NULL;
   `)
 
   const stmtCache = new Map<string, StatementSync>()
@@ -1336,6 +1468,9 @@ export function createDb(dbPath?: string) {
   if (!hasColumn('projects', 'github_queue_limit')) {
     sqlite.exec('ALTER TABLE projects ADD COLUMN github_queue_limit INTEGER;')
   }
+  if (!hasColumn('projects', 'worktree_setup_command')) {
+    sqlite.exec('ALTER TABLE projects ADD COLUMN worktree_setup_command TEXT;')
+  }
   if (!hasColumn('tasks', 'scope')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN scope TEXT NOT NULL DEFAULT '';")
   }
@@ -1344,6 +1479,9 @@ export function createDb(dbPath?: string) {
   }
   if (!hasColumn('tasks', 'pr_comments_seen_at')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN pr_comments_seen_at TEXT;')
+  }
+  if (!hasColumn('tasks', 'pr_watcher_state_json')) {
+    sqlite.exec('ALTER TABLE tasks ADD COLUMN pr_watcher_state_json TEXT;')
   }
   if (!hasColumn('tasks', 'orchestrator_session_id')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN orchestrator_session_id TEXT;')
@@ -1542,15 +1680,20 @@ export function createDb(dbPath?: string) {
       input.github_queue_limit !== undefined
         ? normalizeGitHubQueueLimit(input.github_queue_limit)
         : null
+    const worktree_setup_command =
+      input.worktree_setup_command !== undefined
+        ? normalizeWorktreeSetupCommand(input.worktree_setup_command)
+        : null
 
     runSql(
-      'INSERT INTO projects (id, name, path, description, github_issues_repo, github_queue_limit, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO projects (id, name, path, description, github_issues_repo, github_queue_limit, worktree_setup_command, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       id,
       name,
       projectPath,
       description,
       github_issues_repo,
       github_queue_limit,
+      worktree_setup_command,
       created_at,
     )
     return {
@@ -1560,6 +1703,7 @@ export function createDb(dbPath?: string) {
       description,
       github_issues_repo,
       github_queue_limit,
+      worktree_setup_command,
       created_at,
     }
   }
@@ -1584,12 +1728,18 @@ export function createDb(dbPath?: string) {
         ? normalizeGitHubQueueLimit(input.github_queue_limit)
         : existing.github_queue_limit
 
+    const worktree_setup_command =
+      input.worktree_setup_command !== undefined
+        ? normalizeWorktreeSetupCommand(input.worktree_setup_command)
+        : existing.worktree_setup_command
+
     runSql(
-      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ?, github_queue_limit = ? WHERE id = ?',
+      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ?, github_queue_limit = ?, worktree_setup_command = ? WHERE id = ?',
       name,
       description,
       github_issues_repo,
       github_queue_limit,
+      worktree_setup_command,
       id,
     )
     return getProject(id)
@@ -1629,6 +1779,7 @@ export function createDb(dbPath?: string) {
       const approvals = Number(
         runSql('DELETE FROM approvals WHERE project_id = ?', projectId).changes,
       )
+      runSql('DELETE FROM notifications WHERE project_id = ?', projectId)
       const runs = Number(
         runSql('DELETE FROM runs WHERE project_id = ?', projectId).changes,
       )
@@ -1991,6 +2142,7 @@ export function createDb(dbPath?: string) {
     const worktree_path = input.worktree_path ?? null
     const pr_url = input.pr_url ?? null
     const pr_comments_seen_at = input.pr_comments_seen_at ?? null
+    const pr_watcher_state_json = input.pr_watcher_state_json ?? null
     const source_url = input.source_url ?? null
     const orchestrator_session_id = input.orchestrator_session_id ?? null
     const orchestrator_cumulative_cost_usd =
@@ -2010,8 +2162,8 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO tasks
-        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, pr_comments_seen_at, source_url, orchestrator_session_id, orchestrator_cumulative_cost_usd, max_cost_usd, max_consecutive_wakes, consecutive_wakes, created_at, closed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, pr_comments_seen_at, pr_watcher_state_json, source_url, orchestrator_session_id, orchestrator_cumulative_cost_usd, max_cost_usd, max_consecutive_wakes, consecutive_wakes, created_at, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       title,
@@ -2022,6 +2174,7 @@ export function createDb(dbPath?: string) {
       worktree_path,
       pr_url,
       pr_comments_seen_at,
+      pr_watcher_state_json,
       source_url,
       orchestrator_session_id,
       orchestrator_cumulative_cost_usd,
@@ -2042,6 +2195,7 @@ export function createDb(dbPath?: string) {
       worktree_path,
       pr_url,
       pr_comments_seen_at,
+      pr_watcher_state_json,
       source_url,
       orchestrator_session_id,
       orchestrator_cumulative_cost_usd,
@@ -2072,6 +2226,10 @@ export function createDb(dbPath?: string) {
       input.pr_comments_seen_at !== undefined
         ? input.pr_comments_seen_at
         : existing.pr_comments_seen_at
+    const nextPrWatcherStateJson =
+      input.pr_watcher_state_json !== undefined
+        ? input.pr_watcher_state_json
+        : existing.pr_watcher_state_json
     const nextSourceUrl = input.source_url !== undefined ? input.source_url : existing.source_url
     const nextOrchestratorSessionId =
       input.orchestrator_session_id !== undefined
@@ -2106,7 +2264,7 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE tasks
-       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, pr_comments_seen_at = ?, source_url = ?,
+       SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, pr_comments_seen_at = ?, pr_watcher_state_json = ?, source_url = ?,
            orchestrator_session_id = ?, orchestrator_cumulative_cost_usd = ?, max_cost_usd = ?, max_consecutive_wakes = ?, consecutive_wakes = ?, closed_at = ?
        WHERE id = ?`,
       nextTitle,
@@ -2117,6 +2275,7 @@ export function createDb(dbPath?: string) {
       nextWorktreePath,
       nextPrUrl,
       nextPrCommentsSeenAt,
+      nextPrWatcherStateJson,
       nextSourceUrl,
       nextOrchestratorSessionId,
       nextOrchestratorCumulativeCostUsd,
@@ -2136,6 +2295,7 @@ export function createDb(dbPath?: string) {
       worktree_path: nextWorktreePath,
       pr_url: nextPrUrl,
       pr_comments_seen_at: nextPrCommentsSeenAt,
+      pr_watcher_state_json: nextPrWatcherStateJson,
       source_url: nextSourceUrl,
       orchestrator_session_id: nextOrchestratorSessionId,
       orchestrator_cumulative_cost_usd: nextOrchestratorCumulativeCostUsd,
@@ -2155,6 +2315,10 @@ export function createDb(dbPath?: string) {
       ...existing,
       pr_comments_seen_at: nextSeenAt,
     }
+  }
+
+  function updateTaskPrWatcherState(taskId: string, stateJson: string | null): void {
+    runSql('UPDATE tasks SET pr_watcher_state_json = ? WHERE id = ?', stateJson, taskId)
   }
 
   function deleteTask(id: string): boolean {
@@ -3429,6 +3593,168 @@ export function createDb(dbPath?: string) {
     return Number(row?.total ?? 0)
   }
 
+  function createNotification(input: CreateNotificationInput): Notification | null {
+    const title = input.title.trim()
+    const body = input.body.trim()
+    if (!title) throw makeDbError('Notification title is required', 400)
+    if (!VALID_NOTIFICATION_KINDS.has(input.kind)) {
+      throw makeDbError(`Invalid notification kind: ${input.kind}`, 400)
+    }
+
+    const dedupe_key =
+      typeof input.dedupe_key === 'string' && input.dedupe_key.trim()
+        ? input.dedupe_key.trim()
+        : null
+
+    if (dedupe_key) {
+      const existing = getRow('SELECT id FROM notifications WHERE dedupe_key = ? LIMIT 1', dedupe_key)
+      if (existing) return null
+    }
+
+    const id = crypto.randomUUID()
+    const created_at = new Date().toISOString()
+    const task_id = input.task_id ?? null
+    const metadata_json = input.metadata_json ?? null
+
+    runSql(
+      `INSERT OR IGNORE INTO notifications
+        (id, project_id, task_id, kind, title, body, metadata_json, dedupe_key, read_at, dismissed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      id,
+      input.project_id,
+      task_id,
+      input.kind,
+      title,
+      body,
+      metadata_json,
+      dedupe_key,
+      created_at,
+    )
+
+    const row = getRow('SELECT * FROM notifications WHERE id = ?', id)
+    return row ? toNotification(row) : null
+  }
+
+  function getNotification(id: string): Notification | null {
+    const row = getRow('SELECT * FROM notifications WHERE id = ?', id)
+    return row ? toNotification(row) : null
+  }
+
+  function listNotifications(opts: ListNotificationsOptions = {}): Notification[] {
+    const conditions: string[] = []
+    const params: SQLInputValue[] = []
+    if (!opts.includeDismissed) {
+      conditions.push('dismissed_at IS NULL')
+    }
+    if (opts.projectId) {
+      conditions.push('project_id = ?')
+      params.push(opts.projectId)
+    }
+    if (opts.unreadOnly) {
+      conditions.push('read_at IS NULL')
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+    const rawLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 100
+    const limit = Math.max(1, Math.min(200, Math.floor(rawLimit)))
+    params.push(limit)
+    const rows = allRows(
+      `SELECT * FROM notifications ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ...params,
+    )
+    return rows.map(toNotification)
+  }
+
+  function getUnreadNotificationCount(projectId?: string): number {
+    if (projectId) {
+      const row = getRow(
+        'SELECT COUNT(*) AS count FROM notifications WHERE dismissed_at IS NULL AND read_at IS NULL AND project_id = ?',
+        projectId,
+      )
+      return Number(row?.count ?? 0)
+    }
+    const row = getRow(
+      'SELECT COUNT(*) AS count FROM notifications WHERE dismissed_at IS NULL AND read_at IS NULL',
+    )
+    return Number(row?.count ?? 0)
+  }
+
+  function markNotificationRead(id: string, read = true): Notification | null {
+    const existing = getNotification(id)
+    if (!existing) return null
+    const read_at = read ? (existing.read_at ?? new Date().toISOString()) : null
+    runSql('UPDATE notifications SET read_at = ? WHERE id = ?', read_at, id)
+    return getNotification(id)
+  }
+
+  function markAllNotificationsRead(projectId?: string): number {
+    const now = new Date().toISOString()
+    if (projectId) {
+      const info = runSql(
+        'UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL AND project_id = ?',
+        now,
+        projectId,
+      )
+      return Number(info.changes)
+    }
+    const info = runSql(
+      'UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL',
+      now,
+    )
+    return Number(info.changes)
+  }
+
+  function markTaskNotificationsRead(taskId: string, kinds?: NotificationKind[]): number {
+    const now = new Date().toISOString()
+    if (kinds && kinds.length > 0) {
+      const placeholders = kinds.map(() => '?').join(', ')
+      const info = runSql(
+        `UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL AND task_id = ? AND kind IN (${placeholders})`,
+        now,
+        taskId,
+        ...kinds,
+      )
+      return Number(info.changes)
+    }
+    const info = runSql(
+      'UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL AND task_id = ?',
+      now,
+      taskId,
+    )
+    return Number(info.changes)
+  }
+
+  function dismissNotification(id: string): Notification | null {
+    const existing = getNotification(id)
+    if (!existing) return null
+    const now = new Date().toISOString()
+    runSql(
+      'UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE id = ?',
+      now,
+      now,
+      id,
+    )
+    return getNotification(id)
+  }
+
+  function clearNotifications(projectId?: string): number {
+    const now = new Date().toISOString()
+    if (projectId) {
+      const info = runSql(
+        'UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE dismissed_at IS NULL AND project_id = ?',
+        now,
+        now,
+        projectId,
+      )
+      return Number(info.changes)
+    }
+    const info = runSql(
+      'UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE dismissed_at IS NULL',
+      now,
+      now,
+    )
+    return Number(info.changes)
+  }
+
   function close(): void {
     stmtCache.clear()
     sqlite.close()
@@ -3462,6 +3788,7 @@ export function createDb(dbPath?: string) {
     createTask,
     updateTask,
     markTaskPrCommentsSeen,
+    updateTaskPrWatcherState,
     deleteTask,
     getTaskSession,
     listTaskSessions,
@@ -3519,6 +3846,15 @@ export function createDb(dbPath?: string) {
     deleteTaskWorkflow,
     deleteTaskWorkflowById,
     getTaskTotalCostUsd,
+    createNotification,
+    getNotification,
+    listNotifications,
+    getUnreadNotificationCount,
+    markNotificationRead,
+    markAllNotificationsRead,
+    markTaskNotificationsRead,
+    dismissNotification,
+    clearNotifications,
   }
 }
 
