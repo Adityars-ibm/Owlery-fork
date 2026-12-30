@@ -13,6 +13,7 @@ export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
 export type WorkflowStepGate = 'auto' | 'approval' | 'orchestrator'
 export type TaskWorkflowStatus =
   | 'idle'
+  | 'queued'
   | 'running'
   | 'paused'
   | 'waiting_approval'
@@ -287,6 +288,39 @@ export interface TaskMemory {
   source_type: TaskMemorySourceType
   source_name: string
   updated_at: string
+}
+
+export interface TaskArtifact {
+  id: string
+  task_id: string
+  project_id: string
+  artifact_id: string | null
+  title: string
+  description: string
+  media_type: string
+  content: string
+  is_base64: boolean
+  size_bytes: number
+  agent_name: string | null
+  run_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type TaskArtifactSummary = Omit<TaskArtifact, 'content'>
+
+export interface CreateTaskArtifactInput {
+  project_id: string
+  task_id: string
+  artifact_id?: string | null
+  title: string
+  description?: string
+  media_type?: string
+  content: string
+  is_base64?: boolean
+  size_bytes?: number
+  agent_name?: string | null
+  run_id?: string | null
 }
 
 export interface OrchestratorNotice {
@@ -756,6 +790,7 @@ function toRun(row: Record<string, unknown>): Run {
 const VALID_GATES = new Set<WorkflowStepGate>(['auto', 'approval', 'orchestrator'])
 const VALID_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
   'idle',
+  'queued',
   'running',
   'paused',
   'waiting_approval',
@@ -794,6 +829,40 @@ export const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
   'run_completed',
   'run_failed',
 ])
+
+function toTaskArtifactSummary(row: Record<string, unknown>): TaskArtifactSummary {
+  return {
+    id: String(row.id),
+    task_id: String(row.task_id),
+    project_id: String(row.project_id),
+    artifact_id:
+      row.artifact_id === null || row.artifact_id === undefined
+        ? null
+        : String(row.artifact_id),
+    title: String(row.title),
+    description: String(row.description ?? ''),
+    media_type: String(row.media_type ?? 'text/html'),
+    is_base64: Boolean(row.is_base64),
+    size_bytes: Number(row.size_bytes ?? 0),
+    agent_name:
+      row.agent_name === null || row.agent_name === undefined
+        ? null
+        : String(row.agent_name),
+    run_id:
+      row.run_id === null || row.run_id === undefined
+        ? null
+        : String(row.run_id),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  }
+}
+
+function toTaskArtifact(row: Record<string, unknown>): TaskArtifact {
+  return {
+    ...toTaskArtifactSummary(row),
+    content: String(row.content ?? ''),
+  }
+}
 
 function toNotification(row: Record<string, unknown>): Notification {
   const rawKind = String(row.kind) as NotificationKind
@@ -1326,6 +1395,23 @@ export function createDb(dbPath?: string) {
       UNIQUE(task_id, key)
     );
 
+    CREATE TABLE IF NOT EXISTS task_artifacts (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      artifact_id TEXT,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      media_type TEXT NOT NULL DEFAULT 'text/html',
+      content TEXT NOT NULL,
+      is_base64 INTEGER NOT NULL DEFAULT 0,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      agent_name TEXT,
+      run_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS orchestrator_notices (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1657,6 +1743,8 @@ export function createDb(dbPath?: string) {
       ON memories (project_id, agent_id, key);
     CREATE INDEX IF NOT EXISTS idx_task_memories_task_updated
       ON task_memories (task_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_task_artifacts_task_created
+      ON task_artifacts (task_id, created_at DESC);
   `)
 
   const runSql = (sql: string, ...params: SQLInputValue[]) => {
@@ -1783,6 +1871,7 @@ export function createDb(dbPath?: string) {
       const taskMemories = Number(
         runSql('DELETE FROM task_memories WHERE project_id = ?', projectId).changes,
       )
+      runSql('DELETE FROM task_artifacts WHERE project_id = ?', projectId)
       const orchestratorNotices = Number(
         runSql('DELETE FROM orchestrator_notices WHERE project_id = ?', projectId).changes,
       )
@@ -2541,6 +2630,107 @@ export function createDb(dbPath?: string) {
       'DELETE FROM task_memories WHERE task_id = ? AND key = ?',
       taskId,
       key.trim(),
+    )
+    return Number(info.changes) > 0
+  }
+
+  // Task Artifacts (task-scoped rendered artifacts)
+  function listTaskArtifacts(taskId: string): TaskArtifactSummary[] {
+    return allRows(
+      `SELECT id, task_id, project_id, artifact_id, title, description, media_type, is_base64, size_bytes, agent_name, run_id, created_at, updated_at
+       FROM task_artifacts
+       WHERE task_id = ?
+       ORDER BY created_at DESC, rowid DESC`,
+      taskId,
+    ).map(toTaskArtifactSummary)
+  }
+
+  function getTaskArtifact(taskId: string, id: string): TaskArtifact | null {
+    const row = getRow(
+      'SELECT * FROM task_artifacts WHERE task_id = ? AND id = ?',
+      taskId,
+      id,
+    )
+    return row ? toTaskArtifact(row) : null
+  }
+
+  function createTaskArtifact(input: CreateTaskArtifactInput): TaskArtifactSummary {
+    const title = typeof input.title === 'string' ? input.title.trim() : ''
+    if (!title) {
+      throw makeDbError('Artifact title is required', 400)
+    }
+    if (typeof input.content !== 'string') {
+      throw makeDbError('Artifact content must be a string', 400)
+    }
+    const description = typeof input.description === 'string' ? input.description : ''
+    const media_type =
+      typeof input.media_type === 'string' && input.media_type.trim()
+        ? input.media_type.trim()
+        : 'text/html'
+    const artifact_id =
+      typeof input.artifact_id === 'string' && input.artifact_id.trim()
+        ? input.artifact_id.trim()
+        : null
+    const agent_name =
+      typeof input.agent_name === 'string' && input.agent_name.trim()
+        ? input.agent_name.trim()
+        : null
+    const run_id =
+      typeof input.run_id === 'string' && input.run_id.trim()
+        ? input.run_id.trim()
+        : null
+    const is_base64 = Boolean(input.is_base64)
+    const size_bytes =
+      typeof input.size_bytes === 'number' && Number.isFinite(input.size_bytes) && input.size_bytes >= 0
+        ? Math.floor(input.size_bytes)
+        : is_base64
+          ? Buffer.from(input.content, 'base64').byteLength
+          : Buffer.byteLength(input.content, 'utf8')
+    const id = crypto.randomUUID()
+    const now = new Date().toISOString()
+
+    runSql(
+      `INSERT INTO task_artifacts
+        (id, project_id, task_id, artifact_id, title, description, media_type, content, is_base64, size_bytes, agent_name, run_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.project_id,
+      input.task_id,
+      artifact_id,
+      title,
+      description,
+      media_type,
+      input.content,
+      is_base64 ? 1 : 0,
+      size_bytes,
+      agent_name,
+      run_id,
+      now,
+      now,
+    )
+
+    return {
+      id,
+      task_id: input.task_id,
+      project_id: input.project_id,
+      artifact_id,
+      title,
+      description,
+      media_type,
+      is_base64,
+      size_bytes,
+      agent_name,
+      run_id,
+      created_at: now,
+      updated_at: now,
+    }
+  }
+
+  function deleteTaskArtifact(taskId: string, id: string): boolean {
+    const info = runSql(
+      'DELETE FROM task_artifacts WHERE task_id = ? AND id = ?',
+      taskId,
+      id,
     )
     return Number(info.changes) > 0
   }
@@ -3423,9 +3613,26 @@ export function createDb(dbPath?: string) {
     const row = getRow(
       `SELECT * FROM task_workflows
        WHERE task_id = ?
-       ORDER BY CASE WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0 ELSE 1 END,
+       ORDER BY CASE
+                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0
+                  WHEN status = 'queued' THEN 1
+                  ELSE 2
+                END,
+                CASE WHEN status = 'queued' THEN created_at END ASC,
+                CASE WHEN status = 'queued' THEN rowid END ASC,
                 created_at DESC,
                 rowid DESC
+       LIMIT 1`,
+      taskId,
+    )
+    return row ? toTaskWorkflow(row) : null
+  }
+
+  function getNextQueuedTaskWorkflow(taskId: string): TaskWorkflow | null {
+    const row = getRow(
+      `SELECT * FROM task_workflows
+       WHERE task_id = ? AND status = 'queued'
+       ORDER BY created_at ASC, rowid ASC
        LIMIT 1`,
       taskId,
     )
@@ -3449,7 +3656,13 @@ export function createDb(dbPath?: string) {
     return allRows(
       `SELECT * FROM task_workflows
        WHERE project_id = ?
-       ORDER BY CASE WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0 ELSE 1 END,
+       ORDER BY CASE
+                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0
+                  WHEN status = 'queued' THEN 1
+                  ELSE 2
+                END,
+                CASE WHEN status = 'queued' THEN created_at END ASC,
+                CASE WHEN status = 'queued' THEN rowid END ASC,
                 created_at DESC,
                 rowid DESC`,
       projectId,
@@ -3464,21 +3677,23 @@ export function createDb(dbPath?: string) {
   function createTaskWorkflow(input: CreateTaskWorkflowInput): TaskWorkflow {
     const name = input.name.trim()
     if (!name) throw makeDbError('Workflow name is required', 400)
-    const existingActive = getRow(
-      `SELECT id FROM task_workflows
-       WHERE task_id = ? AND status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator')
-       LIMIT 1`,
-      input.task_id,
-    )
-    if (existingActive) {
-      throw makeDbError('Task already has an active workflow', 409)
+    const status: TaskWorkflowStatus =
+      input.status && VALID_WORKFLOW_STATUSES.has(input.status) ? input.status : 'idle'
+    if (status !== 'queued') {
+      const existingActive = getRow(
+        `SELECT id FROM task_workflows
+         WHERE task_id = ? AND status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator')
+         LIMIT 1`,
+        input.task_id,
+      )
+      if (existingActive) {
+        throw makeDbError('Task already has an active workflow', 409)
+      }
     }
     const final_orchestrator_review = Boolean(input.final_orchestrator_review)
     const max_loops = validateMaxLoops(input.max_loops)
     const max_cost_usd = validateMaxCostUsd(input.max_cost_usd)
     const steps = normalizeTaskWorkflowSteps(input.steps)
-    const status: TaskWorkflowStatus =
-      input.status && VALID_WORKFLOW_STATUSES.has(input.status) ? input.status : 'idle'
     const current_step_index =
       typeof input.current_step_index === 'number' && Number.isInteger(input.current_step_index)
         ? Math.max(0, input.current_step_index)
@@ -3833,6 +4048,10 @@ export function createDb(dbPath?: string) {
     getTaskMemoryByKey,
     upsertTaskMemory,
     deleteTaskMemory,
+    listTaskArtifacts,
+    getTaskArtifact,
+    createTaskArtifact,
+    deleteTaskArtifact,
     enqueueOrchestratorNotice,
     listUnconsumedOrchestratorNotices,
     markOrchestratorNoticesConsumed,
@@ -3869,6 +4088,7 @@ export function createDb(dbPath?: string) {
     updateWorkflow,
     deleteWorkflow,
     getTaskWorkflow,
+    getNextQueuedTaskWorkflow,
     listWaitingOrchestratorWorkflows,
     listTaskWorkflows,
     listProjectTaskWorkflows,

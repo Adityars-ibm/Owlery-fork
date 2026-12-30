@@ -1,11 +1,11 @@
 /* Compact Task Room header & expandable Details drawer */
 
 .task-room-header {
-  padding: 10px var(--page-gutter) 0;
+  padding: var(--space-3) var(--page-gutter) 0;
 }
 
 .task-room-header .tabs-bar {
-  margin-top: 6px;
+  margin-top: var(--space-2);
 }
 
 /* Row 1: Title + Details toggle + actions */
@@ -21,16 +21,16 @@
 .task-header-details-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
+  gap: var(--space-1);
+  height: var(--control-h-xs);
+  padding: 0 var(--space-2);
   border-radius: var(--radius-full);
   border: 1px solid var(--border);
   background: var(--bg-surface-elevated);
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -43,7 +43,7 @@
 
 .task-header-details-btn:hover {
   border-color: var(--border-hover);
-  background: var(--bg-hover);
+  background: var(--bg-control-hover);
   color: var(--text-primary);
 }
 
@@ -72,14 +72,14 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-  min-height: 24px;
+  gap: var(--space-1-5);
+  margin-top: var(--space-1-5);
+  min-height: var(--control-h-xs);
 }
 
 .task-header-summary-row .badge-status {
-  height: 22px;
-  padding: 0 8px;
+  height: var(--pill-h-md);
+  padding: 0 var(--space-2);
   font-size: var(--text-xs);
 }
 
@@ -187,9 +187,9 @@
 .task-header-drawer {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 10px 12px;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-2-5) var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface-elevated);
@@ -227,8 +227,11 @@
 }
 
 .task-header-drawer .wf-stepper {
-  background: var(--bg-surface);
-  border-color: var(--border);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
 }
 
 @media (max-width: 720px) {
@@ -237,6 +240,6 @@
   }
 
   .task-header-drawer {
-    padding: 8px 10px;
+    padding: var(--space-2) var(--space-2-5);
   }
 }

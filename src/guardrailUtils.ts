@@ -20,10 +20,10 @@ export function getBudgetGuardrailStats(
     typeof liveLimit === 'number' && Number.isFinite(liveLimit) ? liveLimit : NaN;
   let requestedAmount: number | null = null;
 
-  // Match "($15.00 requested / $5.00 left)" for parallel delegation guardrails
+  // Match "($15.00 requested / $5.00 left)" or "(15.00 requested / 5.00 left)" for parallel delegation guardrails
   const reqLeftMatch =
-    /\$([0-9]+(?:\.[0-9]+)?)\s*requested\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)\s*left/i.exec(title) ??
-    /require[^$]*\$([0-9]+(?:\.[0-9]+)?)[^$]*remaining[^$]*\$([0-9]+(?:\.[0-9]+)?)/i.exec(brief);
+    /\$?([0-9]+(?:\.[0-9]+)?)\s*(?:Bobcoins\s*)?requested\s*\/\s*\$?([0-9]+(?:\.[0-9]+)?)\s*(?:Bobcoins\s*)?left/i.exec(title) ??
+    /require\s+\*\*\$?([0-9]+(?:\.[0-9]+)?)(?:\s*Bobcoins)?\*\*[\s\S]*?remaining\s+budget\s+\*\*\$?([0-9]+(?:\.[0-9]+)?)(?:\s*Bobcoins)?\*\*/i.exec(brief);
 
   if (reqLeftMatch) {
     const requested = Number.parseFloat(reqLeftMatch[1]);
@@ -35,8 +35,8 @@ export function getBudgetGuardrailStats(
       currentSpend = Math.max(0, currentLimit - left);
     }
   } else {
-    // Match "($12.34 / $10.00)" in title
-    const pairMatch = /\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)/.exec(title);
+    // Match "($12.34 / $10.00)" or "(12.34 / 10.00 Bobcoins)" in title
+    const pairMatch = /\(\$?([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$?([0-9]+(?:\.[0-9]+)?)(?:\s*Bobcoins)?\)/i.exec(title);
     if (pairMatch) {
       const a = Number.parseFloat(pairMatch[1]);
       const b = Number.parseFloat(pairMatch[2]);
@@ -49,13 +49,13 @@ export function getBudgetGuardrailStats(
     }
   }
 
-  // Fallback: match brief text like "spend (**$12.34**)" and "ceiling of **$10.00**"
+  // Fallback: match brief text like "spend (**12.34 Bobcoins**)" / "spend (**$12.34**)" and "ceiling of **10.00 Bobcoins**" / "ceiling of **$10.00**"
   if (Number.isNaN(currentSpend)) {
-    const spendMatch = /spend[^$]*\$([0-9]+(?:\.[0-9]+)?)/i.exec(brief);
+    const spendMatch = /spend\s*\(\*\*\$?([0-9]+(?:\.[0-9]+)?)(?:\s*Bobcoins)?\*\*\)/i.exec(brief);
     if (spendMatch) currentSpend = Number.parseFloat(spendMatch[1]);
   }
   if (Number.isNaN(currentLimit)) {
-    const limitMatch = /ceiling[^$]*\$([0-9]+(?:\.[0-9]+)?)/i.exec(brief);
+    const limitMatch = /ceiling\s+of\s+\*\*\$?([0-9]+(?:\.[0-9]+)?)(?:\s*Bobcoins)?\*\*/i.exec(brief);
     if (limitMatch) currentLimit = Number.parseFloat(limitMatch[1]);
   }
 
@@ -88,7 +88,7 @@ export function validateBudgetCeiling(
     return {
       valid: false,
       parsed: undefined,
-      error: `Enter a ceiling above current spend ($${currentSpend.toFixed(2)}).`,
+      error: `Enter a ceiling above current spend (${currentSpend.toFixed(2)} Bobcoins).`,
     };
   }
   const parsed = Number(trimmed);
@@ -96,7 +96,7 @@ export function validateBudgetCeiling(
     return {
       valid: false,
       parsed: undefined,
-      error: `New ceiling must be greater than current spend ($${currentSpend.toFixed(2)}).`,
+      error: `New ceiling must be greater than current spend (${currentSpend.toFixed(2)} Bobcoins).`,
     };
   }
   return { valid: true, parsed, error: null };

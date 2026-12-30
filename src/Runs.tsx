@@ -12,7 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { cancelRun, getRun, type Agent, type Run, type RunStatus, type Task } from './api';
-import { ICON_SIZE, ICON_STROKE } from './icons';
+import { BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
 
 export type RunsScope = 'task' | 'all';
 
@@ -300,16 +300,18 @@ export function Runs({
             const isLoadingDetails = loadingDetailIds.has(run.id);
             const detailError = detailErrorById[run.id];
 
-            const isOrchestrator = run.actor_type === 'orchestrator' || !run.agent_id;
+            const isOrchestrator = run.actor_type === 'orchestrator' || (!run.actor_type && !run.agent_id);
             const agent = run.agent_id ? agentMap.get(run.agent_id) : undefined;
             const actorLabel = isOrchestrator
               ? run.actor_name || 'orchestrator'
-              : agent?.name ?? run.agent_id?.slice(0, 8) ?? 'agent';
+              : agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
             const isActive = run.status === 'queued' || run.status === 'running';
             const canCancel = isActive;
             const canRetry =
               Boolean(onRetryRun) &&
-              (run.status === 'failed' || (!isOrchestrator && run.status === 'cancelled'));
+              (isOrchestrator
+                ? run.status === 'failed'
+                : Boolean(run.agent_id) && (run.status === 'failed' || run.status === 'cancelled'));
             const isCancelling = cancellingId === run.id;
             const isRetrying = retryingId === run.id;
             const linkedTask = run.task_id ? taskMap.get(run.task_id) : undefined;
@@ -369,8 +371,9 @@ export function Runs({
                     </span>
 
                     <div className="run-stats">
-                      <span className="run-stat" title="Estimated cost">
-                        ${run.cost_usd.toFixed(4)}
+                      <span className="run-stat" title="Estimated cost (Bobcoins)">
+                        <BobcoinIcon size={ICON_SIZE.xs} />
+                        {run.cost_usd.toFixed(4)}
                       </span>
                       <span className="run-stat" title="Duration">
                         <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
@@ -380,7 +383,9 @@ export function Runs({
                           formatDuration(run.started_at, run.finished_at, Date.now())
                         )}
                       </span>
-                      <span title="Started at">{formatTime(run.started_at)}</span>
+                      <span className="run-stat" title="Started at">
+                        {formatTime(run.started_at)}
+                      </span>
                     </div>
                   </button>
 
@@ -411,9 +416,9 @@ export function Runs({
                         disabled={isRetrying}
                       >
                         {isRetrying ? (
-                          <Loader2 size={11} className="spin" />
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                         ) : (
-                          <RotateCcw size={11} />
+                          <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         )}
                         Retry
                       </button>
@@ -433,7 +438,11 @@ export function Runs({
                       )}
                       {run.max_cost_override_usd !== null &&
                         run.max_cost_override_usd !== undefined && (
-                          <span>max_cost override: ${run.max_cost_override_usd.toFixed(2)}</span>
+                          <span className="bobcoin-amount">
+                            max_cost override:{' '}
+                            <BobcoinIcon size={ICON_SIZE.xs} />
+                            {run.max_cost_override_usd.toFixed(2)}
+                          </span>
                         )}
                     </div>
 
@@ -450,7 +459,7 @@ export function Runs({
                           className="btn btn-sm"
                           onClick={() => void fetchRunDetails(run.id)}
                         >
-                          <RotateCcw size={11} />
+                          <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                           Retry
                         </button>
                       </div>

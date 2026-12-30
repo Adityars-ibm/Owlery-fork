@@ -1,6 +1,7 @@
 import './markdown.css';
 import { Check, Copy, ExternalLink, FileCode2 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ICON_SIZE, ICON_STROKE } from './icons';
 import {
   buildVscodeUrl,
   classifyBlockquoteCallout,
@@ -93,7 +94,11 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           title={copied ? 'Copied to clipboard' : 'Copy code'}
           aria-label={copied ? 'Copied code to clipboard' : 'Copy code'}
         >
-          {copied ? <Check size={12} strokeWidth={2.25} /> : <Copy size={12} strokeWidth={2} />}
+          {copied ? (
+            <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          ) : (
+            <Copy size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          )}
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
@@ -125,9 +130,9 @@ function FileLink({
         aria-label={copied ? `Copied path ${target}` : `Copy path ${target}`}
       >
         {copied ? (
-          <Check size={12} strokeWidth={2.25} className="md-file-btn-icon" />
+          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="md-file-btn-icon" />
         ) : (
-          <FileCode2 size={12} strokeWidth={1.9} className="md-file-btn-icon" />
+          <FileCode2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="md-file-btn-icon" />
         )}
         <span>{children}</span>
         {copied && <span className="md-file-copied">Copied</span>}
@@ -139,7 +144,7 @@ function FileLink({
           title={`Open in VS Code: ${target}`}
           aria-label={`Open ${target} in VS Code`}
         >
-          <ExternalLink size={11} strokeWidth={2} />
+          <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
         </a>
       )}
     </span>

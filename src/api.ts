@@ -68,6 +68,26 @@ export interface UpsertTaskMemoryInput {
   source_name?: string;
 }
 
+export interface TaskArtifactSummary {
+  id: string;
+  task_id: string;
+  project_id: string;
+  artifact_id: string | null;
+  title: string;
+  description: string;
+  media_type: string;
+  is_base64: boolean;
+  size_bytes: number;
+  agent_name: string | null;
+  run_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskArtifact extends TaskArtifactSummary {
+  content: string;
+}
+
 export interface Task {
   id: string;
   project_id: string;
@@ -136,6 +156,7 @@ export interface Workflow {
 
 export type TaskWorkflowStatus =
   | 'idle'
+  | 'queued'
   | 'running'
   | 'paused'
   | 'waiting_approval'
@@ -211,6 +232,7 @@ export interface AttachTaskWorkflowInput {
   save_as_template?: boolean;
   initial_prompt?: string;
   auto_start?: boolean;
+  queue?: boolean;
 }
 
 export interface CompleteTaskInput {
@@ -474,11 +496,26 @@ export interface PickFolderResult {
   cancelled: boolean;
 }
 
-export interface SseEvent {
-  type: string;
-  projectId: string | null;
-  payload?: unknown;
-}
+export type SseEvent =
+  | {
+      type: 'task_artifact_created';
+      projectId: string;
+      taskId: string;
+      artifact: TaskArtifactSummary;
+      payload?: unknown;
+    }
+  | {
+      type: 'task_artifact_deleted';
+      projectId: string;
+      taskId: string;
+      artifactId: string;
+      payload?: unknown;
+    }
+  | {
+      type: string;
+      projectId: string | null;
+      payload?: unknown;
+    };
 
 export interface CreateProjectInput {
   name: string;
@@ -891,6 +928,33 @@ export function deleteTaskMemory(taskId: string, key: string): Promise<void> {
   );
 }
 
+export function getTaskArtifacts(taskId: string): Promise<TaskArtifactSummary[]> {
+  return apiFetch<TaskArtifactSummary[]>(`/api/tasks/${encodeURIComponent(taskId)}/artifacts`);
+}
+
+export function getTaskArtifact(taskId: string, id: string): Promise<TaskArtifact> {
+  return apiFetch<TaskArtifact>(
+    `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(id)}`
+  );
+}
+
+export function deleteTaskArtifact(taskId: string, id: string): Promise<{ deleted: true }> {
+  return apiFetch<{ deleted: true }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(id)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function getTaskArtifactViewUrl(
+  taskId: string,
+  id: string,
+  options?: { download?: boolean }
+): string {
+  return `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(id)}/view${
+    options?.download ? '?download=1' : ''
+  }`;
+}
+
 export function getTaskGitStatus(taskId: string): Promise<TaskGitStatus> {
   return apiFetch<TaskGitStatus>(`/api/tasks/${encodeURIComponent(taskId)}/git`);
 }
@@ -1021,6 +1085,26 @@ export async function detachTaskWorkflow(taskId: string): Promise<void> {
   await apiFetch<unknown>(`/api/tasks/${encodeURIComponent(taskId)}/workflow`, {
     method: 'DELETE',
   });
+}
+
+export async function removeQueuedTaskWorkflow(
+  taskId: string,
+  workflowId: string
+): Promise<void> {
+  await apiFetch<unknown>(
+    `/api/tasks/${encodeURIComponent(taskId)}/workflows/${encodeURIComponent(workflowId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function startQueuedTaskWorkflow(
+  taskId: string,
+  workflowId: string
+): Promise<TaskWorkflow> {
+  return apiFetch<TaskWorkflow>(
+    `/api/tasks/${encodeURIComponent(taskId)}/workflows/${encodeURIComponent(workflowId)}/start`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
 }
 
 export function startTaskWorkflow(taskId: string, prompt?: string): Promise<TaskWorkflow> {

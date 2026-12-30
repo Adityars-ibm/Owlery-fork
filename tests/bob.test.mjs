@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream'
 import {
   ZERO_TOOL_GROUPS,
   buildContinuationPrompt,
+  buildEphemeralPrompt,
   buildOrchestratorContinuationPrompt,
   buildOrchestratorPrompt,
   buildPrompt,
@@ -2331,7 +2332,7 @@ describe('server/bob.ts', () => {
     for (const err of [
       'Bob run timed out after 100ms',
       'Bob run exceeded wall-clock timeout of 100ms',
-      'Bob run stopped early: reached max cost limit ($2.00 / $2.00)',
+      'Bob run stopped early: reached max cost limit (2.00 / 2.00 Bobcoins)',
       'Bob run stopped mid-tool execution without a final response',
       'likely hit turn/cost limit',
       'Zero-tool violation: Orchestrator attempted to emit a tool_use event',
@@ -2555,7 +2556,7 @@ describe('server/bob.ts', () => {
       recentMessages: [],
       pendingNotices: [],
     })
-    assert.match(orchPrompt, /default_max_cost=\$4/)
+    assert.match(orchPrompt, /default_max_cost=4 Bobcoins/)
     assert.match(orchPrompt, /default_max_cost=task-budget/)
     assert.match(orchPrompt, /git push origin HEAD:<pr-head-branch>/)
     assert.match(orchPrompt, /gh pr edit --body-file/)
@@ -3073,5 +3074,820 @@ describe('server/bob.ts', () => {
       })
       assert.match(synced, /Worktree: synced to 3d14d58f9\./)
     })
+  })
+
+  describe('delegate_ephemeral', () => {
+    it('validates delegate_ephemeral schema, names, workflow guards, duplicates, and wait stripping', () => {
+      const ctx = {
+        availableAgents: ['builder', 'reviewer'],
+        activeWorkerAgents: [],
+      }
+
+      const ok = parseOrchestratorActions(
+        JSON.stringify({
+          actions: [
+            {
+              type: 'delegate_ephemeral',
+              name: '@blind-tester',
+              prompt: 'Run npm test and report failures.',
+              role_prompt: 'Strict QA verifier.',
+              max_turns: 15,
+              max_cost_usd: 0.75,
+            },
+            { type: 'wait', reason: 'Waiting on tester' },
+          ],
+        }),
+        ctx,
+      )
+      assert.equal(ok.ok, true)
+      assert.deepEqual(ok.actions, [
+        {
+          type: 'delegate_ephemeral',
+          name: 'blind-tester',
+          prompt: 'Run npm test and report failures.',
+          role_prompt: 'Strict QA verifier.',
+          max_turns: 15,
+          max_cost_usd: 0.75,
+        },
+      ])
+
+      const minimal = parseOrchestratorActions(
+        JSON.stringify({
+          actions: [{ type: 'delegate_ephemeral', name: 'qa_1', prompt: 'Check build' }],
+        }),
+        ctx,
+      )
+      assert.equal(minimal.ok, true)
+      assert.deepEqual(minimal.actions, [
+        { type: 'delegate_ephemeral', name: 'qa_1', prompt: 'Check build' },
+      ])
+
+      // Rejects orchestrator name, invalid names, empty prompt, non-string role_prompt
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'orchestrator', prompt: 'hi' }] }),
+          ctx,
+        ).ok,
+        false,
+      )
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'bad name!', prompt: 'hi' }] }),
+          ctx,
+        ).ok,
+        false,
+      )
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'tester', prompt: '   ' }] }),
+          ctx,
+        ).ok,
+        false,
+      )
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'tester', prompt: 'hi', role_prompt: 42 }] }),
+          ctx,
+        ).ok,
+        false,
+      )
+
+      // Duplicate name across delegate + delegate_ephemeral in same turn
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({
+            actions: [
+              { type: 'delegate', agent: 'builder', prompt: 'Build' },
+              { type: 'delegate_ephemeral', name: 'Builder', prompt: 'Duplicate' },
+            ],
+          }),
+          ctx,
+        ).ok,
+        false,
+      )
+
+      // Cannot combine with terminal action
+      assert.equal(
+        parseOrchestratorActions(
+          JSON.stringify({
+            actions: [
+              { type: 'delegate_ephemeral', name: 'tester', prompt: 'Test' },
+              { type: 'complete', summary: 'Done' },
+            ],
+          }),
+          ctx,
+        ).ok,
+        false,
+      )
+
+      // Workflow guards: blocked during running/waiting_orchestrator, allowed during waiting_approval/paused
+      for (const wfStatus of ['running', 'waiting_orchestrator']) {
+        assert.equal(
+          parseOrchestratorActions(
+            JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'tester', prompt: 'Check' }] }),
+            { ...ctx, workflowStatus: wfStatus },
+          ).ok,
+          false,
+        )
+      }
+      for (const wfStatus of ['waiting_approval', 'paused']) {
+        assert.equal(
+          parseOrchestratorActions(
+            JSON.stringify({ actions: [{ type: 'delegate_ephemeral', name: 'tester', prompt: 'Check' }] }),
+            { ...ctx, workflowStatus: wfStatus },
+          ).ok,
+          true,
+        )
+      }
+    })
+
+    it('buildOrchestratorPrompt documents delegate_ephemeral and deferred ephemeral delegations', () => {
+      const prompt = buildOrchestratorPrompt({
+        project: { id: 'p1', name: 'Demo', path: '/tmp/demo', description: '', created_at: '' },
+        task: {
+          id: 't1',
+          project_id: 'p1',
+          title: 'Test feature',
+          description: '',
+          scope: '',
+          status: 'open',
+          branch_name: null,
+          worktree_path: null,
+          pr_url: null,
+          source_url: null,
+          source_type: null,
+          source_number: null,
+          orchestrator_session_id: null,
+          orchestrator_cumulative_cost_usd: 0,
+          max_cost_usd: 10,
+          consecutive_wakes: 0,
+          max_consecutive_wakes: 12,
+          created_at: '',
+          updated_at: '',
+          completed_at: null,
+        },
+        availableAgents: [],
+        activeWorkers: [],
+        taskMemories: [],
+        recentMessages: [],
+        pendingNotices: [
+          {
+            id: 'n1',
+            project_id: 'p1',
+            task_id: 't1',
+            kind: 'approval_decided',
+            payload: {
+              deferred_delegations: [
+                { type: 'delegate_ephemeral', name: 'blind-qa', prompt: 'Verify fresh checkout' },
+              ],
+            },
+            consumed_at: null,
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      })
+      assert.match(prompt, /"type": "delegate_ephemeral"/)
+      assert.match(prompt, /NO project memories, NO agent memories, and NO prior chat history/)
+      assert.match(prompt, /@blind-qa \(ephemeral\): Verify fresh checkout/)
+    })
+
+    it('buildEphemeralPrompt includes only workspace, role, instructions, and output format', () => {
+      const prompt = buildEphemeralPrompt({
+        project: { id: 'p1', name: 'Demo', path: '/tmp/demo', description: 'SECRET-DESC', created_at: '' },
+        task: {
+          id: 't1',
+          project_id: 'p1',
+          title: 'SECRET-TASK-TITLE',
+          description: 'SECRET-TASK-DESC',
+          scope: 'SECRET-TASK-SCOPE',
+          status: 'open',
+          branch_name: 'feat/test',
+          worktree_path: '/tmp/wt/demo',
+          pr_url: 'https://github.com/org/repo/pull/1',
+          source_url: null,
+          source_type: null,
+          source_number: null,
+          orchestrator_session_id: null,
+          orchestrator_cumulative_cost_usd: 0,
+          max_cost_usd: null,
+          consecutive_wakes: 0,
+          max_consecutive_wakes: 12,
+          created_at: '',
+          updated_at: '',
+          completed_at: null,
+        },
+        name: 'blind-tester',
+        rolePrompt: 'Independent QA agent.',
+        prompt: 'Run npm test and list failing specs.',
+      })
+      assert.match(prompt, /# Ephemeral One-Off Agent/)
+      assert.match(prompt, /Workspace: \/tmp\/wt\/demo/)
+      assert.match(prompt, /Branch: feat\/test/)
+      assert.match(prompt, /Independent QA agent\./)
+      assert.match(prompt, /Run npm test and list failing specs\./)
+      assert.match(prompt, /## Report/)
+      assert.doesNotMatch(prompt, /SECRET-DESC|SECRET-TASK-TITLE|SECRET-TASK-DESC|SECRET-TASK-SCOPE/)
+      assert.doesNotMatch(prompt, /Project Memory|Agent Memory|Recent Board Messages/)
+    })
+  })
+
+  describe('prompt slimming and indexed shared memory', () => {
+    const project = { id: 'p1', name: 'Owlery', path: '/tmp/owlery', description: '', created_at: '' }
+    const agent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'builder',
+      role_prompt: 'Build things.',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      created_at: '',
+    }
+    const baseTask = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Slim prompts',
+      description: 'Reduce prompt bloat',
+      scope: 'Keep changes focused.',
+      status: 'open',
+      branch_name: 'feat/slim',
+      worktree_path: '/tmp/wt/slim',
+      pr_url: 'https://github.com/org/repo/pull/99',
+      source_url: null,
+      source_type: null,
+      source_number: null,
+      orchestrator_session_id: null,
+      orchestrator_cumulative_cost_usd: 0,
+      max_cost_usd: 5,
+      consecutive_wakes: 0,
+      max_consecutive_wakes: 12,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      completed_at: null,
+    }
+    const mkMem = (key, content, opts = {}) => ({
+      id: opts.id ?? `m-${key}`,
+      project_id: 'p1',
+      agent_id: opts.agent_id ?? null,
+      key,
+      content,
+      updated_at: opts.updated_at ?? '2026-01-01T02:00:00Z',
+    })
+    const mkMsg = (id, author_type, author_name, body, created_at = '2026-01-01T00:00:00Z') => ({
+      id,
+      project_id: 'p1',
+      thread_id: null,
+      channel: author_type === 'user' ? 'user' : 'agents',
+      author_type,
+      author_name,
+      body,
+      event_type: null,
+      mentions: [],
+      hop_count: 0,
+      created_at,
+    })
+    const mkPr = (overrides = {}) => ({
+      number: 99,
+      title: 'Slim worker prompts',
+      state: 'OPEN',
+      isDraft: false,
+      headRefName: 'feat/slim',
+      baseRefName: 'main',
+      headRefOid: 'abcdef1234567890',
+      mergeable: 'MERGEABLE',
+      reviewDecision: 'APPROVED',
+      ciSummary: 'passing',
+      failedChecks: [],
+      pendingChecks: [],
+      comments: [],
+      reviews: [],
+      unaddressedComments: [],
+      unaddressedCommentCount: 0,
+      fetchedAt: '2026-01-02T00:00:00Z',
+      ...overrides,
+    })
+
+    it('indexes shared project memory, filters task: keys, caps entries/chars, and omits empty sections', () => {
+      const onlyLegacy = buildPrompt({
+        project,
+        agent,
+        projectMemories: [mkMem('task:closed-1', 'old task summary')],
+        agentMemories: [],
+        recentMessages: [],
+      })
+      assert.doesNotMatch(onlyLegacy, /## Project Memory \(Shared\)/)
+      assert.doesNotMatch(onlyLegacy, /## Agent Memory \(builder\)/)
+      assert.doesNotMatch(onlyLegacy, /\(none\)/)
+
+      const multiline = 'line1\n   line2\t\t' + 'x'.repeat(200)
+      const indexed = buildPrompt({
+        project,
+        agent,
+        projectMemories: [
+          mkMem('task:legacy', 'SHOULD_NOT_APPEAR'),
+          mkMem('arch', multiline),
+          ...Array.from({ length: 30 }, (_, i) => mkMem(`k${i}`, `val-${i}`)),
+        ],
+        agentMemories: [
+          mkMem('big-agent', `A${'b'.repeat(900)}AGENT_TAIL`, { agent_id: 'a1' }),
+          ...Array.from({ length: 8 }, (_, i) => mkMem(`am-${i}`, 'y'.repeat(500), { agent_id: 'a1' })),
+        ],
+        recentMessages: [],
+      })
+      assert.doesNotMatch(indexed, /task:legacy/)
+      assert.doesNotMatch(indexed, /SHOULD_NOT_APPEAR/)
+      assert.match(indexed, /- arch: line1 line2 x+…/)
+      assert.doesNotMatch(indexed, /line1\n\s+line2/)
+      assert.match(indexed, /Fetch full entries on demand via `owlery memory get "<key>" --shared` or `owlery memory search "<query>"`\./)
+      const archLine = indexed.split('\n').find((line) => line.startsWith('- arch: '))
+      assert.ok(archLine)
+      const archPreview = archLine.slice('- arch: '.length)
+      assert.equal(archPreview.length, 120, `expected preview capped at 120 chars including ellipsis, got ${archPreview.length}`)
+      assert.match(indexed, /- \.\.\. \(\d+ more omitted\)/)
+
+      const sharedSection = indexed.slice(
+        indexed.indexOf('## Project Memory (Shared)'),
+        indexed.indexOf('## Agent Memory (builder)'),
+      )
+      const sharedBulletCount = sharedSection.match(/^- k\d+: /gm)?.length ?? 0
+      assert.ok(sharedBulletCount <= 24, `expected <= 25 total indexed entries, got k bullets=${sharedBulletCount}`)
+
+      const agentSection = indexed.slice(
+        indexed.indexOf('## Agent Memory (builder)'),
+        indexed.indexOf('## Recent Board Messages'),
+      )
+      assert.doesNotMatch(agentSection, /AGENT_TAIL/)
+      assert.match(agentSection, /… \[truncated\]/)
+      assert.match(agentSection, /- \.\.\. \(\d+ more omitted\)/)
+      assert.ok(agentSection.length < 3000, `agent memory section too large: ${agentSection.length}`)
+    })
+
+    it('applies task: filtering and caps in buildContinuationPrompt and omits sections when empty after filtering', () => {
+      const omitted = buildContinuationPrompt({
+        project,
+        agent,
+        projectMemories: [mkMem('task:new-closed', 'closed task summary', { updated_at: '2026-01-01T05:00:00Z' })],
+        agentMemories: [],
+        recentMessages: [
+          mkMsg('wf-1', 'system', 'owlery', 'Workflow "PR Review" step 1 → step 2', '2026-01-01T05:00:00Z'),
+        ],
+        lastRunCutoff: '2026-01-01T01:00:00Z',
+        isOrchestratorDelegation: true,
+        promptOverride: 'Check status',
+      })
+      assert.doesNotMatch(omitted, /## Project Memory \(Shared\)/)
+      assert.doesNotMatch(omitted, /task:new-closed/)
+      assert.doesNotMatch(omitted, /## Agent Memory \(builder\)/)
+      assert.doesNotMatch(omitted, /## Recent Board Messages/)
+      assert.doesNotMatch(omitted, /Workflow "PR Review"/)
+
+      const capped = buildContinuationPrompt({
+        project,
+        agent,
+        projectMemories: [mkMem('fresh', 'a\nb ' + 'z'.repeat(200), { updated_at: '2026-01-01T05:00:00Z' })],
+        agentMemories: [mkMem('note', 'w'.repeat(900) + 'TAIL_DROP', { agent_id: 'a1', updated_at: '2026-01-01T05:00:00Z' })],
+        recentMessages: [],
+        lastRunCutoff: '2026-01-01T01:00:00Z',
+        isOrchestratorDelegation: true,
+        promptOverride: 'Check status',
+      })
+      assert.match(capped, /- fresh: a b z+…/)
+      assert.match(capped, /owlery memory get "<key>" --shared/)
+      assert.doesNotMatch(capped, /TAIL_DROP/)
+      assert.match(capped, /… \[truncated\]/)
+    })
+
+    it('omits Task Scope on focused orchestrator delegation and caps it at 2000 chars otherwise', () => {
+      const longScope = `START_SCOPE ${'s'.repeat(2500)} END_SCOPE`
+      const taskWithLongScope = { ...baseTask, scope: longScope }
+
+      const focused = buildPrompt({
+        project,
+        agent,
+        task: taskWithLongScope,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        isOrchestratorDelegation: true,
+        promptOverride: 'Run only unit tests',
+      })
+      assert.doesNotMatch(focused, /## Task Scope/)
+      assert.doesNotMatch(focused, /START_SCOPE/)
+
+      const delegationNoOverride = buildPrompt({
+        project,
+        agent,
+        task: taskWithLongScope,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        isOrchestratorDelegation: true,
+      })
+      assert.match(delegationNoOverride, /## Task Scope/)
+      assert.match(delegationNoOverride, /START_SCOPE/)
+      assert.doesNotMatch(delegationNoOverride, /END_SCOPE/)
+      assert.match(delegationNoOverride, /… \[truncated\]/)
+
+      const workflowRun = buildPrompt({
+        project,
+        agent,
+        task: taskWithLongScope,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+      })
+      assert.match(workflowRun, /## Task Scope/)
+      assert.match(workflowRun, /START_SCOPE/)
+      assert.doesNotMatch(workflowRun, /END_SCOPE/)
+      assert.match(workflowRun, /… \[truncated\]/)
+    })
+
+    it('filters noisy messages and tightens limits for orchestrator delegations while preserving reviewer cap on non-delegations', () => {
+      const longReviewer = `REV_START ${'r'.repeat(1200)} REV_END`
+      const messages = [
+        mkMsg('m1', 'agent', 'orchestrator', 'Delegating to @builder: go', '2026-01-01T00:00:01Z'),
+        mkMsg('m2', 'system', 'owlery', 'Workflow "Ship" builder → reviewer', '2026-01-01T00:00:02Z'),
+      ]
+
+      const emptyDelegation = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: messages,
+        isOrchestratorDelegation: true,
+        promptOverride: 'Go',
+      })
+      assert.doesNotMatch(emptyDelegation, /## Recent Board Messages/)
+      assert.doesNotMatch(emptyDelegation, /Delegating to @builder/)
+      assert.doesNotMatch(emptyDelegation, /Workflow "Ship"/)
+
+      const richMessages = [
+        ...messages,
+        mkMsg('m3', 'user', 'user', 'msg-3', '2026-01-01T00:00:03Z'),
+        mkMsg('m4', 'user', 'user', 'msg-4', '2026-01-01T00:00:04Z'),
+        mkMsg('m5', 'user', 'user', 'msg-5', '2026-01-01T00:00:05Z'),
+        mkMsg('m6', 'agent', 'reviewer', longReviewer, '2026-01-01T00:00:06Z'),
+      ]
+      const tightDelegation = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: richMessages,
+        isOrchestratorDelegation: true,
+        promptOverride: 'Fix it',
+      })
+      assert.match(tightDelegation, /## Recent Board Messages/)
+      assert.doesNotMatch(tightDelegation, /Delegating to @builder/)
+      assert.doesNotMatch(tightDelegation, /Workflow "Ship"/)
+      assert.doesNotMatch(tightDelegation, /msg-3/)
+      assert.match(tightDelegation, /msg-4/)
+      assert.match(tightDelegation, /msg-5/)
+      assert.match(tightDelegation, /REV_START/)
+      assert.doesNotMatch(tightDelegation, /REV_END/)
+
+      const fullWorkflow = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: richMessages,
+      })
+      assert.doesNotMatch(fullWorkflow, /Delegating to @builder/)
+      assert.doesNotMatch(fullWorkflow, /Workflow "Ship"/)
+      assert.match(fullWorkflow, /REV_END/)
+    })
+
+    it('filters bot verification comments from fallback PR snapshot and compacts orchestrator delegation PR summary', () => {
+      const botComments = [
+        {
+          id: 'b1',
+          author: 'github-actions',
+          body: 'Build passed',
+          createdAt: '2026-01-02T00:00:01Z',
+          url: null,
+          kind: 'comment',
+        },
+        {
+          id: 'b2',
+          author: 'github-actions[bot]',
+          body: 'Checks passed',
+          createdAt: '2026-01-02T00:00:02Z',
+          url: null,
+          kind: 'comment',
+        },
+        {
+          id: 'b3',
+          author: 'ci-helper',
+          body: '<!-- commit-verification-bot -->\nAll commits signed',
+          createdAt: '2026-01-02T00:00:03Z',
+          url: null,
+          kind: 'comment',
+        },
+        {
+          id: 'h1',
+          author: 'alice',
+          body: 'Looks clean overall',
+          createdAt: '2026-01-02T00:00:04Z',
+          url: null,
+          kind: 'comment',
+        },
+      ]
+
+      const nonDelegation = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        prStatus: mkPr({ comments: botComments }),
+        prWorktreeStatus: { synced: true, localHeadSha: 'abcdef1234567890', dirty: false },
+      })
+      assert.doesNotMatch(nonDelegation, /Build passed/)
+      assert.doesNotMatch(nonDelegation, /Checks passed/)
+      assert.doesNotMatch(nonDelegation, /All commits signed/)
+      assert.match(nonDelegation, /Looks clean overall/)
+      assert.match(nonDelegation, /Snapshot fetched by Owlery at/)
+
+      const compactDelegation = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        isOrchestratorDelegation: true,
+        promptOverride: 'Review CI',
+        prStatus: mkPr({ comments: botComments }),
+        prWorktreeStatus: { synced: true, localHeadSha: 'abcdef1234567890', dirty: false },
+      })
+      assert.match(compactDelegation, /PR: #99 Slim worker prompts/)
+      assert.match(compactDelegation, /State: OPEN/)
+      assert.match(compactDelegation, /Branch: feat\/slim -> main/)
+      assert.match(compactDelegation, /Head SHA: abcdef1234567890/)
+      assert.match(compactDelegation, /Worktree HEAD: abcdef123 \(synced to PR head\)/)
+      assert.match(compactDelegation, /CI: passing/)
+      assert.match(compactDelegation, /Review Decision: APPROVED/)
+      assert.match(compactDelegation, /Mergeable: MERGEABLE/)
+      assert.doesNotMatch(compactDelegation, /Looks clean overall/)
+      assert.doesNotMatch(compactDelegation, /Snapshot fetched by Owlery/)
+
+      const delegationWithUnaddressed = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        isOrchestratorDelegation: true,
+        promptOverride: 'Address review',
+        prStatus: mkPr({
+          unaddressedComments: [
+            {
+              id: 'u1',
+              author: 'bob',
+              body: 'Please rename helper',
+              createdAt: '2026-01-02T00:00:05Z',
+              url: null,
+              kind: 'comment',
+            },
+          ],
+          unaddressedCommentCount: 1,
+        }),
+      })
+      assert.match(delegationWithUnaddressed, /Unaddressed feedback:/)
+      assert.match(delegationWithUnaddressed, /Please rename helper/)
+    })
+
+    it('adds owlery memory list|get|search to collaborationInstructions and uses concise tools block for orchestrator delegations', () => {
+      const fullToolsPrompt = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+      })
+      assert.match(fullToolsPrompt, /## Owlery Collaboration Tools/)
+      assert.match(fullToolsPrompt, /owlery memory list/)
+      assert.match(fullToolsPrompt, /owlery memory get/)
+      assert.match(fullToolsPrompt, /owlery memory search/)
+
+      const delegationPrompt = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        isOrchestratorDelegation: true,
+        promptOverride: 'Fix typo',
+      })
+      const toolsSection = delegationPrompt.slice(delegationPrompt.indexOf('## Tools'))
+      assert.doesNotMatch(delegationPrompt, /## Owlery Collaboration Tools/)
+      assert.match(toolsSection, /owlery memory get "<key>" --shared/)
+      assert.match(toolsSection, /owlery memory search/)
+      assert.match(toolsSection, /owlery remember/)
+      assert.match(toolsSection, /owlery artifact create/)
+      assert.match(toolsSection, /## Report/)
+      assert.doesNotMatch(toolsSection, /Needs You Approval Inbox/)
+      assert.ok(toolsSection.length < 400, `delegation tools block should stay concise, got ${toolsSection.length} chars`)
+    })
+  })
+
+  it('captures create_html_artifact tool_use/tool_result events (including >300KB payloads) and ignores failed tool_results', async () => {
+    const captured = []
+    const largeHtml = `<!doctype html><html><body>${'A'.repeat(320 * 1024)}</body></html>`
+    const runner = createBobRunner({
+      spawnFn: () => {
+        const child = createFakeChild()
+        setImmediate(() => {
+          // Successful large HTML artifact (using Bob's `id` parameter)
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_use',
+              tool_id: 'call-html-1',
+              tool_name: 'create_html_artifact',
+              parameters: {
+                id: 'perf-report',
+                title: 'Performance Report',
+                description: 'Benchmark breakdown',
+                html: largeHtml,
+              },
+            }) + '\n',
+          )
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_result',
+              tool_id: 'call-html-1',
+              status: 'success',
+            }) + '\n',
+          )
+          // Fallback to `artifact_id` when `id` is absent
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_use',
+              tool_id: 'call-html-fallback',
+              tool_name: 'create_html_artifact',
+              parameters: {
+                artifact_id: 'legacy-report',
+                title: 'Legacy Report',
+                html: '<p>legacy</p>',
+              },
+            }) + '\n',
+          )
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_result',
+              tool_id: 'call-html-fallback',
+              status: 'success',
+            }) + '\n',
+          )
+          // Failed artifact call should NOT invoke onArtifact
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_use',
+              tool_id: 'call-html-2',
+              tool_name: 'create_html_artifact',
+              parameters: {
+                title: 'Failed Artifact',
+                html: '<p>should not persist</p>',
+              },
+            }) + '\n',
+          )
+          child.stdout.write(
+            JSON.stringify({
+              type: 'tool_result',
+              tool_id: 'call-html-2',
+              status: 'error',
+            }) + '\n',
+          )
+          child.stdout.write(
+            JSON.stringify({
+              type: 'result',
+              status: 'completed',
+              last_message: 'Artifact created.',
+              stats: { session_costs: 0.01 },
+            }) + '\n',
+          )
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+
+    const result = await runner.run({
+      runId: 'run-artifact-capture',
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owlery', description: '', created_at: '2026-01-01T00:00:00Z' },
+      agent: {
+        id: 'a1',
+        project_id: 'p1',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'idle',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      prompt: 'Generate a report',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      onArtifact: (artifact) => captured.push(artifact),
+    })
+
+    assert.equal(result.status, 'completed')
+    assert.equal(captured.length, 2)
+    assert.equal(captured[0].artifactId, 'perf-report')
+    assert.equal(captured[0].title, 'Performance Report')
+    assert.equal(captured[0].description, 'Benchmark breakdown')
+    assert.equal(captured[0].mediaType, 'text/html')
+    assert.equal(captured[0].content, largeHtml)
+    assert.equal(captured[1].artifactId, 'legacy-report')
+    assert.equal(captured[1].title, 'Legacy Report')
+  })
+
+  it('documents artifact publishing via owlery artifact create (no open/~, static CSS-only) in fresh and resumed orchestrator and worker prompts', () => {
+    const project = {
+      id: 'p1',
+      name: 'Owlery',
+      path: '/tmp/owlery',
+      description: '',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const task = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Create summary',
+      description: '',
+      scope: '',
+      status: 'open',
+      branch_name: null,
+      worktree_path: null,
+      pr_url: null,
+      pr_comments_seen_at: null,
+      pr_watcher_state_json: null,
+      source_url: null,
+      orchestrator_session_id: null,
+      orchestrator_cumulative_cost_usd: 0,
+      max_cost_usd: null,
+      max_consecutive_wakes: 10,
+      consecutive_wakes: 0,
+      created_at: '2026-01-01T00:00:00Z',
+      closed_at: null,
+    }
+    const agent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'builder',
+      role_prompt: 'Build things',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      allow_mcp: false,
+      bob_session_id: null,
+      bob_cumulative_cost_usd: 0,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const orchInput = {
+      project,
+      task,
+      availableAgents: [agent],
+      activeWorkers: [],
+      taskMemories: [],
+      recentMessages: [],
+      pendingNotices: [],
+    }
+
+    const freshOrch = buildOrchestratorPrompt(orchInput)
+    const resumedOrch = buildOrchestratorContinuationPrompt(orchInput)
+    for (const prompt of [freshOrch, resumedOrch]) {
+      assert.match(prompt, /owlery artifact create/)
+      assert.match(prompt, /Artifacts/)
+      assert.match(prompt, /open/)
+      assert.match(prompt, /static\/CSS-only/)
+    }
+
+    const freshWorker = buildPrompt({
+      project,
+      agent,
+      task,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+    })
+    const resumedWorker = buildContinuationPrompt({
+      project,
+      agent,
+      task,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+    })
+    for (const prompt of [freshWorker, resumedWorker]) {
+      assert.match(prompt, /owlery artifact create/)
+      assert.match(prompt, /open/)
+      assert.match(prompt, /static\/CSS-only/)
+    }
   })
 })

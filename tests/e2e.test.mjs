@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -2151,6 +2151,556 @@ describe('Owlery HTTP E2E flow', () => {
       assert.equal(clearRes.status, 200)
       assert.equal(clearRes.json.cleared, 1)
     } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('makes task-close memory opt-in, filters project memories, and supports owlery memory CLI', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-memory-cli-e2e-'))
+    const repoDir = path.join(dir, 'repo')
+    fs.mkdirSync(repoDir, { recursive: true })
+    const cliPath = path.resolve(import.meta.dirname, '../server/owlery-cli.mjs')
+
+    const app = createApp({
+      dbPath: path.join(dir, 'memory.sqlite'),
+      bobBin: 'owlery-nonexistent-bob-bin',
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+    })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    const runCli = (args, extraEnv = {}) => {
+      const env = { ...process.env, OWLERY_API_URL: baseUrl, ...extraEnv }
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v === undefined) delete env[k]
+      }
+      return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [cliPath, ...args], { env })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk
+        })
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk
+        })
+        child.on('error', reject)
+        child.on('close', (status) => {
+          resolve({ status, stdout, stderr })
+        })
+      })
+    }
+
+    try {
+      const proj = (
+        await requestJson(baseUrl, 'POST', '/api/projects', { name: 'MemProj', path: repoDir })
+      ).json
+      const agentA = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/agents`, {
+          name: 'builder',
+          role_prompt: 'Build.',
+        })
+      ).json
+      const agentB = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/agents`, {
+          name: 'reviewer',
+          role_prompt: 'Review.',
+        })
+      ).json
+
+      // 1. Task close with summary and omitted saveToMemory does NOT save to shared memories
+      const taskOmitted = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/tasks`, {
+          title: 'Omitted save task',
+          createWorktree: false,
+        })
+      ).json
+      const completeOmitted = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/tasks/${taskOmitted.id}/complete`,
+        { summary: 'Should not auto-save' },
+      )
+      assert.equal(completeOmitted.status, 200)
+      const afterOmitted = await requestJson(baseUrl, 'GET', `/api/projects/${proj.id}/memories`)
+      assert.equal(afterOmitted.status, 200)
+      assert.equal(afterOmitted.json.length, 0)
+
+      // 2. Task close with saveToMemory: true DOES save to shared memories
+      const taskOptIn = (
+        await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/tasks`, {
+          title: 'Explicit save task',
+          createWorktree: false,
+        })
+      ).json
+      const completeOptIn = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/tasks/${taskOptIn.id}/complete`,
+        { summary: 'Explicitly saved summary', saveToMemory: true },
+      )
+      assert.equal(completeOptIn.status, 200)
+      const afterOptIn = await requestJson(baseUrl, 'GET', `/api/projects/${proj.id}/memories`)
+      assert.equal(afterOptIn.status, 200)
+      assert.equal(afterOptIn.json.length, 1)
+      assert.equal(afterOptIn.json[0].agent_id, null)
+      assert.equal(afterOptIn.json[0].key, 'task:explicit-save-task')
+      assert.equal(afterOptIn.json[0].content, 'Explicitly saved summary')
+
+      // 3. Seed shared + agent-scoped memories for filter and CLI checks
+      const longContent =
+        'Line one of API conventions.\n\n  Line two with   extra spaces and a unique-needle token. ' +
+        'x'.repeat(120)
+      await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/memories`, {
+        key: 'api-conventions',
+        content: longContent,
+        agent_id: null,
+      })
+      await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/memories`, {
+        key: 'notes-a',
+        content: 'Builder private note',
+        agent_id: agentA.id,
+      })
+      await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/memories`, {
+        key: 'notes-b',
+        content: 'Reviewer private note with UNIQUE-NEEDLE',
+        agent_id: agentB.id,
+      })
+      // Shared key shadowed by agent A entry
+      await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/memories`, {
+        key: 'shared-and-agent',
+        content: 'shared version',
+        agent_id: null,
+      })
+      await requestJson(baseUrl, 'POST', `/api/projects/${proj.id}/memories`, {
+        key: 'shared-and-agent',
+        content: 'agentA version',
+        agent_id: agentA.id,
+      })
+
+      // 4. Verify GET /api/projects/:id/memories query filters
+      const allMems = await requestJson(baseUrl, 'GET', `/api/projects/${proj.id}/memories`)
+      assert.equal(allMems.status, 200)
+      assert.equal(allMems.json.length, 6)
+
+      const sharedOnly = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?scope=shared`,
+      )
+      assert.equal(sharedOnly.status, 200)
+      assert.equal(sharedOnly.json.length, 3)
+      assert.ok(sharedOnly.json.every((m) => m.agent_id === null))
+
+      const agentOnly = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?scope=agent`,
+      )
+      assert.equal(agentOnly.status, 200)
+      assert.equal(agentOnly.json.length, 3)
+      assert.ok(agentOnly.json.every((m) => m.agent_id !== null))
+
+      const agentAScoped = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?scope=agent&agent_id=${encodeURIComponent(agentA.id)}`,
+      )
+      assert.equal(agentAScoped.status, 200)
+      assert.equal(agentAScoped.json.length, 2)
+      assert.ok(agentAScoped.json.every((m) => m.agent_id === agentA.id))
+
+      const agentBOnly = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?agent_id=${encodeURIComponent(agentB.id)}`,
+      )
+      assert.equal(agentBOnly.status, 200)
+      assert.deepEqual(
+        agentBOnly.json.map((m) => m.key),
+        ['notes-b'],
+      )
+
+      const exactKey = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?key=api-conventions`,
+      )
+      assert.equal(exactKey.status, 200)
+      assert.equal(exactKey.json.length, 1)
+      assert.equal(exactKey.json[0].key, 'api-conventions')
+
+      const emptyKey = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?key=`,
+      )
+      assert.equal(emptyKey.status, 200)
+      assert.deepEqual(emptyKey.json, [])
+
+      const qByKey = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?q=CONVENTIONS`,
+      )
+      assert.equal(qByKey.status, 200)
+      assert.deepEqual(
+        qByKey.json.map((m) => m.key),
+        ['api-conventions'],
+      )
+
+      const qByContent = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?q=unique-needle`,
+      )
+      assert.equal(qByContent.status, 200)
+      assert.deepEqual(
+        qByContent.json.map((m) => m.key).sort(),
+        ['api-conventions', 'notes-b'],
+      )
+
+      const badScope = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/projects/${proj.id}/memories?scope=bogus`,
+      )
+      assert.equal(badScope.status, 400)
+
+      // 5. Verify owlery memory list|get|search CLI
+      const cliEnv = { OWLERY_PROJECT_ID: proj.id, OWLERY_AGENT_ID: agentA.id }
+
+      const listAll = await runCli(['memory', 'list'], cliEnv)
+      assert.equal(listAll.status, 0, listAll.stderr)
+      const listAllJson = JSON.parse(listAll.stdout)
+      assert.equal(listAllJson.length, 6)
+      const apiSummary = listAllJson.find((m) => m.key === 'api-conventions')
+      assert.ok(apiSummary)
+      assert.equal(apiSummary.scope, 'shared')
+      assert.ok(apiSummary.updated_at)
+      assert.ok(!apiSummary.preview.includes('\n'))
+      assert.ok(apiSummary.preview.length <= 120)
+      assert.ok(apiSummary.preview.endsWith('…'))
+      assert.ok(!('content' in apiSummary))
+
+      const listShared = await runCli(['memory', 'list', '--shared'], cliEnv)
+      assert.equal(listShared.status, 0, listShared.stderr)
+      const listSharedJson = JSON.parse(listShared.stdout)
+      assert.equal(listSharedJson.length, 3)
+      assert.ok(listSharedJson.every((m) => m.scope === 'shared'))
+
+      const listMine = await runCli(['memory', 'list', '--mine'], cliEnv)
+      assert.equal(listMine.status, 0, listMine.stderr)
+      const listMineJson = JSON.parse(listMine.stdout)
+      assert.equal(listMineJson.length, 2)
+      assert.ok(listMineJson.every((m) => m.scope === 'agent'))
+      assert.deepEqual(
+        listMineJson.map((m) => m.key).sort(),
+        ['notes-a', 'shared-and-agent'],
+      )
+
+      const listAllFlag = await runCli(['memory', 'list', '--all'], cliEnv)
+      assert.equal(listAllFlag.status, 0, listAllFlag.stderr)
+      assert.equal(JSON.parse(listAllFlag.stdout).length, 6)
+
+      const listMineNoAgent = await runCli(['memory', 'list', '--mine'], {
+        OWLERY_PROJECT_ID: proj.id,
+        OWLERY_AGENT_ID: undefined,
+      })
+      assert.notEqual(listMineNoAgent.status, 0)
+      assert.match(listMineNoAgent.stderr, /OWLERY_AGENT_ID/)
+
+      const listConflict = await runCli(['memory', 'list', '--shared', '--mine'], cliEnv)
+      assert.notEqual(listConflict.status, 0)
+
+      // get (full content, scope filters, shadowing, missing exit code)
+      const getShared = await runCli(['memory', 'get', 'api-conventions', '--shared'], cliEnv)
+      assert.equal(getShared.status, 0, getShared.stderr)
+      assert.equal(JSON.parse(getShared.stdout).content, longContent)
+
+      const getShadowDefault = await runCli(['memory', 'get', 'shared-and-agent'], cliEnv)
+      assert.equal(getShadowDefault.status, 0, getShadowDefault.stderr)
+      assert.equal(JSON.parse(getShadowDefault.stdout).content, 'agentA version')
+
+      const getShadowShared = await runCli(['memory', 'get', 'shared-and-agent', '--shared'], cliEnv)
+      assert.equal(getShadowShared.status, 0, getShadowShared.stderr)
+      assert.equal(JSON.parse(getShadowShared.stdout).content, 'shared version')
+
+      const getMissing = await runCli(['memory', 'get', 'no-such-key'], cliEnv)
+      assert.notEqual(getMissing.status, 0)
+      assert.match(getMissing.stderr, /no-such-key/)
+
+      // Unflagged get must NOT leak another agent's private memory; explicit --all may access it
+      const getOtherAgentPrivate = await runCli(['memory', 'get', 'notes-b'], cliEnv)
+      assert.notEqual(getOtherAgentPrivate.status, 0)
+      assert.match(getOtherAgentPrivate.stderr, /notes-b/)
+
+      const getOtherAgentPrivateAll = await runCli(['memory', 'get', 'notes-b', '--all'], cliEnv)
+      assert.equal(getOtherAgentPrivateAll.status, 0, getOtherAgentPrivateAll.stderr)
+      assert.equal(JSON.parse(getOtherAgentPrivateAll.stdout).content, 'Reviewer private note with UNIQUE-NEEDLE')
+
+      const getNoKey = await runCli(['memory', 'get'], cliEnv)
+      assert.notEqual(getNoKey.status, 0)
+
+      // search
+      const searchAll = await runCli(['memory', 'search', 'unique-needle'], cliEnv)
+      assert.equal(searchAll.status, 0, searchAll.stderr)
+      const searchAllJson = JSON.parse(searchAll.stdout)
+      assert.deepEqual(
+        searchAllJson.map((m) => m.key).sort(),
+        ['api-conventions', 'notes-b'],
+      )
+      assert.ok(searchAllJson.every((m) => 'preview' in m && !('content' in m)))
+
+      const searchShared = await runCli(['memory', 'search', 'unique-needle', '--shared'], cliEnv)
+      assert.equal(searchShared.status, 0, searchShared.stderr)
+      assert.deepEqual(
+        JSON.parse(searchShared.stdout).map((m) => m.key),
+        ['api-conventions'],
+      )
+
+      const searchMine = await runCli(['memory', 'search', 'private', '--mine'], cliEnv)
+      assert.equal(searchMine.status, 0, searchMine.stderr)
+      assert.deepEqual(
+        JSON.parse(searchMine.stdout).map((m) => m.key),
+        ['notes-a'],
+      )
+    } finally {
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('supports task artifacts REST CRUD, /view CSP & download headers, SSE broadcasts, and owlery artifact create CLI', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-artifacts-e2e-'))
+    const dbPath = path.join(dir, 'artifacts.sqlite')
+    const app = createApp({
+      dbPath,
+      bobBin: 'owlery-nonexistent-bob-bin',
+      enablePrWatcher: false,
+      port: 0,
+      host: '127.0.0.1',
+    })
+    const cliPath = path.resolve(import.meta.dirname, '../server/owlery-cli.mjs')
+
+    const runCli = (args, env) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [cliPath, ...args], {
+          env: { ...process.env, ...env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (c) => {
+          stdout += c.toString()
+        })
+        child.stderr.on('data', (c) => {
+          stderr += c.toString()
+        })
+        child.on('close', (code) => resolve({ status: code, stdout, stderr }))
+      })
+
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const addr = app.server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+    const sseAbort = new AbortController()
+    const sseEvents = []
+
+    const ssePromise = fetch(`${baseUrl}/api/events`, { signal: sseAbort.signal })
+      .then(async (res) => {
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const parts = buf.split('\n\n')
+          buf = parts.pop() || ''
+          for (const part of parts) {
+            const line = part.trim()
+            if (line.startsWith('data: ')) {
+              try {
+                sseEvents.push(JSON.parse(line.slice(6)))
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      })
+      .catch(() => {})
+
+    try {
+      const projRes = await requestJson(baseUrl, 'POST', '/api/projects', {
+        name: 'Artifacts Project',
+        path: dir,
+      })
+      assert.equal(projRes.status, 201)
+      const project = projRes.json
+
+      const taskRes = await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+        title: 'Artifact Delivery',
+      })
+      assert.equal(taskRes.status, 201)
+      const task = taskRes.json
+
+      // Validation errors
+      const badTitle = await requestJson(baseUrl, 'POST', `/api/tasks/${task.id}/artifacts`, {
+        title: '   ',
+        content: '<p>hi</p>',
+      })
+      assert.equal(badTitle.status, 400)
+
+      const badContent = await requestJson(baseUrl, 'POST', `/api/tasks/${task.id}/artifacts`, {
+        title: 'No content',
+        content: 123,
+      })
+      assert.equal(badContent.status, 400)
+
+      const tooLarge = await requestJson(baseUrl, 'POST', `/api/tasks/${task.id}/artifacts`, {
+        title: 'Huge',
+        content: 'x'.repeat(5 * 1024 * 1024 + 10),
+      })
+      assert.equal(tooLarge.status, 413)
+
+      // 1. Create HTML artifact via REST
+      const htmlCreate = await requestJson(baseUrl, 'POST', `/api/tasks/${task.id}/artifacts`, {
+        title: 'Coverage Report',
+        description: 'HTML summary',
+        artifact_id: 'cov-1',
+        content: '<!doctype html><html><body><h1>98%</h1></body></html>',
+        agent_name: 'builder',
+        run_id: 'run-rest-1',
+      })
+      assert.equal(htmlCreate.status, 201)
+      assert.equal(htmlCreate.json.media_type, 'text/html')
+      assert.equal(htmlCreate.json.is_base64, false)
+      assert.equal('content' in htmlCreate.json, false)
+
+      // 2. Create SVG + binary PNG + Markdown artifacts via owlery-cli.mjs
+      const svgFile = path.join(dir, 'diagram.svg')
+      fs.writeFileSync(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>', 'utf8')
+      const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13])
+      const pngFile = path.join(dir, 'chart.png')
+      fs.writeFileSync(pngFile, pngBytes)
+
+      const cliEnv = {
+        OWLERY_API_URL: baseUrl,
+        OWLERY_PROJECT_ID: project.id,
+        OWLERY_TASK_ID: task.id,
+        OWLERY_AGENT_NAME: 'reviewer',
+        OWLERY_RUN_ID: 'run-cli-1',
+      }
+
+      const cliSvg = await runCli(
+        ['artifact', 'create', 'System Diagram', '--file', svgFile, '--description', 'Architecture SVG', '--id', 'sys-svg'],
+        cliEnv,
+      )
+      assert.equal(cliSvg.status, 0, cliSvg.stderr)
+      const svgSummary = JSON.parse(cliSvg.stdout)
+      assert.equal(svgSummary.media_type, 'image/svg+xml')
+      assert.equal(svgSummary.is_base64, false)
+      assert.equal(svgSummary.agent_name, 'reviewer')
+      assert.equal(svgSummary.run_id, 'run-cli-1')
+      assert.equal(svgSummary.artifact_id, 'sys-svg')
+
+      const cliPng = await runCli(['artifact', 'create', 'Metrics Chart', '--file', pngFile], cliEnv)
+      assert.equal(cliPng.status, 0, cliPng.stderr)
+      const pngSummary = JSON.parse(cliPng.stdout)
+      assert.equal(pngSummary.media_type, 'image/png')
+      assert.equal(pngSummary.is_base64, true)
+      assert.equal(pngSummary.size_bytes, pngBytes.byteLength)
+
+      const cliHtmlInline = await runCli(
+        ['artifact', 'create', 'Inline Snippet', '--html', '<p>inline</p>'],
+        cliEnv,
+      )
+      assert.equal(cliHtmlInline.status, 0, cliHtmlInline.stderr)
+      const inlineSummary = JSON.parse(cliHtmlInline.stdout)
+      assert.equal(inlineSummary.media_type, 'text/html')
+
+      // List artifacts ordered newest-first
+      const listRes = await requestJson(baseUrl, 'GET', `/api/tasks/${task.id}/artifacts`)
+      assert.equal(listRes.status, 200)
+      assert.equal(listRes.json.length, 4)
+      assert.equal(listRes.json[0].id, inlineSummary.id)
+      assert.equal(listRes.json[3].id, htmlCreate.json.id)
+      assert.ok(listRes.json.every((a) => !('content' in a)))
+
+      // Get full artifact JSON
+      const getFull = await requestJson(baseUrl, 'GET', `/api/tasks/${task.id}/artifacts/${htmlCreate.json.id}`)
+      assert.equal(getFull.status, 200)
+      assert.equal(getFull.json.content, '<!doctype html><html><body><h1>98%</h1></body></html>')
+
+      const getMissing = await requestJson(baseUrl, 'GET', `/api/tasks/${task.id}/artifacts/missing-id`)
+      assert.equal(getMissing.status, 404)
+
+      // /view HTML -> strict sandbox CSP + nosniff + download header
+      const htmlView = await fetch(`${baseUrl}/api/tasks/${task.id}/artifacts/${htmlCreate.json.id}/view?download=1`)
+      assert.equal(htmlView.status, 200)
+      assert.equal(htmlView.headers.get('content-type'), 'text/html; charset=utf-8')
+      assert.equal(htmlView.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(
+        htmlView.headers.get('content-security-policy'),
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;",
+      )
+      assert.equal(
+        htmlView.headers.get('content-disposition'),
+        'attachment; filename="Coverage-Report.html"',
+      )
+      assert.equal(await htmlView.text(), '<!doctype html><html><body><h1>98%</h1></body></html>')
+
+      // /view SVG -> strict sandbox CSP + utf-8
+      const svgView = await fetch(`${baseUrl}/api/tasks/${task.id}/artifacts/${svgSummary.id}/view`)
+      assert.equal(svgView.status, 200)
+      assert.equal(svgView.headers.get('content-type'), 'image/svg+xml; charset=utf-8')
+      assert.equal(svgView.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(
+        svgView.headers.get('content-security-policy'),
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;",
+      )
+      assert.equal(svgView.headers.get('content-disposition'), null)
+
+      // /view PNG -> decoded binary bytes, no sandbox CSP
+      const pngView = await fetch(`${baseUrl}/api/tasks/${task.id}/artifacts/${pngSummary.id}/view`)
+      assert.equal(pngView.status, 200)
+      assert.equal(pngView.headers.get('content-type'), 'image/png')
+      assert.equal(pngView.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(pngView.headers.get('content-security-policy'), null)
+      const receivedPng = Buffer.from(await pngView.arrayBuffer())
+      assert.deepEqual(receivedPng, pngBytes)
+
+      // DELETE artifact + 404 on second delete
+      const delRes = await requestJson(baseUrl, 'DELETE', `/api/tasks/${task.id}/artifacts/${inlineSummary.id}`)
+      assert.equal(delRes.status, 200)
+      assert.deepEqual(delRes.json, { deleted: true })
+
+      const delAgain = await requestJson(baseUrl, 'DELETE', `/api/tasks/${task.id}/artifacts/${inlineSummary.id}`)
+      assert.equal(delAgain.status, 404)
+
+      // Verify SSE events
+      await new Promise((r) => setTimeout(r, 50))
+      const createdEvents = sseEvents.filter((e) => e.type === 'task_artifact_created')
+      const deletedEvents = sseEvents.filter((e) => e.type === 'task_artifact_deleted')
+      assert.ok(createdEvents.length >= 4)
+      assert.equal(createdEvents[0].projectId, project.id)
+      assert.equal(createdEvents[0].taskId, task.id)
+      assert.equal(createdEvents[0].artifact.id, htmlCreate.json.id)
+      assert.equal(deletedEvents.length, 1)
+      assert.equal(deletedEvents[0].projectId, project.id)
+      assert.equal(deletedEvents[0].taskId, task.id)
+      assert.equal(deletedEvents[0].artifactId, inlineSummary.id)
+    } finally {
+      sseAbort.abort()
+      await ssePromise
       await app.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }

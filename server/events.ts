@@ -13,9 +13,11 @@ import type {
 } from './db.ts'
 import {
   buildContinuationPrompt,
+  buildEphemeralPrompt,
   buildOrchestratorContinuationPrompt,
   buildOrchestratorPrompt,
   buildPrompt,
+  DEFAULT_EPHEMERAL_ROLE_PROMPT,
   parseOrchestratorActions,
 } from './bob.ts'
 import type {
@@ -44,6 +46,9 @@ export interface SseEvent {
   type: string
   projectId: string | null
   payload?: unknown
+  taskId?: string | null
+  artifact?: unknown
+  artifactId?: string
 }
 
 export type PrStatusProvider = (
@@ -62,9 +67,17 @@ export interface EventBusOptions {
   getPrStatus?: PrStatusProvider
 }
 
+const EPHEMERAL_KEY_PREFIX = 'ephemeral:'
+function makeEphemeralAgentKey(name: string): string {
+  return `${EPHEMERAL_KEY_PREFIX}${name.toLowerCase()}`
+}
+function isEphemeralAgentKey(key: string | null | undefined): boolean {
+  return Boolean(key && key.startsWith(EPHEMERAL_KEY_PREFIX))
+}
+
 interface QueuedTask {
   runId: string
-  agentId: string
+  agentId: string | null
   projectId: string
   taskId: string | null
   triggerMessage: Message | null
@@ -74,6 +87,10 @@ interface QueuedTask {
   maxTurnsOverride?: number | null
   maxCostOverrideUsd?: number | null
   reservedBudgetUsd?: number | null
+  ephemeral?: {
+    name: string
+    rolePrompt: string
+  } | null
 }
 
 interface ActiveWorkerMeta {
@@ -126,7 +143,7 @@ function extractWorkerReport(
     return `Status: failed — ${error || 'Unknown error'}`
   }
 
-  const header = `Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`
+  const header = `Status: ${status} | Cost: ${costUsd.toFixed(4)} Bobcoins${prUrl ? ` | PR: ${prUrl}` : ''}`
   if (agentName?.toLowerCase() === 'reviewer') {
     const parts = [header]
     if (error) parts.push(`Error: ${error}`)
@@ -639,7 +656,7 @@ export function createEventBus(options: EventBusOptions) {
 
   function pauseForBudgetCap(wf: TaskWorkflow, totalCost: number, cap?: number): TaskWorkflow {
     const effectiveCap = cap ?? wf.max_cost_usd ?? 0
-    const reason = `Paused: reached budget cap ($${totalCost.toFixed(2)} / $${effectiveCap.toFixed(2)})`
+    const reason = `Paused: reached budget cap (${totalCost.toFixed(2)} / ${effectiveCap.toFixed(2)} Bobcoins)`
     const updated =
       db.updateTaskWorkflow(wf.id, {
         status: 'paused',
@@ -651,14 +668,14 @@ export function createEventBus(options: EventBusOptions) {
       ensureGuardrailApproval(
         task,
         'guardrail_budget',
-        `Task budget ceiling reached ($${totalCost.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
-        `Workflow **${wf.name}** paused because total task spend hit the configured ceiling of **$${task.max_cost_usd.toFixed(2)}**.\n\n- **Raise ceiling** to allow additional spend.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+        `Task budget ceiling reached (${totalCost.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
+        `Workflow **${wf.name}** paused because total task spend hit the configured ceiling of **${task.max_cost_usd.toFixed(2)} Bobcoins**.\n\n- **Raise ceiling** to allow additional spend.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
       )
     } else {
       postSystemMessage(
         wf.project_id,
         wf.task_id,
-        `Workflow "${wf.name}" paused: budget cap reached ($${totalCost.toFixed(2)} / $${effectiveCap.toFixed(2)}).`,
+        `Workflow "${wf.name}" paused: budget cap reached (${totalCost.toFixed(2)} / ${effectiveCap.toFixed(2)} Bobcoins).`,
       )
     }
     return updated
@@ -793,8 +810,8 @@ export function createEventBus(options: EventBusOptions) {
             ensureGuardrailApproval(
               task,
               'guardrail_budget',
-              `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
-              `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${task.max_cost_usd.toFixed(2)}**.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+              `Task budget ceiling reached (${spent.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
+              `Total task spend (**${spent.toFixed(2)} Bobcoins**) reached the configured ceiling of **${task.max_cost_usd.toFixed(2)} Bobcoins**.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
             )
             break
           }
@@ -1139,8 +1156,8 @@ export function createEventBus(options: EventBusOptions) {
           ensureGuardrailApproval(
             activeTask,
             'guardrail_budget',
-            `Task budget ceiling reached ($${spentNow.toFixed(2)} / $${activeTask.max_cost_usd.toFixed(2)})`,
-            `Total task spend (**$${spentNow.toFixed(2)}**) reached the configured ceiling of **$${activeTask.max_cost_usd.toFixed(2)}**.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+            `Task budget ceiling reached (${spentNow.toFixed(2)} / ${activeTask.max_cost_usd.toFixed(2)} Bobcoins)`,
+            `Total task spend (**${spentNow.toFixed(2)} Bobcoins**) reached the configured ceiling of **${activeTask.max_cost_usd.toFixed(2)} Bobcoins**.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
           )
           break
         }
@@ -1256,7 +1273,10 @@ export function createEventBus(options: EventBusOptions) {
   ): Promise<void> {
     const freshTask = db.getTask(task.id) ?? task
     const delegateActions = actions.filter(
-      (a): a is Extract<OrchestratorAction, { type: 'delegate' }> => a.type === 'delegate',
+      (
+        a,
+      ): a is Extract<OrchestratorAction, { type: 'delegate' | 'delegate_ephemeral' }> =>
+        a.type === 'delegate' || a.type === 'delegate_ephemeral',
     )
 
     // Pre-validate budget for delegate actions in batch; if blocked, execute non-delegating
@@ -1267,9 +1287,12 @@ export function createEventBus(options: EventBusOptions) {
       const available = getAvailableTaskBudget(freshTask)
       if (available <= 0) {
         const spent = db.getTaskTotalCostUsd(freshTask.id)
+        const targetNames = delegateActions
+          .map((d) => (d.type === 'delegate' ? d.agent : d.name))
+          .join(', ')
         budgetBlocked = {
-          title: `Task budget ceiling reached ($${spent.toFixed(2)} / $${freshTask.max_cost_usd.toFixed(2)})`,
-          brief: `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${freshTask.max_cost_usd.toFixed(2)}** before launching ${delegateActions.map((d) => d.agent).join(', ')}.\n\n- **Raise ceiling** to continue.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+          title: `Task budget ceiling reached (${spent.toFixed(2)} / ${freshTask.max_cost_usd.toFixed(2)} Bobcoins)`,
+          brief: `Total task spend (**${spent.toFixed(2)} Bobcoins**) reached the configured ceiling of **${freshTask.max_cost_usd.toFixed(2)} Bobcoins** before launching ${targetNames}.\n\n- **Raise ceiling** to continue.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
         }
       } else {
         const unpricedCount = delegateActions.filter((d) => d.max_cost_usd === undefined).length
@@ -1277,22 +1300,28 @@ export function createEventBus(options: EventBusOptions) {
         const remainingForUnpriced = Math.max(0, available - explicitTotal)
         if (explicitTotal > available) {
           budgetBlocked = {
-            title: `Insufficient budget for parallel delegations ($${explicitTotal.toFixed(2)} requested / $${available.toFixed(2)} left)`,
-            brief: `Requested parallel delegations require **$${explicitTotal.toFixed(2)}**, exceeding remaining budget **$${available.toFixed(2)}**.\n\n- **Raise ceiling** or **Switch to unlimited** to proceed.`,
+            title: `Insufficient budget for parallel delegations (${explicitTotal.toFixed(2)} requested / ${available.toFixed(2)} left)`,
+            brief: `Requested parallel delegations require **${explicitTotal.toFixed(2)} Bobcoins**, exceeding remaining budget **${available.toFixed(2)} Bobcoins**.\n\n- **Raise ceiling** or **Switch to unlimited** to proceed.`,
           }
         } else {
           const defaultShare = unpricedCount > 0 ? remainingForUnpriced / unpricedCount : 0
           for (const d of delegateActions) {
-            const agent = db.getAgentByName(projectId, d.agent)
-            const cap = Math.min(d.max_cost_usd ?? agent?.max_cost_usd ?? defaultShare, available)
-            plannedReservations.set(d.agent.toLowerCase(), Math.max(0, cap))
+            if (d.type === 'delegate') {
+              const agent = db.getAgentByName(projectId, d.agent)
+              const cap = Math.min(d.max_cost_usd ?? agent?.max_cost_usd ?? defaultShare, available)
+              plannedReservations.set(d.agent.toLowerCase(), Math.max(0, cap))
+            } else {
+              const cap = Math.min(d.max_cost_usd ?? defaultShare, available)
+              plannedReservations.set(makeEphemeralAgentKey(d.name), Math.max(0, cap))
+            }
           }
         }
       }
     }
 
     if (budgetBlocked) {
-      for (const action of actions) {
+      const hasUserReply = actions.some((a) => a.type === 'reply_user' || a.type === 'complete')
+    for (const action of actions) {
         if (action.type === 'update_task_memory') {
           const mem = db.upsertTaskMemory({
             project_id: projectId,
@@ -1317,6 +1346,7 @@ export function createEventBus(options: EventBusOptions) {
       return
     }
 
+    const hasUserReply = actions.some((a) => a.type === 'reply_user' || a.type === 'complete')
     for (const action of actions) {
       if (action.type === 'update_task_memory') {
         const mem = db.upsertTaskMemory({
@@ -1330,12 +1360,11 @@ export function createEventBus(options: EventBusOptions) {
         emit({ type: 'task_memory.updated', projectId, payload: mem })
       } else if (action.type === 'cancel') {
         const agent = db.getAgentByName(projectId, action.agent)
-        if (!agent) continue
-        const laneKey = makeLaneKey(agent.id, task.id)
-        const activeRunId = activeRunIdByKey.get(laneKey)
-        if (activeRunId) {
-          markOrchestratorRunCancelledId(activeRunId)
-          await runner.cancelRunAndWait(activeRunId)
+        const dbLaneKey = agent ? makeLaneKey(agent.id, task.id) : null
+        const dbActiveRunId = dbLaneKey ? activeRunIdByKey.get(dbLaneKey) : undefined
+        if (agent && dbActiveRunId) {
+          markOrchestratorRunCancelledId(dbActiveRunId)
+          await runner.cancelRunAndWait(dbActiveRunId)
           postOrchestratorMessage(
             projectId,
             task.id,
@@ -1343,7 +1372,55 @@ export function createEventBus(options: EventBusOptions) {
             'agents',
             runId,
           )
+        } else {
+          const ephLaneKey = makeLaneKey(makeEphemeralAgentKey(action.agent), task.id)
+          const ephActiveRunId = activeRunIdByKey.get(ephLaneKey)
+          if (ephActiveRunId) {
+            markOrchestratorRunCancelledId(ephActiveRunId)
+            await runner.cancelRunAndWait(ephActiveRunId)
+            postOrchestratorMessage(
+              projectId,
+              task.id,
+              `Cancelled @${action.agent}${action.reason ? `: ${action.reason}` : '.'}`,
+              'agents',
+              runId,
+            )
+          }
         }
+      } else if (action.type === 'delegate_ephemeral') {
+        const ephemeralKey = makeEphemeralAgentKey(action.name)
+        const laneKey = makeLaneKey(ephemeralKey, task.id)
+        const normPrompt = normalizeText(action.prompt)
+        const queued = queues.get(laneKey) ?? []
+        const isDuplicateQueued = queued.some((q) => normalizeText(q.promptOverride ?? '') === normPrompt)
+        const activeMeta = activeWorkersByTask.get(task.id)?.get(ephemeralKey)
+        const isDuplicateActive = Boolean(activeMeta && normalizeText(activeMeta.fullPrompt) === normPrompt)
+        if (isDuplicateQueued || isDuplicateActive) {
+          postOrchestratorMessage(
+            projectId,
+            task.id,
+            `Skipped duplicate one-off delegation to @${action.name} (already active/queued).`,
+            'agents',
+            runId,
+          )
+          continue
+        }
+        const reservedUsd = plannedReservations.get(ephemeralKey) ?? null
+        postOrchestratorMessage(
+          projectId,
+          task.id,
+          `Spawning one-off agent ${action.name}: ${truncateSummary(action.prompt, 320)}`,
+          'agents',
+          runId,
+        )
+        enqueueEphemeralTask(projectId, task.id, {
+          name: action.name,
+          rolePrompt: action.role_prompt?.trim() || DEFAULT_EPHEMERAL_ROLE_PROMPT,
+          prompt: action.prompt,
+          maxTurnsOverride: action.max_turns ?? 30,
+          maxCostOverrideUsd: action.max_cost_usd ?? null,
+          reservedBudgetUsd: reservedUsd,
+        })
       } else if (action.type === 'delegate') {
         const agent = db.getAgentByName(projectId, action.agent)
         if (!agent || agent.status === 'paused') continue
@@ -1404,11 +1481,22 @@ export function createEventBus(options: EventBusOptions) {
       } else if (action.type === 'wait') {
         // Intentional no-op while active workers finish.
       } else if (action.type === 'workflow_advance') {
-        advanceTaskWorkflow(task.id, action.note, { notifyOrchestrator: false })
+        advanceTaskWorkflow(task.id, action.note, { notifyOrchestrator: !hasUserReply })
       } else if (action.type === 'workflow_send_back') {
         sendBackTaskWorkflow(task.id, action.target, action.feedback)
       } else if (action.type === 'workflow_complete') {
-        completeTaskWorkflow(task.id, action.summary, { notifyOrchestrator: false })
+        const trimmedSummary = action.summary?.trim() || ''
+        if (!hasUserReply && trimmedSummary) {
+          completeTaskWorkflow(task.id, trimmedSummary, {
+            notifyOrchestrator: false,
+            skipSummaryInSystemMessage: true,
+          })
+          postOrchestratorMessage(projectId, task.id, trimmedSummary, 'user', runId)
+        } else if (!hasUserReply && !trimmedSummary) {
+          completeTaskWorkflow(task.id, undefined, { notifyOrchestrator: true })
+        } else {
+          completeTaskWorkflow(task.id, action.summary, { notifyOrchestrator: false })
+        }
       } else if (action.type === 'workflow_pause') {
         pauseTaskWorkflow(task.id, action.reason)
       } else if (action.type === 'workflow_start') {
@@ -1554,7 +1642,7 @@ export function createEventBus(options: EventBusOptions) {
   function finishWorkflowCompleted(
     wf: TaskWorkflow,
     summary?: string | null,
-    opts?: { notifyOrchestrator?: boolean },
+    opts?: { notifyOrchestrator?: boolean; skipSummaryInSystemMessage?: boolean },
   ): TaskWorkflow {
     const now = new Date().toISOString()
     const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) => {
@@ -1575,7 +1663,8 @@ export function createEventBus(options: EventBusOptions) {
         completed_at: now,
       }) ?? wf
     emitTaskWorkflow(completed)
-    const summaryText = summary?.trim() ? ` — ${summary.trim()}` : ''
+    const summaryText =
+      !opts?.skipSummaryInSystemMessage && summary?.trim() ? ` — ${summary.trim()}` : ''
     postSystemMessage(
       wf.project_id,
       wf.task_id,
@@ -1598,7 +1687,33 @@ export function createEventBus(options: EventBusOptions) {
         })
       }
     }
+    promoteNextQueuedWorkflow(completed.task_id)
     return completed
+  }
+
+  function promoteNextQueuedWorkflow(taskId: string): TaskWorkflow | null {
+    const task = db.getTask(taskId)
+    if (!task || task.status !== 'open') return null
+    const current = db.getTaskWorkflow(taskId)
+    if (
+      current &&
+      (current.status === 'idle' ||
+        current.status === 'running' ||
+        current.status === 'paused' ||
+        current.status === 'waiting_approval' ||
+        current.status === 'waiting_orchestrator')
+    ) {
+      return null
+    }
+    const next = db.getNextQueuedTaskWorkflow(taskId)
+    if (!next) return null
+    db.updateTaskWorkflow(next.id, { status: 'idle', last_error: null })
+    postSystemMessage(
+      next.project_id,
+      next.task_id,
+      `Starting queued workflow "${next.name}"...`,
+    )
+    return startTaskWorkflow(taskId)
   }
 
   function dispatchOrchestratorWorkflowGate(
@@ -1842,6 +1957,79 @@ export function createEventBus(options: EventBusOptions) {
     return run
   }
 
+  function enqueueEphemeralTask(
+    projectId: string,
+    taskId: string,
+    opts: {
+      name: string
+      rolePrompt: string
+      prompt: string
+      maxTurnsOverride?: number | null
+      maxCostOverrideUsd?: number | null
+      reservedBudgetUsd?: number | null
+    },
+  ): Run {
+    const project = db.getProject(projectId)
+    if (!project) {
+      throw makeHttpError(`Project ${projectId} not found`, 404)
+    }
+    const task = db.getTask(taskId)
+    if (!task) {
+      throw makeHttpError(`Task ${taskId} not found`, 404)
+    }
+    const prompt = buildEphemeralPrompt({
+      project,
+      name: opts.name,
+      rolePrompt: opts.rolePrompt,
+      prompt: opts.prompt,
+      task,
+    })
+
+    const run = db.createRun({
+      project_id: projectId,
+      task_id: taskId,
+      agent_id: null,
+      actor_type: 'agent',
+      actor_name: opts.name,
+      trigger_message_id: null,
+      status: 'queued',
+      prompt,
+      max_turns_override: opts.maxTurnsOverride ?? 30,
+      max_cost_override_usd: opts.maxCostOverrideUsd ?? null,
+    })
+
+    if (opts.reservedBudgetUsd && opts.reservedBudgetUsd > 0) {
+      reserveBudget(run.id, taskId, opts.reservedBudgetUsd)
+    }
+
+    emit({ type: 'run.created', projectId, payload: run })
+
+    const ephemeralKey = makeEphemeralAgentKey(opts.name)
+    const laneKey = makeLaneKey(ephemeralKey, taskId)
+    const queue = queues.get(laneKey) ?? []
+    queue.push({
+      runId: run.id,
+      agentId: null,
+      projectId,
+      taskId,
+      triggerMessage: null,
+      promptOverride: opts.prompt,
+      hopCount: 0,
+      workflowContext: null,
+      maxTurnsOverride: opts.maxTurnsOverride ?? 30,
+      maxCostOverrideUsd: opts.maxCostOverrideUsd ?? null,
+      reservedBudgetUsd: opts.reservedBudgetUsd ?? null,
+      ephemeral: {
+        name: opts.name,
+        rolePrompt: opts.rolePrompt,
+      },
+    })
+    queues.set(laneKey, queue)
+
+    startWorkerIfNeeded(laneKey)
+    return run
+  }
+
   function startWorkerIfNeeded(laneKey: string): void {
     if (shuttingDown) return
     if (runningKeys.has(laneKey)) return
@@ -1876,14 +2064,34 @@ export function createEventBus(options: EventBusOptions) {
       incrementInFlightTaskWorker(item.taskId)
 
       try {
+        const isEphemeral = Boolean(item.ephemeral)
         const existingRun = db.getRun(item.runId)
         if (!existingRun || existingRun.status === 'cancelled') {
           releaseBudget(item.runId)
-          reconcileAgentStatus(item.agentId, item.projectId)
+          if (!isEphemeral && item.agentId) {
+            reconcileAgentStatus(item.agentId, item.projectId)
+          }
           continue
         }
 
-        const agent = db.getAgent(item.agentId)
+        const agent: Agent | null = isEphemeral
+          ? {
+              id: makeEphemeralAgentKey(item.ephemeral!.name),
+              project_id: item.projectId,
+              name: item.ephemeral!.name,
+              role_prompt: item.ephemeral!.rolePrompt,
+              subscriptions: [],
+              status: 'idle',
+              max_turns: item.maxTurnsOverride ?? 30,
+              max_cost_usd: item.maxCostOverrideUsd ?? null,
+              allow_mcp: false,
+              bob_session_id: null,
+              bob_cumulative_cost_usd: 0,
+              created_at: new Date().toISOString(),
+            }
+          : item.agentId
+            ? db.getAgent(item.agentId)
+            : null
         const project = db.getProject(item.projectId)
         let task = item.taskId ? db.getTask(item.taskId) : null
         if (!agent || !project || (item.taskId && (!task || task.status === 'done'))) {
@@ -1901,7 +2109,9 @@ export function createEventBus(options: EventBusOptions) {
           if (item.workflowContext && item.taskId) {
             pauseWorkflowIfActiveStepRun(item.taskId, item.runId, 'Step run cancelled')
           }
-          reconcileAgentStatus(item.agentId, item.projectId)
+          if (!isEphemeral && item.agentId) {
+            reconcileAgentStatus(item.agentId, item.projectId)
+          }
           continue
         }
 
@@ -1968,21 +2178,27 @@ export function createEventBus(options: EventBusOptions) {
             if (item.workflowContext && item.taskId && !shuttingDown) {
               pauseWorkflowIfActiveStepRun(item.taskId, item.runId, 'Step run cancelled')
             }
-            reconcileAgentStatus(item.agentId, item.projectId)
+            if (!isEphemeral && item.agentId) {
+              reconcileAgentStatus(item.agentId, item.projectId)
+            }
             continue
           }
           task = postWtTask
         }
 
-        const existingTaskSession = item.taskId
+        const existingTaskSession = !isEphemeral && item.taskId
           ? db.getTaskSession(item.taskId, agent.id)
           : null
-        const resumeSessionId = item.taskId
-          ? (existingTaskSession?.bob_session_id?.trim() || null)
-          : (agent.bob_session_id?.trim() || null)
-        const resumeCumulativeCostUsd = item.taskId
-          ? (existingTaskSession?.cumulative_cost_usd ?? 0)
-          : (resumeSessionId ? (agent.bob_cumulative_cost_usd ?? 0) : 0)
+        const resumeSessionId = isEphemeral
+          ? null
+          : item.taskId
+            ? (existingTaskSession?.bob_session_id?.trim() || null)
+            : (agent.bob_session_id?.trim() || null)
+        const resumeCumulativeCostUsd = isEphemeral
+          ? 0
+          : item.taskId
+            ? (existingTaskSession?.cumulative_cost_usd ?? 0)
+            : (resumeSessionId ? (agent.bob_cumulative_cost_usd ?? 0) : 0)
 
         // Compute effective run cap using task remaining budget if not already reserved
         let effectiveRunCapUsd: number | null = item.maxCostOverrideUsd ?? agent.max_cost_usd ?? null
@@ -2001,14 +2217,16 @@ export function createEventBus(options: EventBusOptions) {
             ensureGuardrailApproval(
               task,
               'guardrail_budget',
-              `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
-              `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${task.max_cost_usd.toFixed(2)}** before launching @${agent.name}.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+              `Task budget ceiling reached (${spent.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
+              `Total task spend (**${spent.toFixed(2)} Bobcoins**) reached the configured ceiling of **${task.max_cost_usd.toFixed(2)} Bobcoins** before launching @${agent.name}.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
             )
             if (item.workflowContext && item.taskId) {
               const wf = db.getTaskWorkflowById(item.workflowContext.workflowId)
               if (wf) pauseForBudgetCap(wf, spent, task.max_cost_usd)
             }
-            reconcileAgentStatus(item.agentId, item.projectId)
+            if (!isEphemeral && item.agentId) {
+              reconcileAgentStatus(item.agentId, item.projectId)
+            }
             continue
           }
           if (item.reservedBudgetUsd && item.reservedBudgetUsd > 0) {
@@ -2030,21 +2248,23 @@ export function createEventBus(options: EventBusOptions) {
             ensureGuardrailApproval(
               task,
               'guardrail_budget',
-              `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
-              `No remaining task budget is available to launch @${agent.name} (**$${spent.toFixed(2)}** spent of **$${task.max_cost_usd.toFixed(2)}**).\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+              `Task budget ceiling reached (${spent.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
+              `No remaining task budget is available to launch @${agent.name} (**${spent.toFixed(2)} Bobcoins** spent of **${task.max_cost_usd.toFixed(2)} Bobcoins**).\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
             )
             if (item.workflowContext && item.taskId) {
               const wf = db.getTaskWorkflowById(item.workflowContext.workflowId)
               if (wf) pauseForBudgetCap(wf, spent, task.max_cost_usd)
             }
-            reconcileAgentStatus(item.agentId, item.projectId)
+            if (!isEphemeral && item.agentId) {
+              reconcileAgentStatus(item.agentId, item.projectId)
+            }
             continue
           }
         }
 
         let prStatus: PrStatusSnapshot | null = null
         let prWorktreeStatus: PrWorktreeStatus | null = null
-        if (item.taskId && task?.pr_url?.trim()) {
+        if (!isEphemeral && item.taskId && task?.pr_url?.trim()) {
           prStatus = await resolvePrStatus(task.id, { fresh: true, maxAgeMs: 30_000 })
           if (task.worktree_path) {
             const readOnlyPr = computeReadOnlyPr(task)
@@ -2081,46 +2301,61 @@ export function createEventBus(options: EventBusOptions) {
             if (item.workflowContext && !shuttingDown) {
               pauseWorkflowIfActiveStepRun(item.taskId, item.runId, 'Step run cancelled')
             }
-            reconcileAgentStatus(item.agentId, item.projectId)
+            if (!isEphemeral && item.agentId) {
+              reconcileAgentStatus(item.agentId, item.projectId)
+            }
             continue
           }
           task = postPrTask
         }
 
         // Rebuild prompt right before execution so the agent sees the latest board & memories.
-        const lastRunCutoff = resumeSessionId
-          ? getLastAgentRunCutoff(project.id, item.taskId, agent.id, item.runId)
-          : null
-        const lastPrHeadSha = existingTaskSession?.last_pr_head_sha ?? null
-        const promptInput = {
-          project,
-          agent,
-          projectMemories: db.listProjectMemories(project.id),
-          agentMemories: db.listAgentMemories(project.id, agent.id),
-          recentMessages: getRecentMessagesForRun(
-            project.id,
-            item.taskId,
-            agent.id,
-            item.runId,
-            Boolean(resumeSessionId),
-          ),
-          task,
-          triggerMessage: item.triggerMessage,
-          promptOverride: item.promptOverride,
-          workflowContext: item.workflowContext ?? null,
-          lastRunCutoff,
-          isOrchestratorDelegation: Boolean(item.taskId && !item.workflowContext && item.promptOverride),
-          prStatus,
-          lastPrHeadSha,
-          prWorktreeStatus,
+        let fallbackPrompt: string
+        let freshPrompt: string
+        if (isEphemeral) {
+          freshPrompt = buildEphemeralPrompt({
+            project,
+            name: agent.name,
+            rolePrompt: agent.role_prompt,
+            prompt: item.promptOverride ?? '',
+            task,
+          })
+          fallbackPrompt = freshPrompt
+        } else {
+          const lastRunCutoff = resumeSessionId
+            ? getLastAgentRunCutoff(project.id, item.taskId, agent.id, item.runId)
+            : null
+          const lastPrHeadSha = existingTaskSession?.last_pr_head_sha ?? null
+          const promptInput = {
+            project,
+            agent,
+            projectMemories: db.listProjectMemories(project.id),
+            agentMemories: db.listAgentMemories(project.id, agent.id),
+            recentMessages: getRecentMessagesForRun(
+              project.id,
+              item.taskId,
+              agent.id,
+              item.runId,
+              Boolean(resumeSessionId),
+            ),
+            task,
+            triggerMessage: item.triggerMessage,
+            promptOverride: item.promptOverride,
+            workflowContext: item.workflowContext ?? null,
+            lastRunCutoff,
+            isOrchestratorDelegation: Boolean(item.taskId && !item.workflowContext && item.promptOverride),
+            prStatus,
+            lastPrHeadSha,
+            prWorktreeStatus,
+          }
+          fallbackPrompt = buildPrompt({
+            ...promptInput,
+            recentMessages: item.taskId
+              ? db.listMessages(project.id, 15, undefined, item.taskId)
+              : db.listMessages(project.id, 15),
+          })
+          freshPrompt = resumeSessionId ? buildContinuationPrompt(promptInput) : fallbackPrompt
         }
-        const fallbackPrompt = buildPrompt({
-          ...promptInput,
-          recentMessages: item.taskId
-            ? db.listMessages(project.id, 15, undefined, item.taskId)
-            : db.listMessages(project.id, 15),
-        })
-        const freshPrompt = resumeSessionId ? buildContinuationPrompt(promptInput) : fallbackPrompt
 
         const taskLabel = task ? task.title : 'project'
         const startedAt = new Date().toISOString()
@@ -2145,14 +2380,16 @@ export function createEventBus(options: EventBusOptions) {
           safeEmit({ type: 'run.updated', projectId: project.id, payload: startedRun })
         }
         console.log(
-          `[run] start agent=${agent.name} task="${taskLabel}" resume=${Boolean(resumeSessionId)} run=${item.runId.slice(0, 8)}`,
+          `[run] start agent=${agent.name} task="${taskLabel}" resume=${Boolean(resumeSessionId)}${isEphemeral ? ' ephemeral=true' : ''} run=${item.runId.slice(0, 8)}`,
         )
 
-        const prevCount = incrementAgentActive(agent.id, item.runId)
-        if (prevCount === 0 && agent.status !== 'paused') {
-          const runningAgent = db.updateAgent(agent.id, { status: 'running' })
-          if (runningAgent) {
-            safeEmit({ type: 'agent.updated', projectId: project.id, payload: runningAgent })
+        if (!isEphemeral) {
+          const prevCount = incrementAgentActive(agent.id, item.runId)
+          if (prevCount === 0 && agent.status !== 'paused') {
+            const runningAgent = db.updateAgent(agent.id, { status: 'running' })
+            if (runningAgent) {
+              safeEmit({ type: 'agent.updated', projectId: project.id, payload: runningAgent })
+            }
           }
         }
 
@@ -2180,7 +2417,7 @@ export function createEventBus(options: EventBusOptions) {
                 payload: {
                   runId: item.runId,
                   taskId: item.taskId,
-                  agentId: agent.id,
+                  agentId: isEphemeral ? null : agent.id,
                   agentName: agent.name,
                   activity,
                 },
@@ -2200,13 +2437,38 @@ export function createEventBus(options: EventBusOptions) {
                 payload: {
                   runId: item.runId,
                   taskId: item.taskId,
-                  agentId: agent.id,
+                  agentId: isEphemeral ? null : agent.id,
                   agentName: agent.name,
                   text,
                   delta: incremental,
                   ...(reset ? { reset: true } : {}),
                 },
               })
+            },
+            onArtifact: (captured) => {
+              if (!item.taskId) return
+              try {
+                const summary = db.createTaskArtifact({
+                  project_id: project.id,
+                  task_id: item.taskId,
+                  artifact_id: captured.artifactId,
+                  title: captured.title,
+                  description: captured.description,
+                  media_type: captured.mediaType,
+                  content: captured.content,
+                  is_base64: false,
+                  agent_name: agent.name,
+                  run_id: item.runId,
+                })
+                safeEmit({
+                  type: 'task_artifact_created',
+                  projectId: project.id,
+                  taskId: item.taskId,
+                  artifact: summary,
+                })
+              } catch (err) {
+                console.error(`[events] failed to persist captured artifact run=${item.runId}:`, err)
+              }
             },
           })
         } finally {
@@ -2217,7 +2479,9 @@ export function createEventBus(options: EventBusOptions) {
           if (item.taskId) {
             clearActiveWorker(item.taskId, agent.id, item.runId)
           }
-          decrementAgentActive(agent.id, item.runId)
+          if (!isEphemeral) {
+            decrementAgentActive(agent.id, item.runId)
+          }
         }
 
         const wasCancelledByOrchestrator = orchestratorCancelledRunIds.delete(item.runId)
@@ -2225,11 +2489,11 @@ export function createEventBus(options: EventBusOptions) {
         const durationSec = ((Date.parse(finishedAt) - Date.parse(startedAt)) / 1000).toFixed(1)
         if (result.status === 'completed') {
           console.log(
-            `[run] done agent=${agent.name} task="${taskLabel}" status=completed cost=$${result.costUsd.toFixed(4)} duration=${durationSec}s run=${item.runId.slice(0, 8)}`,
+            `[run] done agent=${agent.name} task="${taskLabel}" status=completed cost=${result.costUsd.toFixed(4)} duration=${durationSec}s run=${item.runId.slice(0, 8)}`,
           )
         } else {
           console.error(
-            `[run] done agent=${agent.name} task="${taskLabel}" status=${result.status} cost=$${result.costUsd.toFixed(4)} duration=${durationSec}s run=${item.runId.slice(0, 8)} error="${result.error ?? ''}"`,
+            `[run] done agent=${agent.name} task="${taskLabel}" status=${result.status} cost=${result.costUsd.toFixed(4)} duration=${durationSec}s run=${item.runId.slice(0, 8)} error="${result.error ?? ''}"`,
           )
         }
 
@@ -2244,10 +2508,10 @@ export function createEventBus(options: EventBusOptions) {
           safeEmit({ type: 'run.updated', projectId: project.id, payload: finishedRun })
         }
 
-        const latestAgent = db.getAgent(agent.id)
+        const latestAgent = isEphemeral ? null : db.getAgent(agent.id)
         let taskUpdated = false
 
-        if (item.taskId) {
+        if (!isEphemeral && item.taskId) {
           const latestTask = db.getTask(item.taskId)
           if (latestTask && latestTask.status === 'open' && latestAgent) {
             if (result.sessionId) {
@@ -2338,15 +2602,20 @@ export function createEventBus(options: EventBusOptions) {
         let capturedPrUrl: string | null = null
         if (item.taskId && result.status === 'completed' && result.output) {
           const latestTask = db.getTask(item.taskId)
-          const extracted =
-            extractPrRefFromText(result.output, latestTask?.source_url) ??
-            result.output.match(PR_URL_RE)?.[0] ??
-            null
-          if (extracted) {
-            capturedPrUrl = extracted
-            if (latestTask && latestTask.pr_url !== extracted) {
-              db.updateTask(item.taskId, { pr_url: extracted })
-              taskUpdated = true
+          const existingPrUrl = latestTask?.pr_url?.trim() || null
+          if (existingPrUrl) {
+            capturedPrUrl = existingPrUrl
+          } else {
+            const extracted =
+              extractPrRefFromText(result.output, latestTask?.source_url) ??
+              result.output.match(PR_URL_RE)?.[0] ??
+              null
+            if (extracted) {
+              capturedPrUrl = extracted
+              if (latestTask) {
+                db.updateTask(item.taskId, { pr_url: extracted })
+                taskUpdated = true
+              }
             }
           }
         }
@@ -2403,15 +2672,17 @@ export function createEventBus(options: EventBusOptions) {
               // Best-effort partial progress summary.
             }
           }
-          const mem = db.upsertTaskMemory({
-            project_id: project.id,
-            task_id: item.taskId,
-            key: `worker:${selfLower}:latest`,
-            content: extractedReport,
-            source_type: 'worker',
-            source_name: selfName,
-          })
-          safeEmit({ type: 'task_memory.updated', projectId: project.id, payload: mem })
+          if (!isEphemeral) {
+            const mem = db.upsertTaskMemory({
+              project_id: project.id,
+              task_id: item.taskId,
+              key: `worker:${selfLower}:latest`,
+              content: extractedReport,
+              source_type: 'worker',
+              source_name: selfName,
+            })
+            safeEmit({ type: 'task_memory.updated', projectId: project.id, payload: mem })
+          }
         }
 
         if (result.status === 'failed' && !wasCancelledByOrchestrator && db.getProject(project.id)) {
@@ -2523,6 +2794,7 @@ export function createEventBus(options: EventBusOptions) {
           if (latestTask && latestTask.status === 'open') {
             enqueueTaskOrchestratorNotice(item.taskId, 'worker_finished', {
               agent: selfName,
+              ...(isEphemeral ? { ephemeral: true } : {}),
               runId: item.runId,
               status: result.status,
               costUsd: result.costUsd,
@@ -2709,10 +2981,16 @@ export function createEventBus(options: EventBusOptions) {
           activeRunIdByKey.delete(laneKey)
         }
         if (item.taskId) {
-          clearActiveWorker(item.taskId, item.agentId, item.runId)
+          const workerKey =
+            item.agentId ?? (item.ephemeral ? makeEphemeralAgentKey(item.ephemeral.name) : null)
+          if (workerKey) {
+            clearActiveWorker(item.taskId, workerKey, item.runId)
+          }
         }
-        decrementAgentActive(item.agentId, item.runId)
-        reconcileAgentStatus(item.agentId, item.projectId)
+        if (item.agentId) {
+          decrementAgentActive(item.agentId, item.runId)
+          reconcileAgentStatus(item.agentId, item.projectId)
+        }
       }
     }
   }
@@ -2796,11 +3074,11 @@ export function createEventBus(options: EventBusOptions) {
           ensureGuardrailApproval(
             task,
             'guardrail_budget',
-            `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
-            `Total task spend (**$${spent.toFixed(2)}**) reached the configured ceiling of **$${task.max_cost_usd.toFixed(2)}** before waking @${agent.name}.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
+            `Task budget ceiling reached (${spent.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
+            `Total task spend (**${spent.toFixed(2)} Bobcoins**) reached the configured ceiling of **${task.max_cost_usd.toFixed(2)} Bobcoins** before waking @${agent.name}.\n\n- **Raise ceiling** to continue working.\n- **Switch to unlimited** to remove the task cap.\n- **Reject** to keep dispatch paused.`,
           )
           throw makeHttpError(
-            `Task budget ceiling reached ($${spent.toFixed(2)} / $${task.max_cost_usd.toFixed(2)})`,
+            `Task budget ceiling reached (${spent.toFixed(2)} / ${task.max_cost_usd.toFixed(2)} Bobcoins)`,
             409,
           )
         }
@@ -2813,7 +3091,7 @@ export function createEventBus(options: EventBusOptions) {
     const existing = db.getRun(runId)
     if (!existing) return null
 
-    if (existing.actor_type === 'orchestrator' || !existing.agent_id) {
+    if (existing.actor_type === 'orchestrator') {
       if (existing.status === 'running') {
         const signalled = runner.cancelRun(runId)
         if (!signalled) {
@@ -2835,8 +3113,11 @@ export function createEventBus(options: EventBusOptions) {
       return existing
     }
 
+    const isEphemeral = !existing.agent_id
+    const workerKey = existing.agent_id ?? makeEphemeralAgentKey(existing.actor_name)
+
     if (existing.status === 'queued') {
-      const laneKey = makeLaneKey(existing.agent_id, existing.task_id)
+      const laneKey = makeLaneKey(workerKey, existing.task_id)
       const queue = queues.get(laneKey)
       if (queue) {
         const nextQueue = queue.filter((item) => item.runId !== runId)
@@ -2854,7 +3135,9 @@ export function createEventBus(options: EventBusOptions) {
       if (updated) {
         safeEmit({ type: 'run.updated', projectId: updated.project_id, payload: updated })
       }
-      reconcileAgentStatus(existing.agent_id, existing.project_id)
+      if (!isEphemeral && existing.agent_id) {
+        reconcileAgentStatus(existing.agent_id, existing.project_id)
+      }
       if (!opts?.skipWorkflowPause) {
         pauseWorkflowIfActiveStepRun(existing.task_id, runId, 'Step run cancelled')
       }
@@ -2864,18 +3147,20 @@ export function createEventBus(options: EventBusOptions) {
     if (existing.status === 'running') {
       const signalled = runner.cancelRun(runId)
       if (!signalled) {
-        const laneKey = makeLaneKey(existing.agent_id, existing.task_id)
+        const laneKey = makeLaneKey(workerKey, existing.task_id)
         releaseBudget(runId)
         if (activeRunIdByKey.get(laneKey) === runId) {
           activeRunIdByKey.delete(laneKey)
         }
         if (existing.task_id) {
-          clearActiveWorker(existing.task_id, existing.agent_id, runId)
+          clearActiveWorker(existing.task_id, workerKey, runId)
           if (activeOrchestratorRunIdByTask.get(existing.task_id) === runId) {
             activeOrchestratorRunIdByTask.delete(existing.task_id)
           }
         }
-        decrementAgentActive(existing.agent_id, runId)
+        if (!isEphemeral && existing.agent_id) {
+          decrementAgentActive(existing.agent_id, runId)
+        }
         const updated = db.updateRun(runId, {
           status: 'cancelled',
           error: existing.error ?? 'Orphaned run cancelled',
@@ -2884,7 +3169,9 @@ export function createEventBus(options: EventBusOptions) {
         if (updated) {
           safeEmit({ type: 'run.updated', projectId: updated.project_id, payload: updated })
         }
-        reconcileAgentStatus(existing.agent_id, existing.project_id)
+        if (!isEphemeral && existing.agent_id) {
+          reconcileAgentStatus(existing.agent_id, existing.project_id)
+        }
         if (!opts?.skipWorkflowPause) {
           pauseWorkflowIfActiveStepRun(existing.task_id, runId, 'Step run cancelled')
         }
@@ -2905,7 +3192,7 @@ export function createEventBus(options: EventBusOptions) {
     if (!existing) {
       throw makeHttpError('Run not found', 404)
     }
-    if (existing.actor_type === 'orchestrator' || !existing.agent_id) {
+    if (existing.actor_type === 'orchestrator') {
       if (existing.status === 'running' || existing.status === 'queued') {
         throw makeHttpError(`Orchestrator run is already ${existing.status}`, 409)
       }
@@ -2945,6 +3232,9 @@ export function createEventBus(options: EventBusOptions) {
       scheduleOrchestrator(task.id)
       const activeOrchId = activeOrchestratorRunIdByTask.get(task.id)
       return (activeOrchId ? db.getRun(activeOrchId) : null) ?? existing
+    }
+    if (!existing.agent_id) {
+      throw makeHttpError('Ephemeral one-off runs cannot be retried directly', 400)
     }
     const agent = db.getAgent(existing.agent_id)
     if (!agent) {
@@ -2995,6 +3285,34 @@ export function createEventBus(options: EventBusOptions) {
         cancelRunInternal(r.id, { skipWorkflowPause: true })
       }
     }
+  }
+
+  function startQueuedTaskWorkflow(taskId: string, workflowId: string): TaskWorkflow {
+    const task = db.getTask(taskId)
+    if (!task) throw makeHttpError('Task not found', 404)
+    if (task.status === 'done') {
+      throw makeHttpError(`Task "${task.title}" is already completed`, 409)
+    }
+    const target = db.getTaskWorkflowById(workflowId)
+    if (!target || target.task_id !== taskId) {
+      throw makeHttpError('Queued workflow not found for this task', 404)
+    }
+    if (target.status !== 'queued') {
+      throw makeHttpError(`Workflow "${target.name}" is not queued (status: ${target.status})`, 409)
+    }
+    const current = db.getTaskWorkflow(taskId)
+    if (
+      current &&
+      (current.status === 'idle' ||
+        current.status === 'running' ||
+        current.status === 'paused' ||
+        current.status === 'waiting_approval' ||
+        current.status === 'waiting_orchestrator')
+    ) {
+      throw makeHttpError('Task already has an active workflow', 409)
+    }
+    db.updateTaskWorkflow(target.id, { status: 'idle', last_error: null })
+    return startTaskWorkflow(taskId)
   }
 
   function startTaskWorkflow(taskId: string, prompt?: string): TaskWorkflow {
@@ -3259,7 +3577,7 @@ export function createEventBus(options: EventBusOptions) {
   function completeTaskWorkflow(
     taskId: string,
     summary?: string,
-    opts?: { notifyOrchestrator?: boolean },
+    opts?: { notifyOrchestrator?: boolean; skipSummaryInSystemMessage?: boolean },
   ): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
     if (wf.status === 'completed' || wf.status === 'cancelled') {
@@ -3354,7 +3672,9 @@ export function createEventBus(options: EventBusOptions) {
       }
       for (const item of removed) {
         releaseBudget(item.runId)
-        affectedAgents.set(item.agentId, item.projectId)
+        if (item.agentId) {
+          affectedAgents.set(item.agentId, item.projectId)
+        }
         const updated = db.updateRun(item.runId, {
           status: 'cancelled',
           error: 'Task cancelled or completed',
@@ -3382,7 +3702,9 @@ export function createEventBus(options: EventBusOptions) {
     if (activeWorkers) {
       for (const meta of activeWorkers.values()) {
         runningRunIds.add(meta.runId)
-        if (task) affectedAgents.set(meta.agentId, task.project_id)
+        if (task && !isEphemeralAgentKey(meta.agentId)) {
+          affectedAgents.set(meta.agentId, task.project_id)
+        }
       }
     }
     const activeOrchId = activeOrchestratorRunIdByTask.get(taskId)
@@ -3441,6 +3763,11 @@ export function createEventBus(options: EventBusOptions) {
         }
         decrementAgentActive(cur.agent_id, runId)
         affectedAgents.set(cur.agent_id, cur.project_id)
+      } else if (cur?.actor_type === 'agent' && cur.actor_name) {
+        const laneKey = makeLaneKey(makeEphemeralAgentKey(cur.actor_name), taskId)
+        if (activeRunIdByKey.get(laneKey) === runId) {
+          activeRunIdByKey.delete(laneKey)
+        }
       }
     }
 
@@ -3648,7 +3975,9 @@ export function createEventBus(options: EventBusOptions) {
       if (removed.length === 0) continue
       for (const item of removed) {
         releaseBudget(item.runId)
-        affectedAgents.add(item.agentId)
+        if (item.agentId) {
+          affectedAgents.add(item.agentId)
+        }
         const updated = db.updateRun(item.runId, {
           status: 'cancelled',
           finished_at: new Date().toISOString(),
@@ -3735,6 +4064,7 @@ export function createEventBus(options: EventBusOptions) {
     retryRun,
     waitForIdle,
     startTaskWorkflow,
+    startQueuedTaskWorkflow,
     advanceTaskWorkflow,
     sendBackTaskWorkflow,
     completeTaskWorkflow,

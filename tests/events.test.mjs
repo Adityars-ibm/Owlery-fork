@@ -3085,4 +3085,698 @@ describe('server/events.ts', () => {
       }
     })
   })
+
+  it('does not overwrite an existing task pr_url when worker output mentions another PR', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'DocPipe', path: '/tmp/docpipe' })
+      const reviewer = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review PRs' })
+      const originalPrUrl = 'https://github.com/docling-project/docling-pipelines/pull/1066'
+      const task = db.createTask({
+        project_id: p.id,
+        title: 'PR #1066: refactor logging',
+        pr_url: originalPrUrl,
+        source_url: originalPrUrl,
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output:
+              'The triage bot notes closed PR #138 (https://github.com/docling-project/docling-pipelines/pull/138) touched the same files and does not block this one.',
+            error: null,
+            costUsd: 0.02,
+            sessionCostUsd: 0.02,
+            sessionId: null,
+          }),
+        }),
+      })
+
+      bus.wakeAgent(reviewer.id, 'Check review comments', task.id)
+      await bus.waitForIdle()
+
+      assert.equal(db.getTask(task.id).pr_url, originalPrUrl)
+      const mem = db.getTaskMemoryByKey(task.id, 'worker:reviewer:latest')
+      assert.ok(mem)
+      assert.match(mem.content, /pull\/1066/)
+      assert.doesNotMatch(mem.content, /^PR URL: .*pull\/138/m)
+    })
+  })
+
+  it('auto-promotes queued workflows in FIFO order on completion, not on failure/cancel, and supports manual start', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'QueueProj', path: '/tmp/queueproj' })
+      const builder = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: p.id, title: 'Queued workflow test' })
+
+      const wf1 = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'First WF',
+        steps: [{ agent: 'builder', instruction: 'WF1', gate: 'auto' }],
+      })
+      const wf2 = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Second WF',
+        status: 'queued',
+        steps: [{ agent: 'builder', instruction: 'WF2', gate: 'auto' }],
+      })
+      const wf3 = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Third WF',
+        status: 'queued',
+        steps: [{ agent: 'builder', instruction: 'WF3', gate: 'auto' }],
+      })
+
+      const seen = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async (opts) => {
+            if (opts.prompt.includes('WF1')) {
+              seen.push('WF1')
+              return { status: 'completed', output: 'done 1', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+            }
+            if (opts.prompt.includes('WF2')) {
+              seen.push('WF2')
+              return { status: 'failed', output: '', error: 'boom 2', costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+            }
+            seen.push('WF3')
+            return { status: 'completed', output: 'done 3', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+        }),
+      })
+
+      bus.startTaskWorkflow(task.id)
+      await bus.waitForIdle()
+
+      // WF1 completed -> auto-promoted WF2; WF2 failed -> did NOT auto-promote WF3
+      assert.deepEqual(seen, ['WF1', 'WF2'])
+      assert.equal(db.getTaskWorkflowById(wf1.id)?.status, 'completed')
+      assert.equal(db.getTaskWorkflowById(wf2.id)?.status, 'failed')
+      assert.equal(db.getTaskWorkflowById(wf3.id)?.status, 'queued')
+
+      // Manual start of queued WF3 succeeds once no workflow is active
+      bus.startQueuedTaskWorkflow(task.id, wf3.id)
+      await bus.waitForIdle()
+
+      assert.deepEqual(seen, ['WF1', 'WF2', 'WF3'])
+      assert.equal(db.getTaskWorkflowById(wf3.id)?.status, 'completed')
+    })
+  })
+
+  it('spawns zero-context ephemeral agents, leaves no DB agent/session/memory, reports back, and handles cancel/retry/budget', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'EphProj', path: '/tmp/ephproj' })
+      const builder = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      db.createMemory({ project_id: p.id, agent_id: null, key: 'proj-secret', content: 'DO-NOT-LEAK-PROJ-MEM' })
+      db.createMemory({ project_id: p.id, agent_id: builder.id, key: 'agent-secret', content: 'DO-NOT-LEAK-AGENT-MEM' })
+      const task = db.createTask({
+        project_id: p.id,
+        title: 'Ephemeral test',
+        worktree_path: '/tmp/eph-wt',
+        max_cost_usd: 10,
+      })
+      db.createMessage({
+        project_id: p.id,
+        task_id: task.id,
+        author_type: 'user',
+        author_name: 'user',
+        body: 'PRIOR-CHAT-SECRET run blind verification',
+        channel: 'user',
+        event_type: null,
+        mentions: [],
+        hop_count: 0,
+      })
+
+      let orchTurn = 0
+      const capturedRuns = []
+      const orchNotices = []
+      const events = []
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => events.push(ev),
+        runner: makeRunner({
+          runOrchestrator: async (opts) => {
+            orchTurn += 1
+            orchNotices.push(opts.prompt)
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [
+                    {
+                      type: 'delegate_ephemeral',
+                      name: 'blind-tester',
+                      role_prompt: 'Blind QA runner.',
+                      prompt: 'Run npm test independently and report pass/fail.',
+                      max_turns: 12,
+                    },
+                  ],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-eph-1',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Blind tester passed.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'orch-eph-1',
+            }
+          },
+          run: async (opts) => {
+            capturedRuns.push(opts)
+            return {
+              status: 'completed',
+              output: 'All checks ran.\n\n## Report\n12/12 tests passed.',
+              error: null,
+              costUsd: 0.05,
+              sessionCostUsd: 0.05,
+              sessionId: 'eph-temp-session',
+            }
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(
+        task.id,
+        'user_message',
+        { body: 'Run blind verification' },
+        { resetConsecutiveWakes: true },
+      )
+      await bus.waitForIdle()
+
+      // Ephemeral worker received zero injected context and no resume session
+      assert.equal(capturedRuns.length, 1)
+      const ephCall = capturedRuns[0]
+      assert.equal(ephCall.resumeSessionId, null)
+      assert.equal(ephCall.agent.name, 'blind-tester')
+      assert.equal(ephCall.maxTurnsOverride, 12)
+      assert.match(ephCall.prompt, /# Ephemeral One-Off Agent/)
+      assert.match(ephCall.prompt, /Workspace: \/tmp\/eph-wt/)
+      assert.match(ephCall.prompt, /Run npm test independently and report pass\/fail\./)
+      assert.doesNotMatch(ephCall.prompt, /DO-NOT-LEAK-PROJ-MEM/)
+      assert.doesNotMatch(ephCall.prompt, /DO-NOT-LEAK-AGENT-MEM/)
+      assert.doesNotMatch(ephCall.prompt, /PRIOR-CHAT-SECRET/)
+
+      // Nothing persisted to agents, task_sessions, or task_memories
+      assert.equal(db.listAgents(p.id).length, 1)
+      assert.equal(db.listTaskSessions(task.id).length, 0)
+      assert.equal(
+        db.listTaskMemories(task.id).find((m) => m.key === 'worker:blind-tester:latest'),
+        undefined,
+      )
+
+      // Run row recorded with agent_id: null, actor_type: 'agent', actor_name: 'blind-tester'
+      const ephRun = db.listRuns(p.id, task.id).find((r) => r.actor_name === 'blind-tester')
+      assert.ok(ephRun)
+      assert.equal(ephRun.agent_id, null)
+      assert.equal(ephRun.actor_type, 'agent')
+      assert.equal(ephRun.cost_usd, 0.05)
+
+      // Direct retry is rejected with 400
+      assert.throws(
+        () => bus.retryRun(ephRun.id),
+        (err) => err.statusCode === 400 && /Ephemeral/i.test(err.message),
+      )
+
+      // Orchestrator woke back up with worker_finished ephemeral=true notice
+      assert.equal(orchTurn, 2)
+      assert.match(orchNotices[1], /"ephemeral":true/)
+      assert.match(orchNotices[1], /12\/12 tests passed/)
+
+      // Worker output posted to Agent Chat
+      const agentMsgs = db.listMessages(p.id, 20, 'agents', task.id)
+      assert.ok(agentMsgs.some((m) => m.author_name === 'blind-tester' && m.body.includes('12/12 tests passed')))
+
+      // Budget guardrail blocks ephemeral delegation cleanly and records deferred_delegations
+      db.updateTask(task.id, { max_cost_usd: 0.1 })
+      let budgetOrchTurn = 0
+      const budgetBus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          runOrchestrator: async () => {
+            budgetOrchTurn += 1
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [
+                  {
+                    type: 'delegate_ephemeral',
+                    name: 'blocked-tester',
+                    prompt: 'Should be blocked by budget ceiling.',
+                    max_cost_usd: 0.5,
+                  },
+                ],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'orch-eph-budget',
+            }
+          },
+          run: async () => {
+            throw new Error('Should not launch when budget exhausted')
+          },
+        }),
+      })
+      budgetBus.enqueueTaskOrchestratorNotice(
+        task.id,
+        'user_message',
+        { body: 'Try again' },
+        { resetConsecutiveWakes: true },
+      )
+      await budgetBus.waitForIdle()
+      assert.equal(budgetOrchTurn, 1)
+      const guardrail = db.listApprovals(p.id).find((a) => a.kind === 'guardrail_budget' && a.task_id === task.id)
+      assert.ok(guardrail)
+      assert.match(guardrail.payload_json ?? '', /"type":"delegate_ephemeral"/)
+      assert.match(guardrail.payload_json ?? '', /blocked-tester/)
+    })
+  })
+
+  it('cancels an active ephemeral run cleanly via Orchestrator cancel action and cancelRun', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'EphCancel', path: '/tmp/ephcancel' })
+      const task = db.createTask({ project_id: p.id, title: 'Cancel eph', worktree_path: '/tmp/eph-cancel-wt' })
+      let releaseWorker
+      const workerStarted = new Promise((resolve) => {
+        releaseWorker = resolve
+      })
+      let finishWorker
+      const workerGate = new Promise((resolve) => {
+        finishWorker = resolve
+      })
+      let cancelledRunId = null
+      let orchTurn = 0
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          runOrchestrator: async () => {
+            orchTurn += 1
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [{ type: 'delegate_ephemeral', name: 'slow-qa', prompt: 'Hang until cancelled' }],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-c1',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [
+                  { type: 'cancel', agent: 'slow-qa', reason: 'no longer needed' },
+                  { type: 'reply_user', message: 'Cancelled slow-qa.' },
+                ],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'orch-c1',
+            }
+          },
+          run: async (opts) => {
+            releaseWorker(opts.runId)
+            await workerGate
+            return { status: 'cancelled', output: '', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }
+          },
+          cancelRun: (runId) => {
+            cancelledRunId = runId
+            finishWorker()
+            return true
+          },
+          cancelRunAndWait: async (runId) => {
+            cancelledRunId = runId
+            finishWorker()
+            return true
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(
+        task.id,
+        'user_message',
+        { body: 'Start slow-qa' },
+        { resetConsecutiveWakes: true },
+      )
+      const spawnedRunId = await workerStarted
+
+      bus.enqueueTaskOrchestratorNotice(
+        task.id,
+        'user_message',
+        { body: 'Cancel slow-qa' },
+        { resetConsecutiveWakes: true },
+      )
+      await bus.waitForIdle()
+
+      assert.equal(cancelledRunId, spawnedRunId)
+      const finishedRun = db.getRun(spawnedRunId)
+      assert.equal(finishedRun?.status, 'cancelled')
+      assert.equal(db.listAgents(p.id).length, 0)
+      const agentMsgs = db.listMessages(p.id, 20, 'agents', task.id)
+      assert.ok(agentMsgs.some((m) => m.body.includes('Cancelled @slow-qa: no longer needed')))
+    })
+  })
+
+  it('posts orchestrator summary in User Chat on workflow_complete with summary and no reply_user', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'WfCompleteSummary', path: '/tmp/wf-complete-summary' })
+      db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Review PR #1055' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Address PR Comments',
+        steps: [{ agent: 'reviewer', gate: 'orchestrator' }],
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output: 'PR looks clean, CI green.',
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: null,
+          }),
+          runOrchestrator: async () => ({
+            status: 'completed',
+            output: JSON.stringify({
+              actions: [{ type: 'workflow_complete', summary: 'All checks green.' }],
+            }),
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: 'orch-wf-complete-1',
+          }),
+        }),
+      })
+
+      bus.startTaskWorkflow(task.id)
+      await bus.waitForIdle()
+
+      assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+      const userMsgs = db.listMessages(p.id, 20, 'user', task.id)
+      const orchMsg = userMsgs.find((m) => m.author_type === 'agent' && m.author_name === 'orchestrator')
+      const sysMsg = userMsgs.find((m) => m.author_type === 'system' && m.body.includes('completed'))
+      assert.ok(orchMsg, 'Expected orchestrator message in User Chat')
+      assert.equal(orchMsg.body, 'All checks green.')
+      assert.ok(sysMsg, 'Expected system completion message in User Chat')
+      assert.equal(sysMsg.body, 'Workflow "Address PR Comments" completed')
+    })
+  })
+
+  it('wakes orchestrator to summarize on workflow_complete without summary and no reply_user', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'WfCompleteEmpty', path: '/tmp/wf-complete-empty' })
+      db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Review PR #200' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Pr Review',
+        steps: [{ agent: 'reviewer', gate: 'orchestrator' }],
+      })
+
+      let orchTurn = 0
+      const sawPrompts = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output: 'Approved with nits.',
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: null,
+          }),
+          runOrchestrator: async (input) => {
+            orchTurn += 1
+            sawPrompts.push(input.prompt)
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_complete' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-wf-complete-2',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Summary: Approved with nits.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.02,
+              sessionId: 'orch-wf-complete-2',
+            }
+          },
+        }),
+      })
+
+      bus.startTaskWorkflow(task.id)
+      await bus.waitForIdle()
+
+      assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+      assert.equal(orchTurn, 2)
+      assert.match(sawPrompts[1], /workflow_completed/)
+      const userMsgs = db.listMessages(p.id, 20, 'user', task.id)
+      const orchMsg = userMsgs.find((m) => m.author_type === 'agent' && m.author_name === 'orchestrator')
+      assert.ok(orchMsg)
+      assert.equal(orchMsg.body, 'Summary: Approved with nits.')
+    })
+  })
+
+  it('wakes orchestrator to summarize on workflow_advance past final step with no reply_user', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'WfAdvanceFinal', path: '/tmp/wf-advance-final' })
+      db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Review PR #300' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Pr Review',
+        steps: [{ agent: 'reviewer', gate: 'orchestrator' }],
+      })
+
+      let orchTurn = 0
+      const sawPrompts = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output: 'Final step clean.',
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: null,
+          }),
+          runOrchestrator: async (input) => {
+            orchTurn += 1
+            sawPrompts.push(input.prompt)
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_advance', note: 'LGTM' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-wf-adv-1',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Workflow summary: Final step clean.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.02,
+              sessionId: 'orch-wf-adv-1',
+            }
+          },
+        }),
+      })
+
+      bus.startTaskWorkflow(task.id)
+      await bus.waitForIdle()
+
+      assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+      assert.equal(orchTurn, 2)
+      assert.match(sawPrompts[1], /workflow_completed/)
+      const userMsgs = db.listMessages(p.id, 20, 'user', task.id)
+      const orchMsg = userMsgs.find((m) => m.author_type === 'agent' && m.author_name === 'orchestrator')
+      assert.ok(orchMsg)
+      assert.equal(orchMsg.body, 'Workflow summary: Final step clean.')
+    })
+  })
+
+  it('persists task_artifacts CRUD, preserves duplicates as distinct rows, and cleans up on task/project delete & reset', async () => {
+    await withTempEnv(async (db) => {
+      const p1 = db.createProject({ name: 'ArtProj1', path: '/tmp/art1' })
+      const p2 = db.createProject({ name: 'ArtProj2', path: '/tmp/art2' })
+      const t1 = db.createTask({ project_id: p1.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p1.id, title: 'Task 2' })
+      const t3 = db.createTask({ project_id: p2.id, title: 'Task 3' })
+
+      const a1 = db.createTaskArtifact({
+        project_id: p1.id,
+        task_id: t1.id,
+        artifact_id: 'report',
+        title: 'First Report',
+        description: 'Initial version',
+        content: '<h1>v1</h1>',
+        agent_name: 'builder',
+        run_id: 'run-1',
+      })
+      const a2 = db.createTaskArtifact({
+        project_id: p1.id,
+        task_id: t1.id,
+        artifact_id: 'report',
+        title: 'Second Report',
+        media_type: 'image/png',
+        content: Buffer.from([137, 80, 78, 71]).toString('base64'),
+        is_base64: true,
+        agent_name: 'builder',
+        run_id: 'run-2',
+      })
+      db.createTaskArtifact({
+        project_id: p1.id,
+        task_id: t2.id,
+        title: 'Task 2 Artifact',
+        content: '<p>t2</p>',
+      })
+      db.createTaskArtifact({
+        project_id: p2.id,
+        task_id: t3.id,
+        title: 'Project 2 Artifact',
+        content: '<p>p2</p>',
+      })
+
+      assert.notEqual(a1.id, a2.id)
+      assert.equal('content' in a1, false)
+      assert.equal(a1.media_type, 'text/html')
+      assert.equal(a1.is_base64, false)
+      assert.equal(a1.size_bytes, Buffer.byteLength('<h1>v1</h1>', 'utf8'))
+      assert.equal(a2.is_base64, true)
+      assert.equal(a2.size_bytes, 4)
+
+      const list = db.listTaskArtifacts(t1.id)
+      assert.equal(list.length, 2)
+      assert.equal(list[0].id, a2.id)
+      assert.equal(list[1].id, a1.id)
+      assert.equal('content' in list[0], false)
+
+      const full = db.getTaskArtifact(t1.id, a1.id)
+      assert.ok(full)
+      assert.equal(full.content, '<h1>v1</h1>')
+      assert.equal(full.is_base64, false)
+      assert.equal(db.getTaskArtifact(t2.id, a1.id), null)
+
+      assert.equal(db.deleteTaskArtifact(t1.id, a1.id), true)
+      assert.equal(db.deleteTaskArtifact(t1.id, a1.id), false)
+      assert.equal(db.listTaskArtifacts(t1.id).length, 1)
+
+      // Deleting task cascades its artifacts
+      db.deleteTask(t1.id)
+      assert.deepEqual(db.listTaskArtifacts(t1.id), [])
+      assert.equal(db.listTaskArtifacts(t2.id).length, 1)
+
+      // resetProjectData clears p1 artifacts but keeps p2 intact
+      db.resetProjectData(p1.id)
+      assert.deepEqual(db.listTaskArtifacts(t2.id), [])
+      assert.equal(db.listTaskArtifacts(t3.id).length, 1)
+
+      // deleteProject cascades p2 artifacts
+      db.deleteProject(p2.id)
+      assert.deepEqual(db.listTaskArtifacts(t3.id), [])
+    })
+  })
+
+  it('wires runner onArtifact in events.ts to persist task_artifacts and emit task_artifact_created', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'ArtEvents', path: '/tmp/art-events' })
+      const builder = db.createAgent({
+        project_id: p.id,
+        name: 'builder',
+        role_prompt: 'Build',
+      })
+      const task = db.createTask({ project_id: p.id, title: 'Build dashboard' })
+      const events = []
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => events.push(ev),
+        runner: makeRunner({
+          run: async (input) => {
+            input.onArtifact?.({
+              artifactId: 'arch-diagram',
+              title: 'Architecture Diagram',
+              description: 'System overview',
+              mediaType: 'text/html',
+              content: '<div>diagram</div>',
+            })
+            return {
+              status: 'completed',
+              output: 'Created diagram.\n\n## Report\n- Built architecture diagram',
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: null,
+            }
+          },
+        }),
+      })
+
+      bus.wakeAgent(builder.id, 'Draw architecture', task.id)
+      await bus.waitForIdle()
+
+      const stored = db.listTaskArtifacts(task.id)
+      assert.equal(stored.length, 1)
+      assert.equal(stored[0].artifact_id, 'arch-diagram')
+      assert.equal(stored[0].title, 'Architecture Diagram')
+      assert.equal(stored[0].agent_name, 'builder')
+      assert.ok(stored[0].run_id)
+
+      const sse = events.find((e) => e.type === 'task_artifact_created')
+      assert.ok(sse)
+      assert.equal(sse.projectId, p.id)
+      assert.equal(sse.taskId, task.id)
+      assert.equal(sse.artifact.id, stored[0].id)
+      assert.equal('content' in sse.artifact, false)
+    })
+  })
 })

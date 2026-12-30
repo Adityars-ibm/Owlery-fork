@@ -38,7 +38,8 @@ import {
   type TaskWorkflow,
   type Workflow,
 } from './api';
-import { ICON_SIZE, ICON_STROKE } from './icons';
+import { BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import { getPendingCiLabel, hasUnaddressedChangesRequested } from './prStatusUtils';
 import './project-board.css';
 
@@ -181,9 +182,9 @@ function defaultWorkflowForPr(workflows: Workflow[], isOwnPr = false): string {
 const ADDRESS_PR_WORKFLOW_RE = /address\s*pr\s*comments|pr\s*review\s*(&|and)\s*fix/i;
 
 function formatCost(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return '$0.00';
-  if (cost < 0.01) return '<$0.01';
-  return `$${cost.toFixed(2)}`;
+  if (!Number.isFinite(cost) || cost <= 0) return '0.00';
+  if (cost < 0.01) return '<0.01';
+  return cost.toFixed(2);
 }
 
 function prNumberFromUrl(url: string | null | undefined): string | null {
@@ -683,7 +684,11 @@ export function ProjectBoard({
 
     return (
       <span className={`pb-pill ${cls}`}>
-        {state === 'MERGED' ? <GitMerge size={11} /> : <GitPullRequest size={11} />}
+        {state === 'MERGED' ? (
+          <GitMerge size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+        ) : (
+          <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+        )}
         {label}
       </span>
     );
@@ -694,7 +699,7 @@ export function ProjectBoard({
     if (prStatus.ciSummary === 'passing') {
       return (
         <span className="pb-pill success">
-          <CheckCircle2 size={11} />
+          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           CI Passing
         </span>
       );
@@ -703,7 +708,7 @@ export function ProjectBoard({
       const count = prStatus.failedChecks?.length ?? 0;
       return (
         <span className="pb-pill danger">
-          <XCircle size={11} />
+          <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           {count > 0 ? `CI Failing (${count})` : 'CI Failing'}
         </span>
       );
@@ -711,7 +716,7 @@ export function ProjectBoard({
     if (prStatus.ciSummary === 'pending') {
       return (
         <span className="pb-pill warning">
-          <Clock size={11} />
+          <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           {getPendingCiLabel(prStatus)}
         </span>
       );
@@ -724,7 +729,7 @@ export function ProjectBoard({
     if (pr.ciSummary === 'passing') {
       return (
         <span className="pb-pill success">
-          <CheckCircle2 size={11} />
+          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           CI Passing
         </span>
       );
@@ -733,7 +738,7 @@ export function ProjectBoard({
       const count = pr.failedCheckCount ?? 0;
       return (
         <span className="pb-pill danger">
-          <XCircle size={11} />
+          <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           {count > 0 ? `CI Failing (${count})` : 'CI Failing'}
         </span>
       );
@@ -742,7 +747,7 @@ export function ProjectBoard({
       const count = pr.pendingCheckCount ?? 0;
       return (
         <span className="pb-pill warning">
-          <Clock size={11} />
+          <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           {count > 0 ? `CI Pending (${count})` : 'CI Pending'}
         </span>
       );
@@ -755,7 +760,7 @@ export function ProjectBoard({
     if (upper === 'APPROVED') {
       return (
         <span className="pb-pill success">
-          <CheckCircle2 size={11} />
+          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           Approved
         </span>
       );
@@ -763,7 +768,7 @@ export function ProjectBoard({
     if (upper === 'CHANGES_REQUESTED') {
       return (
         <span className="pb-pill danger">
-          <AlertTriangle size={11} />
+          <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           Changes Requested
         </span>
       );
@@ -771,7 +776,7 @@ export function ProjectBoard({
     if (upper === 'REVIEW_REQUIRED') {
       return (
         <span className="pb-pill warning">
-          <Clock size={11} />
+          <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           Review Required
         </span>
       );
@@ -785,7 +790,8 @@ export function ProjectBoard({
     if (cost <= 0 && (ceiling === null || ceiling === undefined)) return null;
     const overHalf = ceiling != null && ceiling > 0 && cost / ceiling >= 0.7;
     return (
-      <span className={`pb-cost${overHalf ? ' over-half' : ''}`} title="Task spend">
+      <span className={`pb-cost${overHalf ? ' over-half' : ''}`} title="Task spend (Bobcoins)">
+        <BobcoinIcon size={ICON_SIZE.xs} />
         {formatCost(cost)}
         {ceiling != null && ceiling > 0 ? ` / ${formatCost(ceiling)}` : ''}
       </span>
@@ -803,7 +809,7 @@ export function ProjectBoard({
             <h1 className="pb-title">{project.name}</h1>
             {queue?.repo && (
               <span className="pb-repo-pill" title={`Connected GitHub repo: ${queue.repo}`}>
-                <GitBranch size={11} />
+                <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 {queue.repo}
               </span>
             )}
@@ -834,7 +840,7 @@ export function ProjectBoard({
             <div className="pb-column-header">
               <div className="pb-column-title-row">
                 <div className="pb-column-title-group">
-                  <Inbox size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <Inbox size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="pb-col-icon" />
                   <h2 className="pb-column-title">GitHub Queue</h2>
                   <span className="pb-column-count">{allQueueEntries.length}</span>
                 </div>
@@ -853,7 +859,7 @@ export function ProjectBoard({
                     onClick={onRefreshQueue}
                   >
                     <RefreshCw
-                      size={13}
+                      size={ICON_SIZE.sm}
                       strokeWidth={ICON_STROKE}
                       className={queueLoading ? 'spin' : ''}
                     />
@@ -896,12 +902,12 @@ export function ProjectBoard({
             <div className="pb-column-body">
               {queueLoading && !queue ? (
                 <div className="pb-column-empty">
-                  <Loader2 size={16} strokeWidth={ICON_STROKE} className="spin" />
+                  <Loader2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="spin" />
                   <span>Loading GitHub issues &amp; PRs…</span>
                 </div>
               ) : queue && !queue.available ? (
                 <div className="pb-column-empty">
-                  <AlertCircle size={18} strokeWidth={ICON_STROKE} />
+                  <AlertCircle size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
                   <span>
                     {queue.error ||
                       'GitHub queue is unavailable. Ensure gh CLI is installed, authenticated, and this folder has a GitHub remote.'}
@@ -911,7 +917,11 @@ export function ProjectBoard({
                 <>
                   {queue?.error && (
                     <div className="pb-queue-error" role="alert">
-                      <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <AlertTriangle
+                        size={ICON_SIZE.sm}
+                        strokeWidth={ICON_STROKE}
+                        className="pb-queue-error-icon"
+                      />
                       <span>{queue.error}</span>
                     </div>
                   )}
@@ -943,18 +953,18 @@ export function ProjectBoard({
                         entry.kind === 'issue' ? entry.issue.updatedAt : entry.pr.updatedAt;
 
                       return (
-                        <div key={entry.key} className="pb-card">
+                        <article key={entry.key} className="pb-card pb-card-queue">
                           <div className="pb-card-top">
                             <div className="pb-card-title-wrap">
                               {entry.kind === 'issue' ? (
                                 <CircleDot
-                                  size={14}
+                                  size={ICON_SIZE.sm}
                                   strokeWidth={ICON_STROKE}
                                   className="pb-card-kind-icon issue"
                                 />
                               ) : (
                                 <GitPullRequest
-                                  size={14}
+                                  size={ICON_SIZE.sm}
                                   strokeWidth={ICON_STROKE}
                                   className="pb-card-kind-icon pr"
                                 />
@@ -973,7 +983,7 @@ export function ProjectBoard({
                                 title="Open on GitHub"
                                 aria-label={`Open #${number} on GitHub`}
                               >
-                                <ExternalLink size={12} />
+                                <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               </a>
                             )}
                           </div>
@@ -1029,9 +1039,9 @@ export function ProjectBoard({
                                 onClick={() => void handleReopen(entry.doneTask!)}
                               >
                                 {reopeningTaskId === entry.doneTask.id ? (
-                                  <Loader2 size={11} className="spin" />
+                                  <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                                 ) : (
-                                  <RotateCcw size={11} />
+                                  <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                                 )}
                                 Reopen
                               </button>
@@ -1044,7 +1054,7 @@ export function ProjectBoard({
                                     className="pb-pill info"
                                     title={linkedPrEntry.pr.title}
                                   >
-                                    <GitPullRequest size={11} />
+                                    <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                                     Linked PR #{linkedPrEntry.pr.number} ·{' '}
                                     {linkedPrEntry.pr.headRefName}
                                   </span>
@@ -1052,23 +1062,23 @@ export function ProjectBoard({
                               )}
                               <label className="pb-inline-picker-label">
                                 <span>Workflow</span>
-                                <select
-                                  className="select"
+                                <SelectDropdown
+                                  ariaLabel="Workflow"
                                   value={selectedWorkflowId}
                                   disabled={isStarting}
-                                  onChange={(e) => {
-                                    setSelectedWorkflowId(e.target.value);
-                                    if (!e.target.value) setAutoStartWorkflow(false);
+                                  options={[
+                                    { value: '', label: 'None (Ad-hoc)' },
+                                    ...workflows.map((wf) => ({
+                                      value: wf.id,
+                                      label: wf.name,
+                                      hint: `${wf.steps.length} ${wf.steps.length === 1 ? 'step' : 'steps'}`,
+                                    })),
+                                  ]}
+                                  onChange={(nextId) => {
+                                    setSelectedWorkflowId(nextId);
+                                    if (!nextId) setAutoStartWorkflow(false);
                                   }}
-                                >
-                                  <option value="">None (Ad-hoc)</option>
-                                  {workflows.map((wf) => (
-                                    <option key={wf.id} value={wf.id}>
-                                      {wf.name} ({wf.steps.length} step
-                                      {wf.steps.length === 1 ? '' : 's'})
-                                    </option>
-                                  ))}
-                                </select>
+                                />
                               </label>
 
                               <label className="pb-inline-checkbox">
@@ -1097,11 +1107,11 @@ export function ProjectBoard({
                                   onClick={() => void handleCreateFromQueue(entry)}
                                 >
                                   {isStarting ? (
-                                    <Loader2 size={12} className="spin" />
+                                    <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                                   ) : selectedWorkflowId && autoStartWorkflow ? (
-                                    <Play size={12} />
+                                    <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                                   ) : (
-                                    <ArrowRight size={12} />
+                                    <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                                   )}
                                   {isStarting ? 'Creating…' : 'Create & Open'}
                                 </button>
@@ -1109,7 +1119,6 @@ export function ProjectBoard({
                             </div>
                           ) : (
                             <div className="pb-queue-actions">
-                              <span />
                               <button
                                 type="button"
                                 className="btn btn-sm"
@@ -1123,7 +1132,7 @@ export function ProjectBoard({
                               </button>
                             </div>
                           )}
-                        </div>
+                        </article>
                       );
                     })
                   )}
@@ -1140,7 +1149,7 @@ export function ProjectBoard({
             <div className="pb-column-header">
               <div className="pb-column-title-row">
                 <div className="pb-column-title-group">
-                  <ShieldAlert size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <ShieldAlert size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="pb-col-icon" />
                   <h2 className="pb-column-title">Needs You</h2>
                   <span className="pb-column-count">{needsYouCount}</span>
                 </div>
@@ -1150,7 +1159,7 @@ export function ProjectBoard({
             <div className="pb-column-body">
               {needsYouCount === 0 ? (
                 <div className="pb-column-empty">
-                  <CheckCircle2 size={18} strokeWidth={ICON_STROKE} />
+                  <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
                   <span>Nothing waiting on you right now.</span>
                 </div>
               ) : (
@@ -1160,13 +1169,13 @@ export function ProjectBoard({
                     const isStarting = startingKey === promoKey;
 
                     return (
-                      <div
+                      <article
                         key={promoKey}
-                        className="pb-card pb-card-attention pb-card-promoted-pr"
+                        className="pb-card pb-card-queue pb-card-attention pb-card-promoted-pr"
                       >
                         <div className="pb-badges">
                           <span className="pb-pill kind-my-pr">
-                            <GitPullRequest size={11} />
+                            <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                             My PR · No task room yet
                           </span>
                         </div>
@@ -1187,7 +1196,7 @@ export function ProjectBoard({
                               title="Open on GitHub"
                               aria-label={`Open #${pr.number} on GitHub`}
                             >
-                              <ExternalLink size={12} />
+                              <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                             </a>
                           )}
                         </div>
@@ -1197,7 +1206,7 @@ export function ProjectBoard({
                           {renderReviewDecisionBadge(pr.reviewDecision)}
                           {pr.headRefName && (
                             <span className="pb-label-pill pb-promoted-branch" title={pr.headRefName}>
-                              <GitBranch size={10} />
+                              <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               {pr.headRefName}
                             </span>
                           )}
@@ -1211,14 +1220,14 @@ export function ProjectBoard({
                             onClick={() => void handleFixPromotedPr(pr)}
                           >
                             {isStarting ? (
-                              <Loader2 size={12} className="spin" />
+                              <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                             ) : (
-                              <Play size={12} />
+                              <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                             )}
                             {isStarting ? 'Creating…' : 'Fix in Task Room →'}
                           </button>
                         </div>
-                      </div>
+                      </article>
                     );
                   })}
 
@@ -1233,27 +1242,31 @@ export function ProjectBoard({
                   const wfSummary = workflowStepSummary(task.workflow);
 
                   return (
-                    <div
+                    <article
                       key={task.id}
-                      role="button"
-                      tabIndex={0}
                       className="pb-card pb-card-clickable pb-card-attention"
-                      onClick={() => onOpenTask(task.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
+                      onClick={(e) => {
+                        if (!(e.target as HTMLElement).closest('button, a, input, select')) {
                           onOpenTask(task.id);
                         }
                       }}
                     >
                       <div className="pb-card-top">
-                        <div className="pb-card-title">{task.title}</div>
+                        <div className="pb-card-title">
+                          <button
+                            type="button"
+                            className="pb-card-title-btn"
+                            onClick={() => onOpenTask(task.id)}
+                          >
+                            {task.title}
+                          </button>
+                        </div>
                       </div>
 
                       <div className="pb-badges">
                         {pending > 0 && (
                           <span className="pb-pill accent">
-                            <AlertTriangle size={11} />
+                            <AlertTriangle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                             {pending} approval{pending === 1 ? '' : 's'}
                           </span>
                         )}
@@ -1270,12 +1283,13 @@ export function ProjectBoard({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="pb-comment-callout-head">
-                            <span>
-                              💬 {unaddressedCount} new comment
+                            <span className="pb-comment-callout-label">
+                              <MessageSquare size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                              {unaddressedCount} new comment
                               {unaddressedCount === 1 ? '' : 's'}
                             </span>
                             {latestComment?.createdAt && (
-                              <span style={{ fontWeight: 400, opacity: 0.85 }}>
+                              <span className="pb-comment-callout-time">
                                 {formatRelativeTime(latestComment.createdAt, nowMs)}
                               </span>
                             )}
@@ -1301,9 +1315,9 @@ export function ProjectBoard({
                               }}
                             >
                               {isBusy ? (
-                                <Loader2 size={11} className="spin" />
+                                <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                               ) : (
-                                <MessageSquare size={11} />
+                                <MessageSquare size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               )}
                               Address
                             </button>
@@ -1330,7 +1344,7 @@ export function ProjectBoard({
                           {renderCost(task)}
                         </div>
                       )}
-                    </div>
+                    </article>
                   );
                 })}
                 </>
@@ -1343,7 +1357,7 @@ export function ProjectBoard({
             <div className="pb-column-header">
               <div className="pb-column-title-row">
                 <div className="pb-column-title-group">
-                  <WorkflowIcon size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <WorkflowIcon size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="pb-col-icon" />
                   <h2 className="pb-column-title">In Progress</h2>
                   <span className="pb-column-count">{inProgressTasks.length}</span>
                 </div>
@@ -1368,21 +1382,25 @@ export function ProjectBoard({
                   const liveActivity = activeRun ? runActivityByRunId[activeRun.id] : null;
 
                   return (
-                    <div
+                    <article
                       key={task.id}
-                      role="button"
-                      tabIndex={0}
                       className={`pb-card pb-card-clickable${activeRun ? ' pb-card-running' : ''}`}
-                      onClick={() => onOpenTask(task.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
+                      onClick={(e) => {
+                        if (!(e.target as HTMLElement).closest('button, a, input, select')) {
                           onOpenTask(task.id);
                         }
                       }}
                     >
                       <div className="pb-card-top">
-                        <div className="pb-card-title">{task.title}</div>
+                        <div className="pb-card-title">
+                          <button
+                            type="button"
+                            className="pb-card-title-btn"
+                            onClick={() => onOpenTask(task.id)}
+                          >
+                            {task.title}
+                          </button>
+                        </div>
                       </div>
 
                       {activeRun && (
@@ -1400,7 +1418,7 @@ export function ProjectBoard({
                       <div className="pb-badges">
                         {wfSummary && (
                           <span className="pb-pill">
-                            <WorkflowIcon size={11} />
+                            <WorkflowIcon size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                             <span className="pb-pill-truncate">{wfSummary}</span>
                           </span>
                         )}
@@ -1412,7 +1430,7 @@ export function ProjectBoard({
                         <span>{formatRelativeTime(task.created_at, nowMs)}</span>
                         {renderCost(task)}
                       </div>
-                    </div>
+                    </article>
                   );
                 })
               )}
@@ -1424,7 +1442,7 @@ export function ProjectBoard({
             <div className="pb-column-header">
               <div className="pb-column-title-row">
                 <div className="pb-column-title-group">
-                  <CheckCircle2 size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="pb-col-icon" />
                   <h2 className="pb-column-title">Done</h2>
                   <span className="pb-column-count">{doneTasks.length}</span>
                 </div>
@@ -1440,21 +1458,25 @@ export function ProjectBoard({
                 doneTasks.map((task) => {
                   const prStatus = prStatusByTaskId[task.id] ?? null;
                   return (
-                    <div
+                    <article
                       key={task.id}
-                      role="button"
-                      tabIndex={0}
                       className="pb-card pb-card-clickable pb-card-done"
-                      onClick={() => onOpenTask(task.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
+                      onClick={(e) => {
+                        if (!(e.target as HTMLElement).closest('button, a, input, select')) {
                           onOpenTask(task.id);
                         }
                       }}
                     >
                       <div className="pb-card-top">
-                        <div className="pb-card-title">{task.title}</div>
+                        <div className="pb-card-title">
+                          <button
+                            type="button"
+                            className="pb-card-title-btn"
+                            onClick={() => onOpenTask(task.id)}
+                          >
+                            {task.title}
+                          </button>
+                        </div>
                       </div>
 
                       {(task.pr_url || prStatus) && (
@@ -1470,7 +1492,7 @@ export function ProjectBoard({
                         </span>
                         {renderCost(task)}
                       </div>
-                    </div>
+                    </article>
                   );
                 })
               )}

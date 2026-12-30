@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   Clock,
   ExternalLink,
   GitMerge,
@@ -121,8 +122,18 @@ export function PrStatusBar({
         setExpanded(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setExpanded(false);
+      }
+    };
     document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [expanded]);
 
   if (!isSafeHttpUrl(task.pr_url)) {
@@ -213,10 +224,11 @@ export function PrStatusBar({
           onClick={() => setExpanded((v) => !v)}
           title="Click to inspect CI checks and actions"
         >
-          {ciMeta.kind === 'passing' && <CheckCircle2 size={11} />}
-          {ciMeta.kind === 'failing' && <XCircle size={11} />}
-          {ciMeta.kind === 'pending' && <Clock size={11} />}
+          {ciMeta.kind === 'passing' && <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />}
+          {ciMeta.kind === 'failing' && <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />}
+          {ciMeta.kind === 'pending' && <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />}
           <span>{ciMeta.label}</span>
+          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
       )}
 
@@ -229,6 +241,7 @@ export function PrStatusBar({
           title="Click to inspect reviewer feedback and actions"
         >
           <span>{revMeta.label}</span>
+          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
       )}
 
@@ -240,8 +253,9 @@ export function PrStatusBar({
           onClick={() => setExpanded((v) => !v)}
           title={status.error}
         >
-          <AlertCircle size={11} />
+          <AlertCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
           <span>PR status error</span>
+          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
       )}
 
@@ -253,7 +267,7 @@ export function PrStatusBar({
         title="Refresh PR & CI status from GitHub"
         aria-label="Refresh PR status"
       >
-        <RefreshCw size={11} className={loading ? 'spin' : ''} />
+        <RefreshCw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className={loading ? 'spin' : ''} />
       </button>
 
       {expanded && (
@@ -272,7 +286,7 @@ export function PrStatusBar({
                 disabled={loading}
                 onClick={onRefresh}
               >
-                <RefreshCw size={12} className={loading ? 'spin' : ''} />
+                <RefreshCw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className={loading ? 'spin' : ''} />
               </button>
               <button
                 type="button"
@@ -281,7 +295,7 @@ export function PrStatusBar({
                 aria-label="Close PR status details"
                 onClick={() => setExpanded(false)}
               >
-                <X size={13} />
+                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               </button>
             </div>
           </div>
@@ -289,7 +303,7 @@ export function PrStatusBar({
           <div className="git-changes-body">
             {status?.error && (
               <div className="git-changes-error" role="alert">
-                <AlertCircle size={13} />
+                <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                 <span>{status.error}</span>
               </div>
             )}
@@ -300,7 +314,7 @@ export function PrStatusBar({
                 <ul className="pr-checks-list">
                   {status.failedChecks.map((check, idx) => (
                     <li key={`${check.name}-${idx}`} className="pr-check-row failing">
-                      <XCircle size={12} />
+                      <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       <span className="pr-check-name">{check.name}</span>
                       {isSafeHttpUrl(check.detailsUrl) && (
                         <a
@@ -309,7 +323,7 @@ export function PrStatusBar({
                           rel="noopener noreferrer"
                           className="pr-check-link"
                         >
-                          Logs <ExternalLink size={10} />
+                          Logs <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         </a>
                       )}
                     </li>
@@ -324,7 +338,7 @@ export function PrStatusBar({
                 <ul className="pr-checks-list">
                   {status.pendingChecks.slice(0, 6).map((check, idx) => (
                     <li key={`${check.name}-${idx}`} className="pr-check-row pending">
-                      <Clock size={12} />
+                      <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       <span className="pr-check-name">
                         {isApprovalRequiredCheck(check)
                           ? `${check.name} (needs approval)`
@@ -337,7 +351,7 @@ export function PrStatusBar({
                           rel="noopener noreferrer"
                           className="pr-check-link"
                         >
-                          View <ExternalLink size={10} />
+                          View <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         </a>
                       )}
                     </li>

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -158,6 +158,7 @@ export function NotificationCenter({
   const [category, setCategory] = useState<CategoryKey>('all');
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [currentProjectOnly, setCurrentProjectOnly] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const drawerRef = useModalFocusTrap<HTMLElement>({
@@ -220,6 +221,10 @@ export function NotificationCenter({
   const activeKinds = activeCategory.kinds;
   const activeCategoryUnreadCount = categoryUnreadCounts[category];
   const activeCategoryItemCount = categoryNotifications.length;
+
+  useEffect(() => {
+    setConfirmingClear(false);
+  }, [open, category, currentProjectOnly, activeCategoryItemCount]);
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -295,17 +300,43 @@ export function NotificationCenter({
               <CheckCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
               Mark all read
             </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={activeCategoryItemCount === 0}
-              onClick={() => onClearAll(scopedProjectId, activeKinds)}
-              title={clearAllLabel}
-              aria-label={clearAllLabel}
-            >
-              <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              Clear
-            </button>
+            {confirmingClear ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setConfirmingClear(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={activeCategoryItemCount === 0}
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    onClearAll(scopedProjectId, activeKinds);
+                  }}
+                  title={clearAllLabel}
+                  aria-label={clearAllLabel}
+                >
+                  <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  Confirm Clear
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={activeCategoryItemCount === 0}
+                onClick={() => setConfirmingClear(true)}
+                title={clearAllLabel}
+                aria-label={clearAllLabel}
+              >
+                <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                Clear
+              </button>
+            )}
             <button
               type="button"
               className="btn-icon"
@@ -395,7 +426,7 @@ export function NotificationCenter({
         >
           {filtered.length === 0 ? (
             <div className="notif-empty">
-              <Bell size={24} strokeWidth={ICON_STROKE} />
+              <Bell size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
               <div className="notif-empty-title">You&apos;re all caught up</div>
               <div className="notif-empty-subtitle">
                 {getEmptyStateSubtitle(category, unreadOnly)}
@@ -437,9 +468,9 @@ export function NotificationCenter({
                           onClick={() => onMarkRead(notif.id, isUnread)}
                         >
                           {isUnread ? (
-                            <Check size={13} strokeWidth={ICON_STROKE} />
+                            <Check size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                           ) : (
-                            <CircleDot size={13} strokeWidth={ICON_STROKE} />
+                            <CircleDot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                           )}
                         </button>
                         <button
@@ -449,7 +480,7 @@ export function NotificationCenter({
                           aria-label="Dismiss notification"
                           onClick={() => onDismiss(notif.id)}
                         >
-                          <X size={13} strokeWidth={ICON_STROKE} />
+                          <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         </button>
                       </div>
                     </div>
@@ -471,7 +502,7 @@ export function NotificationCenter({
                         {isPrLifecycle && (
                           isTaskDone ? (
                             <span className="notif-completed-badge">
-                              <CheckCircle2 size={12} strokeWidth={ICON_STROKE} />
+                              <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               Completed
                             </span>
                           ) : (
@@ -482,9 +513,9 @@ export function NotificationCenter({
                               onClick={() => onCompleteTask(notif)}
                             >
                               {isCompleting ? (
-                                <Loader2 size={12} strokeWidth={ICON_STROKE} className="spin" />
+                                <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
                               ) : (
-                                <CheckCircle2 size={12} strokeWidth={ICON_STROKE} />
+                                <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               )}
                               Complete &amp; Offboard
                             </button>

@@ -405,12 +405,11 @@ export function UserProfileModal({
           ) : loadError ? (
             <div className="user-profile-alert" role="alert">
               <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              <div style={{ flex: 1 }}>
+              <div className="user-profile-alert-body">
                 <div>Could not load user profile: {loadError}</div>
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  style={{ marginTop: 8 }}
+                  className="btn btn-sm user-profile-retry-btn"
                   onClick={handleRetryLoad}
                 >
                   Retry

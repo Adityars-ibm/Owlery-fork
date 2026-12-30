@@ -39,6 +39,7 @@ import {
   GitCompare,
   GitPullRequest,
   Inbox,
+  Layers,
   LayoutGrid,
   ListTodo,
   Loader2,
@@ -78,6 +79,7 @@ import {
   fetchNotifications,
   getGitHubQueue,
   getHealth,
+  getTaskArtifacts,
   getTaskGitStatus,
   getTaskPrStatus,
   getUserProfile,
@@ -121,6 +123,7 @@ import {
   type SseEvent,
   type SuggestedIdentity,
   type Task,
+  type TaskArtifactSummary,
   type TaskGitStatus,
   type TaskMemory,
   type TaskWorkflow,
@@ -131,13 +134,16 @@ import {
 import { AGENT_TEMPLATES } from './agentTemplates';
 import { Board } from './Board';
 import { ConfirmDialog } from './ConfirmDialog';
-import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
+import { BobcoinIcon, ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { NotificationCenter, type NotificationTargetTab } from './NotificationCenter';
 import { PrStatusBar } from './PrStatusBar';
 import { ProjectBoard } from './ProjectBoard';
 import { Runs, type RunsScope } from './Runs';
+import { SelectDropdown } from './SelectDropdown';
+import { TaskArtifactsTab } from './TaskArtifactsTab';
 import { TaskMemoryPanel } from './TaskMemoryPanel';
+import { TaskWorkflowsTab } from './TaskWorkflowsTab';
 import { useModalFocusTrap } from './useModalFocusTrap';
 import { WorkflowStepper } from './WorkflowStepper';
 import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
@@ -162,6 +168,8 @@ const TASK_TAB_ORDER: readonly TaskTabKey[] = [
   'chat',
   'agent-chat',
   'task-memory',
+  'workflows',
+  'artifacts',
   'inbox',
   'runs',
 ];
@@ -188,7 +196,14 @@ function ViewLoadingFallback() {
 }
 
 type MainMode = 'board' | 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
-type TaskTabKey = 'chat' | 'agent-chat' | 'task-memory' | 'inbox' | 'runs';
+type TaskTabKey =
+  | 'chat'
+  | 'agent-chat'
+  | 'task-memory'
+  | 'workflows'
+  | 'artifacts'
+  | 'inbox'
+  | 'runs';
 type NewTaskWorkflowMode = 'none' | 'saved' | 'custom';
 
 interface DraftWorkflowStep {
@@ -201,7 +216,6 @@ interface DraftWorkflowStep {
 const ACTIVE_PROJECT_STORAGE_KEY = 'owlery.activeProjectId';
 const NOTIFICATIONS_STORAGE_KEY = 'owlery.notificationsEnabled';
 const ACTIVITY_LOG_LIMIT = 30;
-const OFFBOARD_SUMMARY_MAX_LEN = 500;
 
 let draftStepCounter = 0;
 function makeDraftStep(
@@ -236,6 +250,8 @@ function workflowDotColor(status: TaskWorkflowStatus): string | null {
       return 'var(--warning)';
     case 'failed':
       return 'var(--danger)';
+    case 'queued':
+      return 'var(--info)';
     case 'idle':
       return 'var(--text-muted)';
     case 'completed':
@@ -247,15 +263,6 @@ function workflowDotColor(status: TaskWorkflowStatus): string | null {
 
 function workflowStatusLabel(status: TaskWorkflowStatus): string {
   return status.replace(/_/g, ' ');
-}
-
-function truncateCleanly(text: string, maxLen: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxLen) return trimmed;
-  const sliced = trimmed.slice(0, maxLen - 1);
-  const lastSpace = sliced.search(/\s+\S*$/);
-  const cut = lastSpace > maxLen * 0.6 ? sliced.slice(0, lastSpace) : sliced;
-  return `${cut.trimEnd()}…`;
 }
 
 function cleanTaskDescription(raw: string): string {
@@ -429,6 +436,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [taskMemories, setTaskMemories] = useState<TaskMemory[]>([]);
+  const [taskArtifacts, setTaskArtifacts] = useState<TaskArtifactSummary[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
   const [activityLogByRunId, setActivityLogByRunId] = useState<Record<string, string[]>>({});
@@ -504,6 +512,7 @@ export function App() {
   const [draftBudgetUnlimited, setDraftBudgetUnlimited] = useState(false);
   const [savingBudget, setSavingBudget] = useState(false);
   const [showAttachWorkflowPanel, setShowAttachWorkflowPanel] = useState(false);
+  const [workflowAttachRequestSeq, setWorkflowAttachRequestSeq] = useState(0);
   const [showHeaderDetails, setShowHeaderDetails] = useState(false);
   const [workflowHistory, setWorkflowHistory] = useState<TaskWorkflow[]>([]);
   const [prStatusByTaskId, setPrStatusByTaskId] = useState<Record<string, PrStatusSnapshot | null>>({});
@@ -519,7 +528,7 @@ export function App() {
   // Inline Task Offboard panel state
   const [showOffboardPanel, setShowOffboardPanel] = useState(false);
   const [offboardSummary, setOffboardSummary] = useState('');
-  const [saveSummaryToMemory, setSaveSummaryToMemory] = useState(true);
+  const [saveSummaryToMemory, setSaveSummaryToMemory] = useState(false);
   const [completingTask, setCompletingTask] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [resettingSessionKey, setResettingSessionKey] = useState<string | null>(null);
@@ -808,6 +817,7 @@ export function App() {
     setMessages([]);
     setMemories([]);
     setTaskMemories([]);
+    setTaskArtifacts([]);
     setRuns([]);
     setRunActivityByRunId({});
     setActivityLogByRunId({});
@@ -827,6 +837,7 @@ export function App() {
     setShowBudgetPopover(false);
     setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
+    setWorkflowAttachRequestSeq(0);
     setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setPrStatusByTaskId({});
@@ -861,9 +872,11 @@ export function App() {
     setShowBudgetPopover(false);
     setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
+    setWorkflowAttachRequestSeq(0);
     setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setTaskMemories([]);
+    setTaskArtifacts([]);
   }, [activeTaskId]);
 
   const refreshTaskMemories = useCallback(async (taskId: string) => {
@@ -884,6 +897,25 @@ export function App() {
     }
     void refreshTaskMemories(activeTaskId);
   }, [activeTaskId, refreshTaskMemories]);
+
+  const refreshTaskArtifacts = useCallback(async (taskId: string) => {
+    try {
+      const list = await getTaskArtifacts(taskId);
+      if (activeTaskIdRef.current === taskId) {
+        setTaskArtifacts(list);
+      }
+    } catch {
+      // Ignore task artifacts fetch errors so main UI stays responsive.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setTaskArtifacts([]);
+      return;
+    }
+    void refreshTaskArtifacts(activeTaskId);
+  }, [activeTaskId, refreshTaskArtifacts]);
 
   const refreshTaskWorkflowHistory = useCallback(async (taskId: string) => {
     try {
@@ -1044,6 +1076,21 @@ export function App() {
       );
     };
 
+    const isTaskArtifactSummary = (
+      candidate: unknown,
+      projectId: string
+    ): candidate is TaskArtifactSummary => {
+      if (!candidate || typeof candidate !== 'object') return false;
+      const c = candidate as Partial<TaskArtifactSummary>;
+      return (
+        typeof c.id === 'string' &&
+        typeof c.task_id === 'string' &&
+        typeof c.title === 'string' &&
+        typeof c.media_type === 'string' &&
+        (c.project_id === undefined || c.project_id === projectId)
+      );
+    };
+
     const isTaskForProject = (payload: unknown, projectId: string): payload is Task => {
       if (!payload || typeof payload !== 'object') return false;
       const candidate = payload as Partial<Task>;
@@ -1144,6 +1191,7 @@ export function App() {
       const tid = activeTaskIdRef.current;
       if (tid) {
         void refreshTaskMemories(tid);
+        void refreshTaskArtifacts(tid);
         void refreshTaskWorkflowHistory(tid);
       }
     };
@@ -1259,14 +1307,16 @@ export function App() {
             Notification.permission === 'granted' &&
             document.hidden
           ) {
-            const isOrchestrator = p.actor_type === 'orchestrator' || p.agent_id === null;
+            const isOrchestrator = p.actor_type === 'orchestrator' || (!p.actor_type && p.agent_id === null);
             const actorLabel = isOrchestrator
               ? typeof p.actor_name === 'string' && p.actor_name
                 ? p.actor_name
                 : 'orchestrator'
               : typeof p.agent_id === 'string'
                 ? `@${agentsRef.current.find((a) => a.id === p.agent_id)?.name ?? 'Agent'}`
-                : 'Agent';
+                : typeof p.actor_name === 'string' && p.actor_name
+                  ? `@${p.actor_name}`
+                  : 'Agent';
             const bodyText =
               p.status === 'failed'
                 ? `${actorLabel}: ${typeof p.error === 'string' && p.error ? p.error : 'Run failed'}`
@@ -1391,6 +1441,7 @@ export function App() {
           if (pid && ev.projectId === pid) {
             setActiveTaskId(null);
             setTaskMemories([]);
+            setTaskArtifacts([]);
             setWorkflowHistory([]);
             setRunActivityByRunId({});
             setActivityLogByRunId({});
@@ -1503,6 +1554,66 @@ export function App() {
               }
             } else if (activeTaskIdRef.current) {
               void refreshTaskMemories(activeTaskIdRef.current);
+            }
+          }
+          return;
+        }
+
+        if (type === 'task_artifact_created' || type === 'task_artifact.created') {
+          const rawEv = ev as Record<string, unknown>;
+          const rawPayload =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : null;
+          const candidateArtifact =
+            rawEv.artifact ?? rawPayload?.artifact ?? (isTaskArtifactSummary(rawPayload, pid) ? rawPayload : null);
+          const targetTaskId =
+            (typeof rawEv.taskId === 'string' && rawEv.taskId) ||
+            (typeof rawPayload?.taskId === 'string' && rawPayload.taskId) ||
+            (typeof rawPayload?.task_id === 'string' && rawPayload.task_id) ||
+            (isTaskArtifactSummary(candidateArtifact, pid) ? candidateArtifact.task_id : null);
+
+          if (targetTaskId && activeTaskIdRef.current === targetTaskId) {
+            if (isTaskArtifactSummary(candidateArtifact, pid)) {
+              setTaskArtifacts((prev) => upsertById(prev, candidateArtifact, true));
+            } else {
+              void refreshTaskArtifacts(targetTaskId);
+            }
+          } else if (!targetTaskId && activeTaskIdRef.current) {
+            void refreshTaskArtifacts(activeTaskIdRef.current);
+          }
+          return;
+        }
+
+        if (type === 'task_artifact_deleted' || type === 'task_artifact.deleted') {
+          const rawEv = ev as Record<string, unknown>;
+          const rawPayload =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : null;
+          const targetTaskId =
+            (typeof rawEv.taskId === 'string' && rawEv.taskId) ||
+            (typeof rawPayload?.taskId === 'string' && rawPayload.taskId) ||
+            (typeof rawPayload?.task_id === 'string' && rawPayload.task_id) ||
+            null;
+          const deletedId =
+            (typeof rawEv.artifactId === 'string' && rawEv.artifactId) ||
+            (typeof rawPayload?.artifactId === 'string' && rawPayload.artifactId) ||
+            (typeof rawPayload?.artifact_id === 'string' && rawPayload.artifact_id) ||
+            (typeof rawPayload?.id === 'string' && rawPayload.id) ||
+            null;
+
+          if (targetTaskId && activeTaskIdRef.current === targetTaskId) {
+            if (deletedId) {
+              setTaskArtifacts((prev) => prev.filter((a) => a.id !== deletedId));
+            } else {
+              void refreshTaskArtifacts(targetTaskId);
+            }
+          } else if (!targetTaskId && activeTaskIdRef.current) {
+            if (deletedId) {
+              setTaskArtifacts((prev) => prev.filter((a) => a.id !== deletedId));
+            } else {
+              void refreshTaskArtifacts(activeTaskIdRef.current);
             }
           }
           return;
@@ -1740,6 +1851,7 @@ export function App() {
     refreshProjects,
     refreshRuns,
     refreshTaskMemories,
+    refreshTaskArtifacts,
     refreshTaskWorkflowHistory,
   ]);
 
@@ -1861,6 +1973,7 @@ export function App() {
     const tid = activeTaskIdRef.current;
     if (tid) {
       void refreshTaskMemories(tid);
+      void refreshTaskArtifacts(tid);
       void refreshTaskWorkflowHistory(tid);
     }
   }, [
@@ -1868,6 +1981,7 @@ export function App() {
     refreshProjects,
     refreshActiveProjectData,
     refreshTaskMemories,
+    refreshTaskArtifacts,
     refreshTaskWorkflowHistory,
   ]);
 
@@ -1913,13 +2027,15 @@ export function App() {
       approvalId: string,
       decision: 'approved' | 'rejected',
       note?: string,
-      opts?: { new_max_cost_usd?: number; unlimited?: boolean }
+      opts?: { new_max_cost_usd?: number; unlimited?: boolean },
+      action?: 'skip' | 'dismiss'
     ) => {
       const pid = activeProjectIdRef.current;
       try {
         const result = await decideApproval(approvalId, {
           decision,
           note: note?.trim() || undefined,
+          ...(action ? { action } : {}),
           ...(opts?.unlimited !== undefined ? { unlimited: opts.unlimited } : {}),
           ...(opts?.new_max_cost_usd !== undefined
             ? { new_max_cost_usd: opts.new_max_cost_usd }
@@ -2482,12 +2598,7 @@ export function App() {
       setOffboardSummary('');
       return;
     }
-    const latestAgentMsg = [...taskMessages]
-      .reverse()
-      .find((m) => m.author_type === 'agent' && m.body.trim().length > 0);
-    setOffboardSummary(
-      latestAgentMsg ? truncateCleanly(latestAgentMsg.body, OFFBOARD_SUMMARY_MAX_LEN) : ''
-    );
+    setOffboardSummary('');
     setShowOffboardPanel(true);
     if (activeTask?.worktree_path) {
       void loadGitStatus(activeTask.id);
@@ -2586,7 +2697,7 @@ export function App() {
     if (!draftBudgetUnlimited) {
       const parsed = Number.parseFloat(draftBudgetMax.trim());
       if (!Number.isFinite(parsed) || parsed <= 0) {
-        reportError('Enter a positive USD cost ceiling or enable Unlimited.');
+        reportError('Enter a positive Bobcoin cost ceiling or enable Unlimited.');
         return;
       }
       nextMaxCost = parsed;
@@ -2777,7 +2888,7 @@ export function App() {
       if (!notif.task_id || completingNotificationId) return;
       setCompletingNotificationId(notif.id);
       try {
-        await completeTask(notif.task_id, { saveToMemory: true });
+        await completeTask(notif.task_id, { saveToMemory: false });
         if (!notif.read_at) {
           const updated = await markNotificationRead(notif.id, true);
           setNotifications((prev) => prev.map((n) => (n.id === notif.id ? updated : n)));
@@ -2908,7 +3019,7 @@ export function App() {
       });
       setShowOffboardPanel(false);
       setOffboardSummary('');
-      setSaveSummaryToMemory(true);
+      setSaveSummaryToMemory(false);
       void refreshTasks(activeProject.id);
       void refreshMemories(activeProject.id);
       void refreshMessages(activeProject.id);
@@ -3289,7 +3400,7 @@ export function App() {
         <div className="brand-header">
           <div className="brand-mark">
             <span className="brand-icon" aria-hidden="true">
-              <OwlMark size={18} />
+              <OwlMark size={ICON_SIZE.lg} />
             </span>
             <div>
               <div className="brand-title">Owlery</div>
@@ -3309,7 +3420,7 @@ export function App() {
               }
               aria-expanded={showNotificationCenter}
             >
-              <Bell size={13} strokeWidth={ICON_STROKE} />
+              <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               {unreadNotificationCount > 0 && (
                 <span className="notif-bell-badge" aria-hidden="true">
                   {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
@@ -3323,7 +3434,7 @@ export function App() {
               title="Quick switcher (Cmd/Ctrl+K)"
               aria-label="Open quick switcher"
             >
-              <Search size={12} />
+              <Search size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
               <span>⌘K</span>
             </button>
             <button
@@ -3479,17 +3590,12 @@ export function App() {
                           <span className="sidebar-task-title">{task.title}</span>
                           {wfDot && task.workflow && (
                             <span
+                              className="sidebar-task-wf-dot"
                               title={`Workflow: ${task.workflow.name} (${workflowStatusLabel(
                                 task.workflow.status
                               )})`}
                               aria-label={`Workflow ${workflowStatusLabel(task.workflow.status)}`}
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: '9999px',
-                                background: wfDot,
-                                flexShrink: 0,
-                              }}
+                              style={{ background: wfDot }}
                             />
                           )}
                           {pendingCount > 0 && (
@@ -3623,18 +3729,25 @@ export function App() {
               <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               Profile
             </span>
-            <span
-              className={`status-indicator ${
-                userProfile?.configured && userProfile.handle ? 'ok' : 'muted'
-              }`}
-              style={{ minWidth: 0, maxWidth: '60%' }}
-            >
-              <span className="dot" />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {userProfile?.configured && userProfile.handle
-                  ? `@${userProfile.handle}`
-                  : 'Set up'}
+            <span className="status-row-trailing">
+              <span
+                className={`status-indicator status-row-profile-indicator ${
+                  userProfile?.configured && userProfile.handle ? 'ok' : 'muted'
+                }`}
+              >
+                <span className="dot" />
+                <span className="status-row-profile-handle">
+                  {userProfile?.configured && userProfile.handle
+                    ? `@${userProfile.handle}`
+                    : 'Set up'}
+                </span>
               </span>
+              <ChevronRight
+                size={ICON_SIZE.xs}
+                strokeWidth={ICON_STROKE}
+                className="status-row-chevron"
+                aria-hidden="true"
+              />
             </span>
           </button>
 
@@ -3648,9 +3761,17 @@ export function App() {
               <Radio size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               SSE Stream
             </span>
-            <span className={`status-indicator ${sseConnected ? 'ok' : 'bad'}`}>
-              <span className={`dot${sseConnected ? ' pulse' : ''}`} />
-              {sseConnected ? 'Live' : 'Disconnected'}
+            <span className="status-row-trailing">
+              <span className={`status-indicator ${sseConnected ? 'ok' : 'bad'}`}>
+                <span className={`dot${sseConnected ? ' pulse' : ''}`} />
+                {sseConnected ? 'Live' : 'Disconnected'}
+              </span>
+              <ChevronRight
+                size={ICON_SIZE.xs}
+                strokeWidth={ICON_STROKE}
+                className="status-row-chevron"
+                aria-hidden="true"
+              />
             </span>
           </button>
 
@@ -3664,13 +3785,21 @@ export function App() {
               <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
               Bob CLI
             </span>
-            <span
-              className={`status-indicator ${
-                health === null ? 'warn' : health.bobAvailable ? 'ok' : 'bad'
-              }`}
-            >
-              <span className="dot" />
-              {health === null ? 'Checking...' : health.bobAvailable ? 'Available' : 'Missing'}
+            <span className="status-row-trailing">
+              <span
+                className={`status-indicator ${
+                  health === null ? 'warn' : health.bobAvailable ? 'ok' : 'bad'
+                }`}
+              >
+                <span className="dot" />
+                {health === null ? 'Checking...' : health.bobAvailable ? 'Available' : 'Missing'}
+              </span>
+              <ChevronRight
+                size={ICON_SIZE.xs}
+                strokeWidth={ICON_STROKE}
+                className="status-row-chevron"
+                aria-hidden="true"
+              />
             </span>
           </button>
 
@@ -3694,21 +3823,29 @@ export function App() {
               )}
               Alerts
             </span>
-            <span
-              className={`status-indicator ${
-                typeof Notification === 'undefined'
-                  ? 'warn'
+            <span className="status-row-trailing">
+              <span
+                className={`status-indicator ${
+                  typeof Notification === 'undefined'
+                    ? 'warn'
+                    : notificationsEnabled
+                    ? 'ok'
+                    : 'muted'
+                }`}
+              >
+                <span className="dot" />
+                {typeof Notification === 'undefined'
+                  ? 'N/A'
                   : notificationsEnabled
-                  ? 'ok'
-                  : 'muted'
-              }`}
-            >
-              <span className="dot" />
-              {typeof Notification === 'undefined'
-                ? 'N/A'
-                : notificationsEnabled
-                ? 'On'
-                : 'Off'}
+                  ? 'On'
+                  : 'Off'}
+              </span>
+              <ChevronRight
+                size={ICON_SIZE.xs}
+                strokeWidth={ICON_STROKE}
+                className="status-row-chevron"
+                aria-hidden="true"
+              />
             </span>
           </button>
 
@@ -3729,8 +3866,16 @@ export function App() {
               )}
               Theme
             </span>
-            <span className="status-indicator muted theme-indicator">
-              {themeMode === 'system' ? 'System' : themeMode === 'dark' ? 'Dark' : 'Light'}
+            <span className="status-row-trailing">
+              <span className="status-indicator muted theme-indicator">
+                {themeMode === 'system' ? 'System' : themeMode === 'dark' ? 'Dark' : 'Light'}
+              </span>
+              <ChevronRight
+                size={ICON_SIZE.xs}
+                strokeWidth={ICON_STROKE}
+                className="status-row-chevron"
+                aria-hidden="true"
+              />
             </span>
           </button>
         </div>
@@ -3768,7 +3913,7 @@ export function App() {
             }
             aria-expanded={showNotificationCenter}
           >
-            <Bell size={13} strokeWidth={ICON_STROKE} />
+            <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
             {unreadNotificationCount > 0 && (
               <span className="notif-bell-badge" aria-hidden="true">
                 {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
@@ -4032,9 +4177,9 @@ export function App() {
                           disabled={savingTaskTitle || !draftTaskTitle.trim()}
                         >
                           {savingTaskTitle ? (
-                            <Loader2 size={14} className="spin" />
+                            <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                           ) : (
-                            <Check size={14} />
+                            <Check size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                           )}
                         </button>
                         <button
@@ -4045,7 +4190,7 @@ export function App() {
                           disabled={savingTaskTitle}
                           onClick={handleCancelRenameTask}
                         >
-                          <X size={14} />
+                          <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                         </button>
                       </form>
                     ) : (
@@ -4064,7 +4209,7 @@ export function App() {
                           aria-label="Rename task"
                           onClick={handleStartRenameTask}
                         >
-                          <Pencil size={12} />
+                          <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         </button>
                       </div>
                     )}
@@ -4078,7 +4223,7 @@ export function App() {
                     >
                       <span>Details</span>
                       <ChevronDown
-                        size={13}
+                        size={ICON_SIZE.sm}
                         strokeWidth={ICON_STROKE}
                         className="task-header-details-chevron"
                       />
@@ -4105,9 +4250,9 @@ export function App() {
                       disabled={reopeningTask || deletingTask}
                     >
                       {reopeningTask ? (
-                        <Loader2 size={13} className="spin" />
+                        <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                       ) : (
-                        <RotateCcw size={13} />
+                        <RotateCcw size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       )}
                       {reopeningTask ? 'Reopening...' : 'Reopen'}
                     </button>
@@ -4161,12 +4306,13 @@ export function App() {
                         title={
                           isUnlimited
                             ? 'Task budget is unlimited (click to configure ceiling)'
-                            : `Task spend $${activeTaskCostUsd.toFixed(2)} of $${taskMaxCost.toFixed(2)} ceiling (click to configure)`
+                            : `Task spend ${activeTaskCostUsd.toFixed(2)} of ${taskMaxCost.toFixed(2)} Bobcoins ceiling (click to configure)`
                         }
                         onClick={handleToggleBudgetPopover}
                       >
-                        ${activeTaskCostUsd.toFixed(2)} /{' '}
-                        {isUnlimited ? '∞' : `$${taskMaxCost.toFixed(2)}`}
+                        <BobcoinIcon size={ICON_SIZE.xs} />
+                        {activeTaskCostUsd.toFixed(2)} /{' '}
+                        {isUnlimited ? '∞' : taskMaxCost.toFixed(2)}
                       </button>
                       {showBudgetPopover && (
                         <div
@@ -4184,13 +4330,17 @@ export function App() {
                               disabled={savingBudget}
                               onClick={() => setShowBudgetPopover(false)}
                             >
-                              <X size={13} />
+                              <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                             </button>
                           </div>
                           <div className="git-changes-body budget-popover-body">
                             <div className="budget-popover-stats">
                               <span>
-                                Spent: <strong>${activeTaskCostUsd.toFixed(2)}</strong>
+                                Spent:{' '}
+                                <strong className="bobcoin-amount">
+                                  <BobcoinIcon size={ICON_SIZE.xs} />
+                                  {activeTaskCostUsd.toFixed(2)}
+                                </strong>
                               </span>
                               <span>
                                 Wakes:{' '}
@@ -4202,7 +4352,15 @@ export function App() {
                             </div>
                             {activeTask.status === 'done' ? (
                               <div className="field-hint">
-                                Ceiling: {isUnlimited ? 'Unlimited' : `$${taskMaxCost.toFixed(2)}`}
+                                Ceiling:{' '}
+                                {isUnlimited ? (
+                                  'Unlimited'
+                                ) : (
+                                  <span className="bobcoin-amount">
+                                    <BobcoinIcon size={ICON_SIZE.xs} />
+                                    {taskMaxCost.toFixed(2)}
+                                  </span>
+                                )}
                               </div>
                             ) : (
                               <>
@@ -4216,12 +4374,12 @@ export function App() {
                                   <span>Unlimited budget</span>
                                 </label>
                                 {!draftBudgetUnlimited && (
-                                  <div className="field" style={{ gap: 4 }}>
+                                  <div className="field">
                                     <label
                                       className="field-label"
                                       htmlFor="task-budget-ceiling-input"
                                     >
-                                      Max cost (USD)
+                                      Max cost (Bobcoins)
                                     </label>
                                     <input
                                       id="task-budget-ceiling-input"
@@ -4289,11 +4447,10 @@ export function App() {
                     return (
                       <button
                         type="button"
-                        className={`task-pill task-header-wf-pill status-${wf.status}${showHeaderDetails ? ' active' : ''}`}
-                        aria-expanded={showHeaderDetails}
-                        aria-controls="task-header-drawer"
-                        title={`Workflow: ${wf.name} (${workflowStatusLabel(wf.status)}${stepSuffix}) — click to toggle details`}
-                        onClick={() => setShowHeaderDetails((prev) => !prev)}
+                        className={`task-pill task-header-wf-pill status-${wf.status}${taskTab === 'workflows' ? ' active' : ''}`}
+                        aria-pressed={taskTab === 'workflows'}
+                        title={`Workflow: ${wf.name} (${workflowStatusLabel(wf.status)}${stepSuffix}) — click to open Workflows tab`}
+                        onClick={() => setTaskTab('workflows')}
                       >
                         {wf.status === 'running' ? (
                           <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
@@ -4356,14 +4513,14 @@ export function App() {
                         title="View git changes for this task"
                         onClick={handleToggleGitChanges}
                       >
-                        <GitCompare size={11} />
+                        <GitCompare size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Changes
                       </button>
                       {showGitChanges && (
                         <div className="git-changes-popover" role="dialog" aria-label="Git changes">
                           <div className="git-changes-header">
                             <span className="git-changes-title">
-                              <GitBranch size={12} />
+                              <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               {gitStatus?.branch ?? activeTask.branch_name ?? 'Git changes'}
                             </span>
                             <div className="git-changes-header-actions">
@@ -4375,7 +4532,11 @@ export function App() {
                                 disabled={gitStatusLoading}
                                 onClick={() => void loadGitStatus(activeTask.id)}
                               >
-                                <RefreshCw size={12} className={gitStatusLoading ? 'spin' : ''} />
+                                <RefreshCw
+                                  size={ICON_SIZE.xs}
+                                  strokeWidth={ICON_STROKE}
+                                  className={gitStatusLoading ? 'spin' : ''}
+                                />
                               </button>
                               <button
                                 type="button"
@@ -4384,19 +4545,19 @@ export function App() {
                                 aria-label="Close git changes"
                                 onClick={() => setShowGitChanges(false)}
                               >
-                                <X size={13} />
+                                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                               </button>
                             </div>
                           </div>
                           <div className="git-changes-body">
                             {gitStatusLoading && !gitStatus ? (
                               <div className="git-changes-empty">
-                                <Loader2 size={13} className="spin" />
+                                <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                                 Loading git status...
                               </div>
                             ) : gitStatusError ? (
                               <div className="git-changes-error" role="alert">
-                                <AlertCircle size={13} />
+                                <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                                 <span>{gitStatusError}</span>
                               </div>
                             ) : !gitStatus || !gitStatus.isGitRepo ? (
@@ -4446,12 +4607,12 @@ export function App() {
                           title="View or reset attached Bob sessions"
                           onClick={handleToggleSessionsPopover}
                         >
-                          <Radio size={11} />
+                          <Radio size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                           Sessions (
                           {activeTaskSessions.length +
                             (activeTask.orchestrator_session_id ? 1 : 0)}
                           )
-                          <ChevronDown size={11} />
+                          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         </button>
                         {showSessionsPopover && (
                           <div
@@ -4461,7 +4622,7 @@ export function App() {
                           >
                             <div className="git-changes-header">
                               <span className="git-changes-title">
-                                <Radio size={12} />
+                                <Radio size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                                 Attached Sessions (
                                 {activeTaskSessions.length +
                                   (activeTask.orchestrator_session_id ? 1 : 0)}
@@ -4474,7 +4635,7 @@ export function App() {
                                 aria-label="Close attached sessions"
                                 onClick={() => setShowSessionsPopover(false)}
                               >
-                                <X size={13} />
+                                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                               </button>
                             </div>
                             <div className="git-changes-body">
@@ -4568,7 +4729,7 @@ export function App() {
                         }
                         onClick={handleToggleScopePopover}
                       >
-                        <FileText size={11} />
+                        <FileText size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Scope
                         {activeTask.scope?.trim() && (
                           <span className="scope-dot" aria-label="Scope defined" />
@@ -4582,7 +4743,7 @@ export function App() {
                         >
                           <div className="git-changes-header">
                             <span className="git-changes-title">
-                              <FileText size={12} />
+                              <FileText size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                               Task Scope
                             </span>
                             <button
@@ -4593,7 +4754,7 @@ export function App() {
                               disabled={savingScope}
                               onClick={() => setShowScopePopover(false)}
                             >
-                              <X size={13} />
+                              <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                             </button>
                           </div>
                           <div className="git-changes-body">
@@ -4656,18 +4817,20 @@ export function App() {
                     {activeTask.status === 'open' && !activeTask.workflow && (
                       <button
                         type="button"
-                        className={`task-pill git-changes-btn${showAttachWorkflowPanel ? ' active' : ''}`}
-                        aria-expanded={showAttachWorkflowPanel}
-                        title="Attach a workflow to this task"
-                        onClick={() => setShowAttachWorkflowPanel((prev) => !prev)}
+                        className="task-pill git-changes-btn"
+                        title="Open Workflows tab to attach a workflow"
+                        onClick={() => {
+                          setTaskTab('workflows');
+                          setWorkflowAttachRequestSeq((n) => n + 1);
+                        }}
                       >
-                        <Plus size={11} />
+                        <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         Workflow
                       </button>
                     )}
                     {activeTaskSourceUrl && (
                       <a
-                        className="task-pill"
+                        className="task-pill source-link"
                         href={activeTaskSourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
@@ -4843,6 +5006,47 @@ export function App() {
                 </button>
                 <button
                   ref={(el) => {
+                    tabButtonRefs.current.workflows = el;
+                  }}
+                  id="task-tab-workflows"
+                  type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'workflows'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'workflows' ? 0 : -1}
+                  className={`tab-btn${taskTab === 'workflows' ? ' active' : ''}`}
+                  onClick={() => setTaskTab('workflows')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'workflows')}
+                >
+                  <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  Workflows
+                  <span className="tab-count">
+                    {workflowHistory.length || (activeTask.workflow ? 1 : 0)}
+                  </span>
+                  {activeTaskHasActiveWorkflow && (
+                    <span className="tab-live-dot" title="Active workflow" />
+                  )}
+                </button>
+                <button
+                  ref={(el) => {
+                    tabButtonRefs.current.artifacts = el;
+                  }}
+                  id="task-tab-artifacts"
+                  type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'artifacts'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'artifacts' ? 0 : -1}
+                  className={`tab-btn${taskTab === 'artifacts' ? ' active' : ''}`}
+                  onClick={() => setTaskTab('artifacts')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'artifacts')}
+                >
+                  <Layers size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  Artifacts
+                  <span className="tab-count">{taskArtifacts.length}</span>
+                </button>
+                <button
+                  ref={(el) => {
                     tabButtonRefs.current.inbox = el;
                   }}
                   id="task-tab-inbox"
@@ -4950,6 +5154,37 @@ export function App() {
                   onError={reportError}
                 />
               )}
+              {taskTab === 'workflows' && (
+                <TaskWorkflowsTab
+                  task={activeTask}
+                  agents={agents}
+                  workflows={workflows}
+                  workflowHistory={workflowHistory}
+                  openAttachRequestSeq={workflowAttachRequestSeq}
+                  onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
+                  onOpenRuns={() => setTaskTab('runs')}
+                  onRefresh={() => {
+                    void refreshTasks(activeProject.id);
+                    void refreshWorkflows(activeProject.id);
+                    void refreshApprovals(activeProject.id);
+                    void refreshRuns(activeProject.id);
+                    void refreshTaskWorkflowHistory(activeTask.id);
+                  }}
+                  onError={reportError}
+                />
+              )}
+              {taskTab === 'artifacts' && (
+                <TaskArtifactsTab
+                  taskId={activeTask.id}
+                  projectPath={activeProject.path}
+                  artifacts={taskArtifacts}
+                  onRefresh={() => void refreshTaskArtifacts(activeTask.id)}
+                  onDeleted={(artifactId) =>
+                    setTaskArtifacts((prev) => prev.filter((item) => item.id !== artifactId))
+                  }
+                  onError={reportError}
+                />
+              )}
               {taskTab === 'inbox' && (
                 <InboxView
                   approvals={taskApprovals}
@@ -5020,6 +5255,7 @@ export function App() {
                 type="button"
                 className="btn-icon"
                 aria-label="Close modal"
+                disabled={creatingProject}
                 onClick={closeAddProjectModal}
               >
                 <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
@@ -5229,7 +5465,11 @@ export function App() {
                 className="btn btn-primary"
                 disabled={creatingProject || !projName.trim() || !projPath.trim()}
               >
-                <FolderPlus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                {creatingProject ? (
+                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                ) : (
+                  <FolderPlus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                )}
                 {creatingProject ? 'Creating...' : 'Create Project'}
               </button>
             </div>
@@ -5263,6 +5503,7 @@ export function App() {
                 type="button"
                 className="btn-icon"
                 aria-label="Close modal"
+                disabled={creatingTask}
                 onClick={closeNewTaskModal}
               >
                 <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
@@ -5300,8 +5541,7 @@ export function App() {
               <div className="field">
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
-                  style={{ alignSelf: 'flex-start', paddingLeft: 4 }}
+                  className="btn btn-sm btn-ghost new-task-scope-toggle"
                   aria-expanded={showTaskScope}
                   onClick={() => setShowTaskScope((v) => !v)}
                 >
@@ -5312,7 +5552,7 @@ export function App() {
                   )}
                   Task Scope (optional)
                   {taskScope.trim() && !showTaskScope && (
-                    <span className="badge badge-info" style={{ marginLeft: 6 }}>
+                    <span className="badge badge-info new-task-scope-badge">
                       Set
                     </span>
                   )}
@@ -5338,7 +5578,7 @@ export function App() {
                 <span className="field-label">
                   Workflow <span className="field-hint">(optional)</span>
                 </span>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <div className="new-task-wf-modes">
                   {(
                     [
                       ['none', 'None (Free-form)'],
@@ -5358,57 +5598,43 @@ export function App() {
                 </div>
 
                 {taskWorkflowMode === 'saved' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
+                  <div className="new-task-wf-saved">
                     {workflows.length === 0 ? (
                       <div className="field-hint">
                         No saved workflows yet. Create one in the Workflows view or pick Custom Row.
                       </div>
                     ) : (
                       <>
-                        <select
-                          aria-label="Select saved workflow"
-                          className="select"
+                        <SelectDropdown
+                          ariaLabel="Select saved workflow"
                           value={selectedWorkflowId}
-                          onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                        >
-                          {workflows.map((wf) => (
-                            <option key={wf.id} value={wf.id}>
-                              {wf.name} ({wf.steps.length} step{wf.steps.length === 1 ? '' : 's'})
-                            </option>
-                          ))}
-                        </select>
+                          options={workflows.map((wf) => ({
+                            value: wf.id,
+                            label: wf.name,
+                            hint: `${wf.steps.length} ${wf.steps.length === 1 ? 'step' : 'steps'}`,
+                          }))}
+                          onChange={(nextId) => setSelectedWorkflowId(nextId)}
+                        />
                         {selectedSavedWorkflow && (
-                          <div
-                            style={{
-                              padding: '8px 10px',
-                              borderRadius: 'var(--radius-sm)',
-                              border: '1px solid var(--border)',
-                              background: 'var(--bg-surface-elevated)',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 6,
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                flexWrap: 'wrap',
-                                gap: 6,
-                                fontSize: 'var(--text-sm)',
-                              }}
-                            >
+                          <div className="new-task-wf-preview">
+                            <div className="new-task-wf-preview-steps">
                               {selectedSavedWorkflow.steps.map((step, idx) => (
                                 <span
                                   key={`${step.agent}-${idx}`}
-                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                                  className="new-task-wf-preview-step"
                                 >
                                   <span className="mention-chip">
                                     @{step.agent}
-                                    {step.gate !== 'auto' ? ` · ${step.gate}` : ''}
+                                    {step.gate !== 'auto'
+                                      ? ` · ${step.gate === 'approval' ? 'Needs You' : 'Orchestrator'}`
+                                      : ''}
                                   </span>
                                   {idx < selectedSavedWorkflow.steps.length - 1 && (
-                                    <ArrowRight size={12} style={{ color: 'var(--text-muted)' }} />
+                                    <ArrowRight
+                                      size={ICON_SIZE.xs}
+                                      strokeWidth={ICON_STROKE}
+                                      className="new-task-wf-arrow"
+                                    />
                                   )}
                                 </span>
                               ))}
@@ -5418,21 +5644,19 @@ export function App() {
                                 ? 'Final Orchestrator review'
                                 : 'No final review'}
                               {` · Max loops: ${selectedSavedWorkflow.max_loops}`}
-                              {selectedSavedWorkflow.max_cost_usd !== null
-                                ? ` · Budget: $${selectedSavedWorkflow.max_cost_usd.toFixed(2)}`
-                                : ''}
+                              {selectedSavedWorkflow.max_cost_usd !== null ? (
+                                <>
+                                  {' · Budget: '}
+                                  <span className="bobcoin-amount">
+                                    <BobcoinIcon size={ICON_SIZE.xs} />
+                                    {selectedSavedWorkflow.max_cost_usd.toFixed(2)}
+                                  </span>
+                                </>
+                              ) : null}
                             </div>
                             {selectedSavedWorkflowMissingAgents.length > 0 && (
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: 6,
-                                  fontSize: 'var(--text-sm)',
-                                  color: 'var(--warning)',
-                                }}
-                              >
-                                <AlertTriangle size={13} />
+                              <div className="new-task-wf-warning">
+                                <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                                 <span>
                                   Missing agents:{' '}
                                   {selectedSavedWorkflowMissingAgents.map((n) => `@${n}`).join(', ')}
@@ -5447,69 +5671,40 @@ export function App() {
                 )}
 
                 {taskWorkflowMode === 'custom' && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 10,
-                      marginTop: 6,
-                      padding: 10,
-                      borderRadius: 'var(--radius-sm)',
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg-surface-elevated)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="new-task-wf-custom">
+                    <div className="new-task-wf-steps">
                       {customWfSteps.map((step, idx) => (
-                        <div
-                          key={step.id}
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: 'auto minmax(120px, 1fr) minmax(110px, 130px) auto',
-                            gap: 6,
-                            alignItems: 'center',
-                            padding: 8,
-                            borderRadius: 'var(--radius-xs)',
-                            border: '1px solid var(--border-subtle)',
-                            background: 'var(--bg-surface)',
-                          }}
-                        >
-                          <span
-                            className="badge badge-mono"
-                            style={{ justifyContent: 'center', minWidth: 26 }}
-                          >
+                        <div key={step.id} className="new-task-wf-step-row">
+                          <span className="badge badge-mono new-task-wf-step-num">
                             {idx + 1}
                           </span>
-                          <select
-                            aria-label={`Step ${idx + 1} agent`}
-                            className="select"
+                          <SelectDropdown
+                            ariaLabel={`Step ${idx + 1} agent`}
                             value={step.agent}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            placeholder="Select agent…"
+                            options={[
+                              { value: '', label: 'Select agent…' },
+                              ...agents.map((a) => ({ value: a.name, label: `@${a.name}` })),
+                            ]}
+                            onChange={(nextAgent) =>
+                              handleUpdateCustomStep(step.id, { agent: nextAgent })
                             }
-                          >
-                            <option value="">Select agent…</option>
-                            {agents.map((a) => (
-                              <option key={a.id} value={a.name}>
-                                @{a.name}
-                              </option>
-                            ))}
-                          </select>
-                          <select
-                            aria-label={`Step ${idx + 1} gate`}
-                            className="select"
+                          />
+                          <SelectDropdown
+                            ariaLabel={`Step ${idx + 1} gate`}
                             value={step.gate}
-                            onChange={(e) =>
+                            options={[
+                              { value: 'auto', label: 'Auto' },
+                              { value: 'approval', label: 'Needs You' },
+                              { value: 'orchestrator', label: 'Orchestrator' },
+                            ]}
+                            onChange={(nextGate) =>
                               handleUpdateCustomStep(step.id, {
-                                gate: e.target.value as WorkflowStepGate,
+                                gate: nextGate as WorkflowStepGate,
                               })
                             }
-                          >
-                            <option value="auto">auto</option>
-                            <option value="approval">approval</option>
-                            <option value="orchestrator">orchestrator</option>
-                          </select>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                          />
+                          <div className="new-task-wf-step-actions">
                             <button
                               type="button"
                               className="btn-icon"
@@ -5518,7 +5713,7 @@ export function App() {
                               disabled={idx === 0}
                               onClick={() => handleMoveCustomStep(idx, -1)}
                             >
-                              <ArrowUp size={13} />
+                              <ArrowUp size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                             </button>
                             <button
                               type="button"
@@ -5528,7 +5723,7 @@ export function App() {
                               disabled={idx === customWfSteps.length - 1}
                               onClick={() => handleMoveCustomStep(idx, 1)}
                             >
-                              <ArrowDown size={13} />
+                              <ArrowDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                             </button>
                             <button
                               type="button"
@@ -5538,13 +5733,12 @@ export function App() {
                               disabled={customWfSteps.length <= 1}
                               onClick={() => handleRemoveCustomStep(step.id)}
                             >
-                              <Trash2 size={13} />
+                              <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                             </button>
                           </div>
                           <input
                             type="text"
-                            className="input"
-                            style={{ gridColumn: '2 / 5' }}
+                            className="input new-task-wf-step-instruction"
                             placeholder="Optional step instruction..."
                             aria-label={`Step ${idx + 1} instruction`}
                             value={step.instruction}
@@ -5567,14 +5761,7 @@ export function App() {
                       </button>
                     </div>
 
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'minmax(160px, 1fr) 110px 120px',
-                        gap: 8,
-                        alignItems: 'end',
-                      }}
-                    >
+                    <div className="new-task-wf-custom-footer">
                       <label className="checkbox-row" htmlFor="custom-wf-final-review">
                         <input
                           id="custom-wf-final-review"
@@ -5584,7 +5771,7 @@ export function App() {
                         />
                         <span>Final Orchestrator review</span>
                       </label>
-                      <div className="field" style={{ gap: 4 }}>
+                      <div className="field">
                         <label className="field-label" htmlFor="custom-wf-loops">
                           Max loops
                         </label>
@@ -5598,9 +5785,9 @@ export function App() {
                           onChange={(e) => setCustomWfMaxLoops(e.target.value)}
                         />
                       </div>
-                      <div className="field" style={{ gap: 4 }}>
+                      <div className="field">
                         <label className="field-label" htmlFor="custom-wf-cost">
-                          Max cost ($)
+                          Max cost (Bobcoins)
                         </label>
                         <input
                           id="custom-wf-cost"
@@ -5804,7 +5991,7 @@ export function App() {
         >
           <div ref={quickSwitcherModalRef} className="modal-card quick-switcher-card">
             <div className="quick-switcher-input-wrap">
-              <Search size={15} className="quick-switcher-search-icon" />
+              <Search size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="quick-switcher-search-icon" />
               <input
                 ref={quickSwitcherInputRef}
                 type="text"
@@ -5841,7 +6028,7 @@ export function App() {
                 aria-label="Close quick switcher"
                 onClick={closeQuickSwitcher}
               >
-                <X size={15} />
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               </button>
             </div>
             <div className="quick-switcher-list" role="listbox">
@@ -5862,11 +6049,11 @@ export function App() {
                   >
                     <span className="quick-switcher-item-icon">
                       {item.kind === 'project' ? (
-                        <Folder size={14} />
+                        <Folder size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       ) : item.status === 'done' ? (
-                        <CheckCircle2 size={14} />
+                        <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       ) : (
-                        <ListTodo size={14} />
+                        <ListTodo size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       )}
                     </span>
                     <span className="quick-switcher-item-text">

@@ -26,6 +26,7 @@ import {
   type Workflow,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface GitHubImportModalProps {
@@ -583,7 +584,7 @@ export function GitHubImportModal({
                     <div className="gh-import-item-meta">
                       <span>by {pr.author || 'unknown'}</span>
                       <span className="gh-branch-pill">
-                        <GitBranch size={11} />
+                        <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         {pr.headRefName}
                       </span>
                     </div>
@@ -597,7 +598,7 @@ export function GitHubImportModal({
           {activeSelection && (
             <div className="gh-import-config">
               <div className="gh-import-config-head">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="gh-import-config-title">
                   <strong>
                     {selectedIssue
                       ? `Import Issue #${selectedIssue.number}`
@@ -605,7 +606,7 @@ export function GitHubImportModal({
                   </strong>
                   {selectedIssue && linkedPr && (
                     <span className="gh-branch-pill" title={linkedPr.title}>
-                      <GitPullRequest size={11} />
+                      <GitPullRequest size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       Linked PR #{linkedPr.number} · {linkedPr.headRefName}
                     </span>
                   )}
@@ -617,32 +618,35 @@ export function GitHubImportModal({
                   className="gh-import-ext-link"
                 >
                   View on GitHub
-                  <ExternalLink size={11} />
+                  <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 </a>
               </div>
 
               <div className="gh-import-config-row">
                 <label className="gh-import-wf-field">
                   <span className="field-label">Starter Workflow</span>
-                  <select
-                    className="select"
+                  <SelectDropdown
+                    ariaLabel="Starter Workflow"
                     value={selectedWorkflowId}
-                    onChange={(e) => {
-                      setSelectedWorkflowId(e.target.value);
-                      if (!e.target.value) setAutoStartWorkflow(false);
+                    options={[
+                      {
+                        value: '',
+                        label:
+                          selectedPr && hasReviewerAgent
+                            ? 'None (open room with @reviewer ready)'
+                            : 'None (free-form task room)',
+                      },
+                      ...workflows.map((wf) => ({
+                        value: wf.id,
+                        label: wf.name,
+                        hint: `${wf.steps.length} ${wf.steps.length === 1 ? 'step' : 'steps'}`,
+                      })),
+                    ]}
+                    onChange={(nextId) => {
+                      setSelectedWorkflowId(nextId);
+                      if (!nextId) setAutoStartWorkflow(false);
                     }}
-                  >
-                    <option value="">
-                      {selectedPr && hasReviewerAgent
-                        ? 'None (open room with @reviewer ready)'
-                        : 'None (free-form task room)'}
-                    </option>
-                    {workflows.map((wf) => (
-                      <option key={wf.id} value={wf.id}>
-                        {wf.name} ({wf.steps.length} step{wf.steps.length === 1 ? '' : 's'})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </label>
 
                 {selectedWorkflowId && (

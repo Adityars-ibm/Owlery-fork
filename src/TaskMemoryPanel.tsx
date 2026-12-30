@@ -125,14 +125,15 @@ export function TaskMemoryPanel({
       {(showAdd || editingKey !== null) && (
         <form className="card card-form form-grid" onSubmit={(e) => void handleSave(e)}>
           <div className="card-form-header">
-            <h3 className="modal-title">
+            <h2 className="modal-title">
               {editingKey !== null ? `Edit "${editingKey}"` : 'Add Task Memory'}
-            </h3>
+            </h2>
             <button
               type="button"
               className="btn-icon"
               aria-label="Close task memory form"
               onClick={closeForm}
+              disabled={saving}
             >
               <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             </button>
@@ -166,13 +167,13 @@ export function TaskMemoryPanel({
               required
             />
           </div>
-          <div className="modal-actions">
-            <button type="button" className="btn" onClick={closeForm} disabled={saving}>
+          <div className="form-actions">
+            <button type="button" className="btn btn-ghost" onClick={closeForm} disabled={saving}>
               Cancel
             </button>
             <button type="submit" className="btn btn-primary" disabled={saving || !keyInput.trim()}>
               {saving && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
-              Save
+              {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
         </form>
@@ -190,18 +191,18 @@ export function TaskMemoryPanel({
           </p>
         </div>
       ) : (
-        <div className="task-memory-list">
+        <div className="memory-list">
           {memories.map((mem) => (
-            <article key={mem.id} className="card task-memory-card">
-              <div className="task-memory-header">
-                <div className="task-memory-key-group">
-                  <code className="task-memory-key">{mem.key}</code>
+            <article key={mem.id} className="card">
+              <div className="memory-card-header">
+                <div className="memory-card-meta">
+                  <code className="memory-key">{mem.key}</code>
                   <span className={`badge badge-mono ${sourceBadgeClass(mem.source_type)}`}>
                     {mem.source_type}:{mem.source_name}
                   </span>
                 </div>
-                <div className="task-memory-actions">
-                  <span className="task-timestamp">{formatTime(mem.updated_at)}</span>
+                <div className="memory-card-actions">
+                  <span className="memory-updated">{formatTime(mem.updated_at)}</span>
                   <button
                     type="button"
                     className="btn-icon"
@@ -209,25 +210,25 @@ export function TaskMemoryPanel({
                     aria-label={`Edit ${mem.key}`}
                     onClick={() => openEdit(mem)}
                   >
-                    <Pencil size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    <Pencil size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   </button>
                   <button
                     type="button"
-                    className="btn-icon"
+                    className="btn-icon danger"
                     title="Delete entry"
                     aria-label={`Delete ${mem.key}`}
                     disabled={deletingKey === mem.key}
                     onClick={() => setPendingDeleteKey(mem.key)}
                   >
                     {deletingKey === mem.key ? (
-                      <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
                     ) : (
-                      <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                      <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     )}
                   </button>
                 </div>
               </div>
-              <pre className="task-memory-content">{mem.content}</pre>
+              <p className="memory-content">{mem.content}</p>
             </article>
           ))}
         </div>

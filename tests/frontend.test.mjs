@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
-import { createProject, decideApproval, getLinkedPrForIssue, updateProject } from '../src/api.ts';
+import {
+  createProject,
+  decideApproval,
+  deleteTaskArtifact,
+  getLinkedPrForIssue,
+  getTaskArtifact,
+  getTaskArtifacts,
+  getTaskArtifactViewUrl,
+  updateProject,
+} from '../src/api.ts';
 import {
   buildVscodeUrl,
   classifyBlockquoteCallout,
@@ -19,6 +28,17 @@ import {
   hasUnaddressedChangesRequested,
   isApprovalRequiredCheck,
 } from '../src/prStatusUtils.ts';
+import {
+  ACTIVE_WORKFLOW_STATUSES,
+  TERMINAL_WORKFLOW_STATUSES,
+  buildRestartWorkflowInput,
+  buildWorkflowFlowchart,
+  formatWorkflowDuration,
+  getWorkflowProgress,
+  getWorkflowRunNumbers,
+  sortTaskWorkflows,
+  summarizeWorkflowRuns,
+} from '../src/workflowFlowchartUtils.ts';
 
 function extractDefaultWorkflowForPr(relPath) {
   const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -340,6 +360,42 @@ test('guardrailUtils: parses spend/limit and computes valid default ceiling', ()
   assert.equal(parallelLive.requestedAmount, 15);
   assert.equal(parallelLive.defaultCeiling, '33');
   assert.equal(validateBudgetCeiling(parallelLive.defaultCeiling, false, 18).valid, true);
+
+  // Bobcoins format (without $ prefix)
+  const bobcoinStats = getBudgetGuardrailStats(
+    'Task budget ceiling reached (12.34 / 10.00 Bobcoins)',
+    'Total task spend (**12.34 Bobcoins**) reached the configured ceiling of **10.00 Bobcoins**.'
+  );
+  assert.equal(bobcoinStats.currentSpend, 12.34);
+  assert.equal(bobcoinStats.currentLimit, 10);
+  assert.equal(bobcoinStats.defaultCeiling, '23');
+
+  const bobcoinBriefOnly = getBudgetGuardrailStats(
+    'Task budget ceiling reached',
+    'Total task spend (**8.50 Bobcoins**) reached the configured ceiling of **5.00 Bobcoins**.'
+  );
+  assert.equal(bobcoinBriefOnly.currentSpend, 8.5);
+  assert.equal(bobcoinBriefOnly.currentLimit, 5);
+
+  const bobcoinParallel = getBudgetGuardrailStats(
+    'Insufficient budget for parallel delegations (15.00 requested / 5.00 left)',
+    'Requested parallel delegations require **15.00 Bobcoins**, exceeding remaining budget **5.00 Bobcoins**.',
+    undefined,
+    20
+  );
+  assert.equal(bobcoinParallel.currentSpend, 15);
+  assert.equal(bobcoinParallel.currentLimit, 20);
+  assert.equal(bobcoinParallel.requestedAmount, 15);
+  assert.equal(bobcoinParallel.defaultCeiling, '30');
+
+  const bobcoinParallelBriefOnly = getBudgetGuardrailStats(
+    'Insufficient budget for parallel delegations',
+    'Requested parallel delegations require **15.00 Bobcoins**, exceeding remaining budget **5.00 Bobcoins**.',
+    undefined,
+    20
+  );
+  assert.equal(bobcoinParallelBriefOnly.currentSpend, 15);
+  assert.equal(bobcoinParallelBriefOnly.requestedAmount, 15);
 });
 
 test('guardrailUtils: validates ceiling strictly above currentSpend or unlimited', () => {
@@ -440,6 +496,20 @@ test('UI workflow contracts: linked PR auto-attach, explicit Inbox actions, batc
   assert.match(appSrc, /if \(activeTask\?\.worktree_path\)\s*\{\s*void loadGitStatus\(activeTask\.id\);/);
   assert.match(appSrc, /gitStatus\.unpushedCommits \?\? 0\) > 0/);
   assert.match(appSrc, /will be removed with the local worktree/);
+});
+
+test('UI offboard contract: defaults memory saving to off and does not prefill agent messages', () => {
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /const \[saveSummaryToMemory,\s*setSaveSummaryToMemory\]\s*=\s*useState\(false\);/);
+  assert.doesNotMatch(appSrc, /setSaveSummaryToMemory\(true\)/);
+  assert.match(appSrc, /setSaveSummaryToMemory\(false\);/);
+  assert.match(
+    appSrc,
+    /const handleToggleOffboardPanel = \(\) => \{[\s\S]*?setOffboardSummary\(''\);[\s\S]*?setShowOffboardPanel\(true\);/
+  );
+  assert.doesNotMatch(appSrc, /OFFBOARD_SUMMARY_MAX_LEN|truncateCleanly|latestAgentMsg/);
+  assert.match(appSrc, /completeTask\(notif\.task_id,\s*\{\s*saveToMemory:\s*false\s*\}\)/);
+  assert.doesNotMatch(appSrc, /completeTask\(notif\.task_id,\s*\{\s*saveToMemory:\s*true\s*\}\)/);
 });
 
 test('hasUnaddressedChangesRequested: compares latest CHANGES_REQUESTED review against seen cutoff', () => {
@@ -684,4 +754,666 @@ test('ProjectBoard: myPrs promotion, queue filters, deduplication, badges, and w
   assert.match(boardSrc, /Changes Requested/);
   assert.match(boardSrc, /Review Required/);
   assert.match(boardSrc, /Approved/);
+});
+
+function makeTaskWorkflow(overrides = {}) {
+  return {
+    id: 'twf-1',
+    project_id: 'proj-1',
+    task_id: 'task-1',
+    workflow_id: 'wf-1',
+    name: 'Build & Review',
+    final_orchestrator_review: false,
+    status: 'running',
+    current_step_index: 0,
+    loop_count: 0,
+    max_loops: 0,
+    max_cost_usd: null,
+    steps: [
+      { agent: 'builder', gate: 'auto', status: 'running', attempts: 1 },
+      { agent: 'reviewer', gate: 'approval', status: 'pending', attempts: 0 },
+    ],
+    last_error: null,
+    created_at: '2026-12-30T10:00:00.000Z',
+    updated_at: '2026-12-30T10:01:00.000Z',
+    completed_at: null,
+    ...overrides,
+  };
+}
+
+test('workflowFlowchartUtils: linear multi-step workflow with gates and current step highlight', () => {
+  const wf = makeTaskWorkflow({
+    status: 'running',
+    current_step_index: 1,
+    steps: [
+      { agent: 'planner', gate: 'orchestrator', status: 'completed', attempts: 1 },
+      { agent: 'builder', gate: 'approval', status: 'running', attempts: 2 },
+      { agent: 'reviewer', gate: 'auto', status: 'pending', attempts: 0 },
+    ],
+  });
+
+  const model = buildWorkflowFlowchart(wf);
+  assert.deepEqual(
+    model.nodes.map((n) => ({ id: n.id, kind: n.kind, label: n.label, status: n.status, isCurrent: n.isCurrent })),
+    [
+      { id: 'start', kind: 'start', label: 'Start', status: 'completed', isCurrent: false },
+      { id: 'step-0', kind: 'step', label: 'planner', status: 'completed', isCurrent: false },
+      { id: 'step-1', kind: 'step', label: 'builder', status: 'running', isCurrent: true },
+      { id: 'step-2', kind: 'step', label: 'reviewer', status: 'pending', isCurrent: false },
+      { id: 'end', kind: 'end', label: 'End', status: 'pending', isCurrent: false },
+    ]
+  );
+  assert.equal(model.nodes[2].stepIndex, 1);
+  assert.equal(model.nodes[2].step?.attempts, 2);
+
+  assert.deepEqual(
+    model.edges.map((e) => ({ from: e.from, to: e.to, gate: e.gate, state: e.state })),
+    [
+      { from: 'start', to: 'step-0', gate: undefined, state: 'done' },
+      { from: 'step-0', to: 'step-1', gate: 'orchestrator', state: 'done' },
+      { from: 'step-1', to: 'step-2', gate: 'approval', state: 'active' },
+      { from: 'step-2', to: 'end', gate: 'auto', state: 'pending' },
+    ]
+  );
+  assert.equal(model.loop, null);
+
+  // Idle workflow keeps start as current and edge pending
+  const idle = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      status: 'idle',
+      current_step_index: 0,
+      steps: [{ agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 }],
+    })
+  );
+  assert.equal(idle.nodes[0].isCurrent, true);
+  assert.equal(idle.nodes[0].status, 'idle');
+  assert.equal(idle.edges[0].state, 'pending');
+
+  // Failed workflow labels end node Failed and marks edge from failed step
+  const failed = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      status: 'failed',
+      current_step_index: 0,
+      steps: [{ agent: 'builder', gate: 'auto', status: 'failed', attempts: 1 }],
+    })
+  );
+  assert.equal(failed.nodes.at(-1)?.label, 'Failed');
+  assert.equal(failed.nodes.at(-1)?.status, 'failed');
+  assert.equal(failed.edges[1].state, 'failed');
+
+  // Cancelled workflow clears step current highlight and labels end node Cancelled
+  const cancelled = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      status: 'cancelled',
+      current_step_index: 0,
+      steps: [{ agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 }],
+    })
+  );
+  assert.equal(cancelled.nodes[1].isCurrent, false);
+  assert.equal(cancelled.nodes.at(-1)?.label, 'Cancelled');
+  assert.equal(cancelled.nodes.at(-1)?.isCurrent, true);
+});
+
+test('workflowFlowchartUtils: final_orchestrator_review node inclusion and status transitions', () => {
+  // Pending while steps are not all finished
+  const inProgress = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      final_orchestrator_review: true,
+      status: 'waiting_orchestrator',
+      current_step_index: 0,
+      steps: [
+        { agent: 'builder', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 },
+        { agent: 'reviewer', gate: 'auto', status: 'pending', attempts: 0 },
+      ],
+    })
+  );
+  const inProgressReview = inProgress.nodes.find((n) => n.kind === 'review');
+  assert.ok(inProgressReview);
+  assert.equal(inProgressReview.status, 'pending');
+  assert.equal(inProgressReview.isCurrent, false);
+  assert.equal(inProgress.nodes[1].isCurrent, true);
+
+  // Waiting orchestrator when all steps are completed/skipped
+  const waitingReview = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      final_orchestrator_review: true,
+      status: 'waiting_orchestrator',
+      current_step_index: 1,
+      steps: [
+        { agent: 'builder', gate: 'auto', status: 'completed', attempts: 1 },
+        { agent: 'reviewer', gate: 'auto', status: 'skipped', attempts: 0 },
+      ],
+    })
+  );
+  const waitingReviewNode = waitingReview.nodes.find((n) => n.kind === 'review');
+  assert.ok(waitingReviewNode);
+  assert.equal(waitingReviewNode.status, 'waiting_orchestrator');
+  assert.equal(waitingReviewNode.isCurrent, true);
+  assert.equal(waitingReview.nodes[2].isCurrent, false);
+  assert.equal(waitingReview.edges.at(-1)?.state, 'active');
+
+  // Completed workflow completes review node and end node
+  const done = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      final_orchestrator_review: true,
+      status: 'completed',
+      current_step_index: 1,
+      steps: [
+        { agent: 'builder', gate: 'auto', status: 'completed', attempts: 1 },
+        { agent: 'reviewer', gate: 'auto', status: 'completed', attempts: 1 },
+      ],
+    })
+  );
+  const doneReview = done.nodes.find((n) => n.kind === 'review');
+  assert.equal(doneReview?.status, 'completed');
+  assert.equal(doneReview?.isCurrent, false);
+  assert.equal(done.edges.at(-1)?.state, 'done');
+  assert.equal(done.nodes.at(-1)?.label, 'Done');
+  assert.equal(done.nodes.at(-1)?.isCurrent, true);
+});
+
+test('workflowFlowchartUtils: loop-back metadata when max_loops > 0 vs 0', () => {
+  const noLoop = buildWorkflowFlowchart(makeTaskWorkflow({ max_loops: 0, loop_count: 0 }));
+  assert.equal(noLoop.loop, null);
+
+  const stepLoop = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      final_orchestrator_review: false,
+      max_loops: 3,
+      loop_count: 1,
+    })
+  );
+  assert.deepEqual(stepLoop.loop, {
+    enabled: true,
+    loopCount: 1,
+    maxLoops: 3,
+    fromNodeId: 'step-1',
+    toNodeId: 'step-0',
+  });
+
+  const reviewLoop = buildWorkflowFlowchart(
+    makeTaskWorkflow({
+      final_orchestrator_review: true,
+      max_loops: 2,
+      loop_count: 2,
+    })
+  );
+  assert.deepEqual(reviewLoop.loop, {
+    enabled: true,
+    loopCount: 2,
+    maxLoops: 2,
+    fromNodeId: 'review',
+    toNodeId: 'step-0',
+  });
+
+  const emptySteps = buildWorkflowFlowchart(makeTaskWorkflow({ max_loops: 2, steps: [] }));
+  assert.equal(emptySteps.loop, null);
+});
+
+test('workflowFlowchartUtils: sortTaskWorkflows deduplicates and orders active first', () => {
+  const oldDone = makeTaskWorkflow({
+    id: 'twf-old',
+    status: 'completed',
+    created_at: '2026-12-30T08:00:00.000Z',
+  });
+  const recentFailed = makeTaskWorkflow({
+    id: 'twf-failed',
+    status: 'failed',
+    created_at: '2026-12-30T11:00:00.000Z',
+  });
+  const staleActive = makeTaskWorkflow({
+    id: 'twf-active',
+    status: 'running',
+    loop_count: 0,
+    created_at: '2026-12-30T09:00:00.000Z',
+  });
+  const freshActive = makeTaskWorkflow({
+    id: 'twf-active',
+    status: 'waiting_approval',
+    loop_count: 1,
+    created_at: '2026-12-30T09:00:00.000Z',
+  });
+  const latestOnly = makeTaskWorkflow({
+    id: 'twf-latest',
+    status: 'paused',
+    created_at: '2026-12-30T10:00:00.000Z',
+  });
+
+  const sorted = sortTaskWorkflows([oldDone, staleActive, recentFailed], freshActive);
+  assert.deepEqual(
+    sorted.map((w) => w.id),
+    ['twf-active', 'twf-failed', 'twf-old']
+  );
+  assert.equal(sorted[0].status, 'waiting_approval');
+  assert.equal(sorted[0].loop_count, 1);
+
+  const withAddedLatest = sortTaskWorkflows([oldDone, recentFailed], latestOnly);
+  assert.deepEqual(
+    withAddedLatest.map((w) => w.id),
+    ['twf-latest', 'twf-failed', 'twf-old']
+  );
+});
+
+test('workflowFlowchartUtils: formatWorkflowDuration edge cases', () => {
+  const start = '2026-12-30T10:00:00.000Z';
+  assert.equal(formatWorkflowDuration('not-a-date', null, Date.parse(start)), '');
+  assert.equal(formatWorkflowDuration('', '2026-12-30T10:05:00.000Z'), '');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T10:00:45.000Z'), '< 1m');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T09:59:00.000Z'), '< 1m');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T10:03:00.000Z'), '3m');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T10:04:12.000Z'), '4m 12s');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T11:00:00.000Z'), '1h');
+  assert.equal(formatWorkflowDuration(start, '2026-12-30T11:15:30.000Z'), '1h 15m');
+
+  const nowMs = Date.parse('2026-12-30T10:02:05.000Z');
+  assert.equal(formatWorkflowDuration(start, null, nowMs), '2m 5s');
+  assert.equal(formatWorkflowDuration(start, 'invalid-end', nowMs), '2m 5s');
+});
+
+test('workflowFlowchartUtils: getWorkflowProgress and terminal statuses', () => {
+  assert.deepEqual([...TERMINAL_WORKFLOW_STATUSES].sort(), ['cancelled', 'completed', 'failed']);
+
+  const running = getWorkflowProgress(
+    makeTaskWorkflow({
+      status: 'running',
+      current_step_index: 2,
+      steps: [
+        { agent: 'a', gate: 'auto', status: 'completed', attempts: 1 },
+        { agent: 'b', gate: 'auto', status: 'skipped', attempts: 0 },
+        { agent: 'c', gate: 'auto', status: 'running', attempts: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(running, {
+    completedSteps: 2,
+    totalSteps: 3,
+    currentStepNumber: 3,
+    isTerminal: false,
+    isQueued: false,
+    isActive: true,
+  });
+
+  const idle = getWorkflowProgress(makeTaskWorkflow({ status: 'idle', current_step_index: 0 }));
+  assert.equal(idle.isTerminal, false);
+  assert.equal(idle.isQueued, false);
+  assert.equal(idle.isActive, true);
+  assert.equal(idle.currentStepNumber, 1);
+
+  const queued = getWorkflowProgress(makeTaskWorkflow({ status: 'queued', current_step_index: 0 }));
+  assert.equal(queued.isTerminal, false);
+  assert.equal(queued.isQueued, true);
+  assert.equal(queued.isActive, false);
+
+  const completed = getWorkflowProgress(
+    makeTaskWorkflow({
+      status: 'completed',
+      current_step_index: 5,
+      steps: [
+        { agent: 'a', gate: 'auto', status: 'completed', attempts: 1 },
+        { agent: 'b', gate: 'auto', status: 'completed', attempts: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(completed, {
+    completedSteps: 2,
+    totalSteps: 2,
+    currentStepNumber: 2,
+    isTerminal: true,
+    isQueued: false,
+    isActive: false,
+  });
+
+  const empty = getWorkflowProgress(
+    makeTaskWorkflow({ status: 'cancelled', current_step_index: 0, steps: [] })
+  );
+  assert.deepEqual(empty, {
+    completedSteps: 0,
+    totalSteps: 0,
+    currentStepNumber: 0,
+    isTerminal: true,
+    isQueued: false,
+    isActive: false,
+  });
+});
+
+test('workflowFlowchartUtils: queued ordering (FIFO), run groups, run numbering, and queue restart input', () => {
+  assert.equal(ACTIVE_WORKFLOW_STATUSES.has('queued'), false);
+  assert.equal(TERMINAL_WORKFLOW_STATUSES.has('queued'), false);
+
+  const active = makeTaskWorkflow({
+    id: 'wf-active',
+    name: 'PR Review',
+    status: 'running',
+    created_at: '2026-12-30T10:00:00.000Z',
+  });
+  const queued1 = makeTaskWorkflow({
+    id: 'wf-q1',
+    name: 'Fix CI',
+    status: 'queued',
+    created_at: '2026-12-30T10:01:00.000Z',
+  });
+  const queued2 = makeTaskWorkflow({
+    id: 'wf-q2',
+    name: 'pr review',
+    status: 'queued',
+    created_at: '2026-12-30T10:02:00.000Z',
+  });
+  const doneOld = makeTaskWorkflow({
+    id: 'wf-d1',
+    name: 'PR Review',
+    status: 'completed',
+    created_at: '2026-12-30T08:00:00.000Z',
+  });
+  const failedMid = makeTaskWorkflow({
+    id: 'wf-f1',
+    name: 'Fix CI',
+    status: 'failed',
+    created_at: '2026-12-30T09:00:00.000Z',
+  });
+
+  const sorted = sortTaskWorkflows([doneOld, queued2, failedMid, queued1, active]);
+  assert.deepEqual(
+    sorted.map((w) => w.id),
+    ['wf-active', 'wf-q1', 'wf-q2', 'wf-f1', 'wf-d1']
+  );
+
+  const groups = summarizeWorkflowRuns(sorted);
+  assert.deepEqual(groups, [
+    {
+      key: 'pr review',
+      name: 'PR Review',
+      total: 3,
+      active: 1,
+      queued: 1,
+      completed: 1,
+      failed: 0,
+      cancelled: 0,
+      latestStatus: 'running',
+    },
+    {
+      key: 'fix ci',
+      name: 'Fix CI',
+      total: 2,
+      active: 0,
+      queued: 1,
+      completed: 0,
+      failed: 1,
+      cancelled: 0,
+      latestStatus: 'queued',
+    },
+  ]);
+
+  const numbers = getWorkflowRunNumbers(sorted);
+  assert.deepEqual(numbers.get('wf-d1'), { runNumber: 1, totalForWorkflow: 3 });
+  assert.deepEqual(numbers.get('wf-active'), { runNumber: 2, totalForWorkflow: 3 });
+  assert.deepEqual(numbers.get('wf-q2'), { runNumber: 3, totalForWorkflow: 3 });
+  assert.deepEqual(numbers.get('wf-f1'), { runNumber: 1, totalForWorkflow: 2 });
+  assert.deepEqual(numbers.get('wf-q1'), { runNumber: 2, totalForWorkflow: 2 });
+
+  const queuedChart = buildWorkflowFlowchart(queued1);
+  assert.equal(queuedChart.nodes[0].status, 'queued');
+  assert.equal(queuedChart.nodes[0].isCurrent, false);
+  assert.equal(queuedChart.edges[0].state, 'pending');
+  assert.equal(queuedChart.nodes.some((n) => n.kind === 'step' && n.isCurrent), false);
+
+  const queueRestart = buildRestartWorkflowInput(
+    makeTaskWorkflow({ workflow_id: 'tpl-1', name: 'PR Review' }),
+    [
+      {
+        id: 'tpl-1',
+        project_id: 'p1',
+        name: 'PR Review',
+        description: '',
+        final_orchestrator_review: false,
+        max_loops: 1,
+        max_cost_usd: null,
+        steps: [{ agent: 'reviewer', gate: 'auto' }],
+        created_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    { queue: true }
+  );
+  assert.deepEqual(queueRestart, {
+    workflow_id: 'tpl-1',
+    queue: true,
+    auto_start: false,
+  });
+});
+
+test('workflowFlowchartUtils: buildRestartWorkflowInput uses saved workflow_id when available and snapshot otherwise', () => {
+  const savedWorkflows = [
+    {
+      id: 'tpl-1',
+      project_id: 'proj-1',
+      name: 'Pr Review',
+      description: 'Review PR',
+      final_orchestrator_review: false,
+      max_loops: 1,
+      max_cost_usd: null,
+      steps: [{ agent: 'reviewer', gate: 'auto' }],
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  // Saved workflow still exists -> restart via workflow_id
+  const fromSaved = makeTaskWorkflow({
+    workflow_id: 'tpl-1',
+    name: 'Pr Review',
+    status: 'completed',
+  });
+  assert.deepEqual(buildRestartWorkflowInput(fromSaved, savedWorkflows), {
+    workflow_id: 'tpl-1',
+    auto_start: true,
+  });
+
+  // Deleted saved workflow -> fall back to full snapshot
+  const fromDeleted = makeTaskWorkflow({
+    workflow_id: 'tpl-deleted',
+    name: 'Legacy Review',
+    final_orchestrator_review: true,
+    max_loops: 3,
+    max_cost_usd: 4.5,
+    status: 'cancelled',
+    steps: [
+      { agent: 'reviewer', instruction: '  Check diff  ', gate: 'orchestrator', status: 'completed', attempts: 1 },
+      { agent: 'lead', instruction: '   ', gate: 'approval', status: 'skipped', attempts: 0 },
+    ],
+  });
+  assert.deepEqual(buildRestartWorkflowInput(fromDeleted, savedWorkflows), {
+    name: 'Legacy Review',
+    final_orchestrator_review: true,
+    max_loops: 3,
+    max_cost_usd: 4.5,
+    steps: [
+      { agent: 'reviewer', gate: 'orchestrator', instruction: 'Check diff' },
+      { agent: 'lead', gate: 'approval' },
+    ],
+    auto_start: true,
+  });
+
+  // Custom workflow (workflow_id: null) -> full snapshot
+  const fromCustom = makeTaskWorkflow({
+    workflow_id: null,
+    name: 'Custom Quickfix',
+    final_orchestrator_review: false,
+    max_loops: 0,
+    max_cost_usd: null,
+    status: 'failed',
+    steps: [
+      { agent: 'builder', instruction: 'Fix bug', gate: 'auto', status: 'failed', attempts: 2 },
+    ],
+  });
+  assert.deepEqual(buildRestartWorkflowInput(fromCustom, savedWorkflows), {
+    name: 'Custom Quickfix',
+    final_orchestrator_review: false,
+    max_loops: 0,
+    max_cost_usd: null,
+    steps: [{ agent: 'builder', gate: 'auto', instruction: 'Fix bug' }],
+    auto_start: true,
+  });
+});
+
+test('api: task artifact endpoints and view/download URL builder', async () => {
+  assert.equal(
+    getTaskArtifactViewUrl('task/1', 'art/2'),
+    '/api/tasks/task%2F1/artifacts/art%2F2/view'
+  );
+  assert.equal(
+    getTaskArtifactViewUrl('task/1', 'art/2', { download: true }),
+    '/api/tasks/task%2F1/artifacts/art%2F2/view?download=1'
+  );
+  assert.equal(
+    getTaskArtifactViewUrl('task-1', 'art-2', { download: false }),
+    '/api/tasks/task-1/artifacts/art-2/view'
+  );
+
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (init?.method === 'DELETE') {
+      return new Response(JSON.stringify({ deleted: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (String(url).endsWith('/artifacts')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'art-1',
+            task_id: 'task/1',
+            project_id: 'proj-1',
+            artifact_id: null,
+            title: 'Architecture Diagram',
+            description: 'System diagram',
+            media_type: 'image/svg+xml',
+            is_base64: false,
+            size_bytes: 512,
+            agent_name: 'architect',
+            run_id: null,
+            created_at: '2026-12-30T10:00:00.000Z',
+            updated_at: '2026-12-30T10:00:00.000Z',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'art-1',
+        task_id: 'task/1',
+        project_id: 'proj-1',
+        artifact_id: null,
+        title: 'Notes',
+        description: 'Summary',
+        media_type: 'text/markdown',
+        is_base64: false,
+        size_bytes: 12,
+        agent_name: 'builder',
+        run_id: 'run-1',
+        created_at: '2026-12-30T10:00:00.000Z',
+        updated_at: '2026-12-30T10:00:00.000Z',
+        content: '# Hello World',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  try {
+    const list = await getTaskArtifacts('task/1');
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 'art-1');
+    assert.equal(calls[0].url, '/api/tasks/task%2F1/artifacts');
+
+    const detail = await getTaskArtifact('task/1', 'art/1');
+    assert.equal(detail.content, '# Hello World');
+    assert.equal(calls[1].url, '/api/tasks/task%2F1/artifacts/art%2F1');
+
+    const del = await deleteTaskArtifact('task/1', 'art/1');
+    assert.deepEqual(del, { deleted: true });
+    assert.equal(calls[2].url, '/api/tasks/task%2F1/artifacts/art%2F1');
+    assert.equal(calls[2].init?.method, 'DELETE');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('TaskArtifactsTab: media classification, size formatting, preview sandbox, and App wiring', () => {
+  const tabSrc = readFileSync(new URL('../src/TaskArtifactsTab.tsx', import.meta.url), 'utf8');
+  const sf = ts.createSourceFile(
+    'TaskArtifactsTab.tsx',
+    tabSrc,
+    ts.ScriptTarget.ES2022,
+    true,
+    ts.ScriptKind.TSX
+  );
+  const extractFn = (name) => {
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name) {
+        const text = stmt.getText(sf).replace(/^export\s+/, '');
+        const js = ts.transpileModule(text, {
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+        }).outputText;
+        return new Function(`${js}; return ${name};`)();
+      }
+    }
+    throw new Error(`${name} not found`);
+  };
+
+  const classifyArtifactMediaType = extractFn('classifyArtifactMediaType');
+  const formatArtifactSize = extractFn('formatArtifactSize');
+
+  assert.deepEqual(classifyArtifactMediaType('text/html; charset=utf-8'), {
+    mime: 'text/html',
+    badge: 'HTML',
+    kind: 'html',
+  });
+  assert.deepEqual(classifyArtifactMediaType('image/svg+xml'), {
+    mime: 'image/svg+xml',
+    badge: 'SVG',
+    kind: 'svg',
+  });
+  assert.deepEqual(classifyArtifactMediaType('image/png'), {
+    mime: 'image/png',
+    badge: 'PNG',
+    kind: 'image',
+  });
+  assert.deepEqual(classifyArtifactMediaType('application/pdf'), {
+    mime: 'application/pdf',
+    badge: 'PDF',
+    kind: 'pdf',
+  });
+  assert.deepEqual(classifyArtifactMediaType('text/markdown'), {
+    mime: 'text/markdown',
+    badge: 'MD',
+    kind: 'markdown',
+  });
+  assert.deepEqual(classifyArtifactMediaType('text/plain'), {
+    mime: 'text/plain',
+    badge: 'TXT',
+    kind: 'text',
+  });
+
+  assert.equal(formatArtifactSize(0), '0 B');
+  assert.equal(formatArtifactSize(512), '512 B');
+  assert.equal(formatArtifactSize(2048), '2.0 KB');
+  assert.equal(formatArtifactSize(1.5 * 1024 * 1024), '1.5 MB');
+
+  // Verify strict sandbox on HTML/SVG iframe, Open in Browser, Download, Markdown, and ConfirmDialog
+  assert.match(tabSrc, /sandbox=""/);
+  assert.match(tabSrc, /target="_blank"/);
+  assert.match(tabSrc, /rel="noopener noreferrer"/);
+  assert.match(tabSrc, /Open in Browser/);
+  assert.match(tabSrc, /<Markdown content=\{fullArtifact\.content\}/);
+  assert.match(tabSrc, /<ConfirmDialog/);
+
+  // Verify App.tsx wiring for Artifacts tab and SSE live events
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /'artifacts'/);
+  assert.match(appSrc, /id="task-tab-artifacts"/);
+  assert.match(appSrc, /task_artifact_created/);
+  assert.match(appSrc, /task_artifact_deleted/);
+  assert.match(appSrc, /<TaskArtifactsTab/);
 });

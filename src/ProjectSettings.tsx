@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AlertTriangle, Check, RotateCcw, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import {
   deleteProject,
   refreshGitHubQueue,
@@ -99,7 +99,7 @@ export function ProjectSettings({
     project.worktree_setup_command,
   ]);
 
-  const dangerModalRef = useModalFocusTrap<HTMLDivElement>({
+  const dangerModalRef = useModalFocusTrap<HTMLFormElement>({
     active: dangerAction !== null,
     onClose: () => {
       if (!dangerSubmitting) setDangerAction(null);
@@ -406,8 +406,7 @@ export function ProjectSettings({
             min={MIN_GITHUB_QUEUE_LIMIT}
             max={MAX_GITHUB_QUEUE_LIMIT}
             step={1}
-            className="input"
-            style={{ maxWidth: '140px' }}
+            className="input settings-queue-limit-input"
             value={queueLimitInput}
             onChange={(e) => {
               setQueueLimitInput(e.target.value);
@@ -433,6 +432,7 @@ export function ProjectSettings({
           className="btn btn-primary"
           disabled={saving || (!isDirty && !saved)}
         >
+          {saving && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
           {saving ? 'Saving...' : 'Save Settings'}
         </button>
         {saved && !isDirty && (
@@ -510,12 +510,13 @@ export function ProjectSettings({
             }
           }}
         >
-          <div
+          <form
             ref={dangerModalRef}
-            className="modal-card settings-danger-modal"
+            className="modal-card settings-danger-modal settings-danger-modal-card"
             role="dialog"
             aria-modal="true"
             aria-labelledby="settings-danger-modal-title"
+            onSubmit={(e) => void handleDangerConfirm(e)}
           >
             <div className="modal-header">
               <h3 id="settings-danger-modal-title" className="settings-danger-title">
@@ -531,11 +532,11 @@ export function ProjectSettings({
                 aria-label="Close confirmation dialog"
                 disabled={dangerSubmitting}
               >
-                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
               </button>
             </div>
 
-            <form className="modal-body settings-danger-modal-form" onSubmit={(e) => void handleDangerConfirm(e)}>
+            <div className="modal-body settings-danger-modal-form">
               <p className="field-hint">
                 {dangerAction === 'reset'
                   ? 'This will cancel any active runs, remove task git worktrees, and wipe the following records from owlery.sqlite:'
@@ -588,32 +589,35 @@ export function ProjectSettings({
                   disabled={dangerSubmitting}
                 />
               </div>
+            </div>
 
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={closeDangerModal}
-                  disabled={dangerSubmitting}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-danger"
-                  disabled={!confirmMatches || dangerSubmitting}
-                >
-                  {dangerSubmitting
-                    ? dangerAction === 'reset'
-                      ? 'Resetting…'
-                      : 'Deleting…'
-                    : dangerAction === 'reset'
-                      ? 'Reset project data'
-                      : 'Delete project'}
-                </button>
-              </div>
-            </form>
-          </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={closeDangerModal}
+                disabled={dangerSubmitting}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-danger"
+                disabled={!confirmMatches || dangerSubmitting}
+              >
+                {dangerSubmitting && (
+                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                )}
+                {dangerSubmitting
+                  ? dangerAction === 'reset'
+                    ? 'Resetting…'
+                    : 'Deleting…'
+                  : dangerAction === 'reset'
+                    ? 'Reset project data'
+                    : 'Delete project'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

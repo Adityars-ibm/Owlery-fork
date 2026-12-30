@@ -26,7 +26,8 @@ import {
   type AgentTemplate,
   type AgentTemplateId,
 } from './agentTemplates';
-import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface AgentsProps {
@@ -316,6 +317,7 @@ export function Agents({
               className="btn-icon"
               aria-label="Close agent form"
               onClick={closeForm}
+              disabled={saving}
             >
               <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             </button>
@@ -412,7 +414,7 @@ export function Agents({
 
             <div className="field">
               <label className="field-label" htmlFor="agent-max-cost">
-                Max Cost USD <span className="field-hint">(optional)</span>
+                Max Cost (Bobcoins) <span className="field-hint">(optional)</span>
               </label>
               <input
                 id="agent-max-cost"
@@ -450,6 +452,7 @@ export function Agents({
               className="btn btn-primary"
               disabled={saving || !form.name.trim() || !form.role_prompt.trim()}
             >
+              {saving && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
               {saving ? 'Saving...' : editingAgentId ? 'Save Changes' : 'Create Agent'}
             </button>
           </div>
@@ -521,7 +524,16 @@ export function Agents({
                     </span>
                   ))}
                   <span className="template-card-limit">
-                    {tpl.max_turns}t{tpl.max_cost_usd !== null ? ` · $${tpl.max_cost_usd}` : ''}
+                    {tpl.max_turns}t
+                    {tpl.max_cost_usd !== null ? (
+                      <>
+                        {' · '}
+                        <span className="bobcoin-amount">
+                          <BobcoinIcon size={ICON_SIZE.xs} />
+                          {tpl.max_cost_usd}
+                        </span>
+                      </>
+                    ) : null}
                   </span>
                 </div>
               </button>
@@ -583,7 +595,11 @@ export function Agents({
                   <div className="agent-limits">
                     {agent.max_turns !== null && <span>max turns: {agent.max_turns}</span>}
                     {agent.max_cost_usd !== null && (
-                      <span>max cost: ${agent.max_cost_usd.toFixed(2)}</span>
+                      <span className="bobcoin-amount">
+                        max cost:{' '}
+                        <BobcoinIcon size={ICON_SIZE.xs} />
+                        {agent.max_cost_usd.toFixed(2)}
+                      </span>
                     )}
                   </div>
                 )}
@@ -613,19 +629,16 @@ export function Agents({
                         <label className="field-label" htmlFor={`wake-task-${agent.id}`}>
                           Task room
                         </label>
-                        <select
+                        <SelectDropdown
                           id={`wake-task-${agent.id}`}
-                          className="select"
+                          ariaLabel="Task room"
                           value={wakeTaskId}
-                          onChange={(e) => setWakeTaskId(e.target.value)}
-                        >
-                          {openTasks.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.title}
-                            </option>
-                          ))}
-                          <option value="">Project-level (no task room)</option>
-                        </select>
+                          options={[
+                            ...openTasks.map((t) => ({ value: t.id, label: t.title })),
+                            { value: '', label: 'Project-level (no task room)' },
+                          ]}
+                          onChange={(nextId) => setWakeTaskId(nextId)}
+                        />
                       </div>
                     )}
                     <div className="field">

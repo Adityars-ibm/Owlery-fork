@@ -24,7 +24,8 @@ import {
   type WorkflowStepDef,
   type WorkflowStepGate,
 } from './api';
-import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import {
   WORKFLOW_TEMPLATES,
   findMissingWorkflowAgents,
@@ -366,6 +367,7 @@ export function Workflows({
               className="btn-icon"
               aria-label="Close workflow form"
               onClick={closeForm}
+              disabled={saving}
             >
               <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             </button>
@@ -418,19 +420,20 @@ export function Workflows({
             </div>
 
             <div className="field">
-              <label className="field-label" htmlFor="wf-final-orch">
-                Final Orchestrator Review
-              </label>
+              <span className="field-label">Final Orchestrator Review</span>
               <label className="checkbox-row" htmlFor="wf-final-orch">
                 <input
                   id="wf-final-orch"
                   type="checkbox"
+                  aria-describedby="wf-final-orch-hint"
                   checked={form.final_orchestrator_review}
                   onChange={(e) =>
                     setForm((f) => ({ ...f, final_orchestrator_review: e.target.checked }))
                   }
                 />
-                <span>Run built-in Task Orchestrator review after final step</span>
+                <span id="wf-final-orch-hint">
+                  Run built-in Task Orchestrator review after final step
+                </span>
               </label>
             </div>
           </div>
@@ -467,7 +470,7 @@ export function Workflows({
 
             <div className="field">
               <label className="field-label" htmlFor="wf-max-cost">
-                Max Cost USD <span className="field-hint">(optional)</span>
+                Max Cost (Bobcoins) <span className="field-hint">(optional)</span>
               </label>
               <input
                 id="wf-max-cost"
@@ -533,41 +536,39 @@ export function Workflows({
                           )}
                         </div>
                       ) : (
-                        <select
-                          className="select wf-step-agent-field"
-                          aria-label={`Step ${index + 1} agent`}
+                        <SelectDropdown
+                          className="wf-step-agent-field"
+                          ariaLabel={`Step ${index + 1} agent`}
                           value={step.agent}
-                          onChange={(e) => {
-                            if (e.target.value === '__custom__') {
+                          options={[
+                            ...agents.map((a) => ({ value: a.name, label: `@${a.name}` })),
+                            { value: '__custom__', label: 'Custom agent name…' },
+                          ]}
+                          onChange={(nextVal) => {
+                            if (nextVal === '__custom__') {
                               handleUpdateStep(step.id, { isCustom: true });
                               return;
                             }
-                            handleUpdateStep(step.id, { agent: e.target.value });
+                            handleUpdateStep(step.id, { agent: nextVal });
                           }}
-                        >
-                          {agents.map((a) => (
-                            <option key={a.id} value={a.name}>
-                              @{a.name}
-                            </option>
-                          ))}
-                          <option value="__custom__">Custom agent name...</option>
-                        </select>
+                        />
                       )}
 
-                      <select
-                        className="select wf-step-gate-field"
-                        aria-label={`Step ${index + 1} gate`}
+                      <SelectDropdown
+                        className="wf-step-gate-field"
+                        ariaLabel={`Step ${index + 1} gate`}
                         value={step.gate}
-                        onChange={(e) =>
+                        options={[
+                          { value: 'auto', label: 'Auto' },
+                          { value: 'approval', label: 'Needs You' },
+                          { value: 'orchestrator', label: 'Orchestrator' },
+                        ]}
+                        onChange={(nextGate) =>
                           handleUpdateStep(step.id, {
-                            gate: e.target.value as WorkflowStepGate,
+                            gate: nextGate as WorkflowStepGate,
                           })
                         }
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="approval">Needs You</option>
-                        <option value="orchestrator">Orchestrator</option>
-                      </select>
+                      />
 
                       <div className="wf-step-row-controls">
                         <button
@@ -633,6 +634,7 @@ export function Workflows({
               Cancel
             </button>
             <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
+              {saving && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
               {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Create Workflow'}
             </button>
           </div>
@@ -774,7 +776,10 @@ export function Workflows({
                   <div className="wf-card-limits">
                     <span className="hop-badge">loops: {wf.max_loops}</span>
                     {wf.max_cost_usd !== null && (
-                      <span className="hop-badge">${wf.max_cost_usd.toFixed(2)}</span>
+                      <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
+                        <BobcoinIcon size={ICON_SIZE.xs} />
+                        {wf.max_cost_usd.toFixed(2)}
+                      </span>
                     )}
                   </div>
                 </div>

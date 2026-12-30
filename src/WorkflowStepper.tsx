@@ -16,6 +16,7 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
   SkipForward,
   Square,
   Trash2,
@@ -45,8 +46,10 @@ import {
   type WorkflowStepDef,
   type WorkflowStepGate,
 } from './api';
-import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import { findMissingWorkflowAgents } from './workflowTemplates';
+import { buildRestartWorkflowInput } from './workflowFlowchartUtils';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface WorkflowStepperProps {
@@ -150,11 +153,11 @@ function StepStatusIcon({ status }: { status: TaskWorkflowStepStatus }) {
 function GateIcon({ gate }: { gate: WorkflowStepGate }) {
   switch (gate) {
     case 'approval':
-      return <UserCheck size={10} strokeWidth={ICON_STROKE} />;
+      return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'orchestrator':
-      return <Users size={10} strokeWidth={ICON_STROKE} />;
+      return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     default:
-      return <Zap size={10} strokeWidth={ICON_STROKE} />;
+      return <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
   }
 }
 
@@ -230,6 +233,8 @@ export function WorkflowStepper({
     setDetailsOpen(false);
     setSelectedHistoryId(null);
     setHistoryMenuOpen(false);
+    setConfirmCancelOpen(false);
+    setConfirmDetachOpen(false);
   }, [task.id]);
 
   // Reset history selection when a new latest workflow is attached
@@ -307,6 +312,22 @@ export function WorkflowStepper({
   };
 
   const [confirmDetachOpen, setConfirmDetachOpen] = useState(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+
+  const handleConfirmCancel = async () => {
+    if (!workflow) return;
+    setBusyAction('cancel');
+    try {
+      const updated = await cancelTaskWorkflow(task.id);
+      setConfirmCancelOpen(false);
+      onWorkflowUpdated(updated);
+      onRefresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleConfirmDetach = async () => {
     if (!workflow) return;
@@ -547,7 +568,7 @@ export function WorkflowStepper({
                     <div key={`${workflow.id}-step-${idx}`} className="wf-stepper-segment">
                       {idx > 0 && (
                         <ArrowRight
-                          size={11}
+                          size={ICON_SIZE.xs}
                           strokeWidth={ICON_STROKE}
                           className="wf-chain-arrow"
                         />
@@ -589,9 +610,7 @@ export function WorkflowStepper({
                     type="button"
                     className="btn btn-sm btn-danger wf-strip-action-btn"
                     disabled={busyAction !== null}
-                    onClick={() =>
-                      void runWorkflowAction('cancel', () => cancelTaskWorkflow(task.id), true)
-                    }
+                    onClick={() => setConfirmCancelOpen(true)}
                     title="Cancel this workflow and any active runs"
                   >
                     {busyAction === 'cancel' ? (
@@ -602,10 +621,41 @@ export function WorkflowStepper({
                     Cancel
                   </button>
                 )}
+              {isTerminalWorkflow && !isDone && workflow && (
+                <button
+                  type="button"
+                  className={
+                    workflow.status !== 'failed' && !isViewingPastRun
+                      ? 'btn btn-sm btn-primary wf-strip-action-btn'
+                      : 'btn btn-sm wf-strip-action-btn'
+                  }
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setSelectedHistoryId(null);
+                    void runWorkflowAction(
+                      'restart',
+                      () =>
+                        attachTaskWorkflow(
+                          task.id,
+                          buildRestartWorkflowInput(workflow, workflows)
+                        ),
+                      true
+                    );
+                  }}
+                  title="Start a new run of this workflow"
+                >
+                  {busyAction === 'restart' ? (
+                    <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                  ) : (
+                    <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  )}
+                  Restart
+                </button>
+              )}
               {!isViewingPastRun && isTerminalWorkflow && !isDone && !canShowAttachPanel && onOpenAttachPanel && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-primary wf-strip-action-btn"
+                  className="btn btn-sm wf-strip-action-btn"
                   onClick={onOpenAttachPanel}
                 >
                   <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
@@ -716,7 +766,10 @@ export function WorkflowStepper({
                     loops {workflow.loop_count}/{workflow.max_loops}
                   </span>
                   {workflow.max_cost_usd !== null && (
-                    <span className="hop-badge">cap ${workflow.max_cost_usd.toFixed(2)}</span>
+                    <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
+                      cap <BobcoinIcon size={ICON_SIZE.xs} />
+                      {workflow.max_cost_usd.toFixed(2)}
+                    </span>
                   )}
                 </div>
 
@@ -885,18 +938,16 @@ export function WorkflowStepper({
 
             {attachMode === 'saved' ? (
               <div className="wf-attach-body">
-                <select
-                  className="select"
-                  aria-label="Select saved workflow"
+                <SelectDropdown
+                  ariaLabel="Select saved workflow"
                   value={selectedWorkflowId}
-                  onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                >
-                  {workflows.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
+                  options={workflows.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                    hint: `${w.steps.length} ${w.steps.length === 1 ? 'step' : 'steps'}`,
+                  }))}
+                  onChange={(nextId) => setSelectedWorkflowId(nextId)}
+                />
 
                 {selectedWorkflow && (
                   <div className="wf-attach-preview">
@@ -929,8 +980,9 @@ export function WorkflowStepper({
                       )}
                       <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
                       {selectedWorkflow.max_cost_usd !== null && (
-                        <span className="hop-badge">
-                          ${selectedWorkflow.max_cost_usd.toFixed(2)}
+                        <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
+                          <BobcoinIcon size={ICON_SIZE.xs} />
+                          {selectedWorkflow.max_cost_usd.toFixed(2)}
                         </span>
                       )}
                     </div>
@@ -976,20 +1028,15 @@ export function WorkflowStepper({
                       <div className="wf-step-row-top">
                         <span className="wf-step-index">{idx + 1}</span>
                         {agents.length > 0 ? (
-                          <select
-                            className="select wf-step-agent-field"
-                            aria-label={`Custom step ${idx + 1} agent`}
+                          <SelectDropdown
+                            className="wf-step-agent-field"
+                            ariaLabel={`Custom step ${idx + 1} agent`}
                             value={step.agent}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            options={agents.map((a) => ({ value: a.name, label: `@${a.name}` }))}
+                            onChange={(nextAgent) =>
+                              handleUpdateCustomStep(step.id, { agent: nextAgent })
                             }
-                          >
-                            {agents.map((a) => (
-                              <option key={a.id} value={a.name}>
-                                @{a.name}
-                              </option>
-                            ))}
-                          </select>
+                          />
                         ) : (
                           <input
                             className="input input-mono wf-step-agent-field"
@@ -1001,20 +1048,21 @@ export function WorkflowStepper({
                             }
                           />
                         )}
-                        <select
-                          className="select wf-step-gate-field"
-                          aria-label={`Custom step ${idx + 1} gate`}
+                        <SelectDropdown
+                          className="wf-step-gate-field"
+                          ariaLabel={`Custom step ${idx + 1} gate`}
                           value={step.gate}
-                          onChange={(e) =>
+                          options={[
+                            { value: 'auto', label: 'Auto' },
+                            { value: 'approval', label: 'Needs You' },
+                            { value: 'orchestrator', label: 'Orchestrator' },
+                          ]}
+                          onChange={(nextGate) =>
                             handleUpdateCustomStep(step.id, {
-                              gate: e.target.value as WorkflowStepGate,
+                              gate: nextGate as WorkflowStepGate,
                             })
                           }
-                        >
-                          <option value="auto">Auto</option>
-                          <option value="approval">Needs You</option>
-                          <option value="orchestrator">Orchestrator</option>
-                        </select>
+                        />
                         <div className="wf-step-row-controls">
                           <button
                             type="button"
@@ -1080,7 +1128,9 @@ export function WorkflowStepper({
                       />
                     </label>
                     <label className="wf-inline-num-label">
-                      <span>Max $</span>
+                      <span className="bobcoin-amount" title="Max cost (Bobcoins)">
+                        Max <BobcoinIcon size={ICON_SIZE.xs} />
+                      </span>
                       <input
                         type="number"
                         min={0.01}
@@ -1156,6 +1206,23 @@ export function WorkflowStepper({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmCancelOpen && workflow !== null}
+        title={workflow ? `Cancel "${workflow.name}"?` : 'Cancel workflow?'}
+        description={
+          workflow
+            ? `Cancel workflow "${workflow.name}" and stop any active agent runs?`
+            : ''
+        }
+        confirmLabel="Cancel Workflow"
+        variant="danger"
+        busy={busyAction === 'cancel'}
+        onConfirm={() => void handleConfirmCancel()}
+        onCancel={() => {
+          if (busyAction !== 'cancel') setConfirmCancelOpen(false);
+        }}
+      />
 
       <ConfirmDialog
         open={confirmDetachOpen && workflow !== null}

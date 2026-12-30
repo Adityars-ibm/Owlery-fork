@@ -16,7 +16,6 @@ import {
   Clock,
   Copy,
   Cpu,
-  DollarSign,
   ExternalLink,
   Inbox,
   Loader2,
@@ -24,13 +23,15 @@ import {
   MessagesSquare,
   RotateCcw,
   Send,
+  SkipForward,
   Square,
   Tag,
   User,
   Wrench,
   X,
+  XCircle,
 } from 'lucide-react';
-import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import {
   postMessage,
   type Agent,
@@ -68,7 +69,8 @@ interface BoardProps {
     approvalId: string,
     decision: 'approved' | 'rejected',
     note?: string,
-    opts?: { new_max_cost_usd?: number; unlimited?: boolean }
+    opts?: { new_max_cost_usd?: number; unlimited?: boolean },
+    action?: 'skip' | 'dismiss'
   ) => Promise<void>;
   onOpenRuns?: () => void;
   onRefresh: () => void;
@@ -216,7 +218,10 @@ export function Board({
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
   const [approvalCeilings, setApprovalCeilings] = useState<Record<string, string>>({});
   const [approvalUnlimited, setApprovalUnlimited] = useState<Record<string, boolean>>({});
-  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const [decidingApproval, setDecidingApproval] = useState<{
+    id: string;
+    action: 'approved' | 'rejected' | 'skip' | 'dismiss';
+  } | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -267,7 +272,7 @@ export function Board({
     return taskRuns.filter((r) => {
       if (r.status !== 'running') return false;
       // Suppress raw Orchestrator JSON streaming bubbles in Chat
-      if (r.actor_type === 'orchestrator' || !r.agent_id) return false;
+      if (r.actor_type === 'orchestrator' || (!r.actor_type && !r.agent_id)) return false;
       const hasText = Boolean(streamingTextByRunId?.[r.id]?.trim());
       const hasSteps = (activityLogByRunId?.[r.id]?.length ?? 0) > 0;
       return hasText || hasSteps;
@@ -319,7 +324,7 @@ export function Board({
 
       for (const run of completedRuns) {
         if (!run.agent_id) {
-          if (authorLower === 'orchestrator' && run.actor_type === 'orchestrator') {
+          if (run.actor_name && run.actor_name.toLowerCase() === authorLower) {
             const finishTime = new Date(run.finished_at!).getTime();
             if (!Number.isNaN(finishTime)) {
               const delta = Math.abs(msgTime - finishTime);
@@ -386,10 +391,16 @@ export function Board({
       for (const run of failedRuns) {
         if (isOrchErr) {
           if (run.actor_type !== 'orchestrator' && run.agent_id) continue;
+          if (run.actor_type === 'agent' && !run.agent_id) continue;
         } else {
-          if (!run.agent_id) continue;
-          const agent = agentById.get(run.agent_id);
-          if (!agent || agent.name.toLowerCase() !== agentLower) continue;
+          if (!run.agent_id) {
+            if (run.actor_type !== 'agent' || !run.actor_name || run.actor_name.toLowerCase() !== agentLower) {
+              continue;
+            }
+          } else {
+            const agent = agentById.get(run.agent_id);
+            if (!agent || agent.name.toLowerCase() !== agentLower) continue;
+          }
         }
         const refIso = run.finished_at ?? run.started_at;
         const refTime = new Date(refIso).getTime();
@@ -537,9 +548,10 @@ export function Board({
 
   const handleDecideApproval = async (
     approval: Approval,
-    decision: 'approved' | 'rejected'
+    decision: 'approved' | 'rejected',
+    action?: 'skip' | 'dismiss'
   ) => {
-    if (!onDecideApproval || decidingApprovalId === approval.id) return;
+    if (!onDecideApproval || decidingApproval?.id === approval.id) return;
     const isBudgetApprove = approval.kind === 'guardrail_budget' && decision === 'approved';
     const isUnlimited = Boolean(approvalUnlimited[approval.id]);
     const stats = getBudgetGuardrailStats(
@@ -564,9 +576,9 @@ export function Board({
           ? { new_max_cost_usd: validation.parsed }
           : undefined
       : undefined;
-    setDecidingApprovalId(approval.id);
+    setDecidingApproval({ id: approval.id, action: action ?? decision });
     try {
-      await onDecideApproval(approval.id, decision, note || undefined, opts);
+      await onDecideApproval(approval.id, decision, note || undefined, opts, action);
       setApprovalNotes((prev) => {
         if (!(approval.id in prev)) return prev;
         const next = { ...prev };
@@ -576,7 +588,7 @@ export function Board({
     } catch (err) {
       onError(err);
     } finally {
-      setDecidingApprovalId((prev) => (prev === approval.id ? null : prev));
+      setDecidingApproval((prev) => (prev?.id === approval.id ? null : prev));
     }
   };
 
@@ -634,11 +646,11 @@ export function Board({
         <div className="working-bar" role="status" aria-live="polite">
           <span className="working-bar-label">Currently working:</span>
           {activeRuns.map((run) => {
-            const isOrchestrator = run.actor_type === 'orchestrator' || !run.agent_id;
+            const isOrchestrator = run.actor_type === 'orchestrator' || (!run.actor_type && !run.agent_id);
             const agent = run.agent_id ? agentById.get(run.agent_id) : undefined;
             const label = isOrchestrator
               ? run.actor_name || 'orchestrator'
-              : agent?.name ?? run.agent_id?.slice(0, 8) ?? 'agent';
+              : agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
             const isCancelling = cancellingRunId === run.id;
             const liveActivity = runActivityByRunId[run.id];
             return (
@@ -683,6 +695,7 @@ export function Board({
 
       <div className="message-feed-wrap">
         <div className="message-feed" ref={feedRef} onScroll={handleScroll}>
+          <div className="message-feed-inner">
           {sortedMessages.length === 0 && streamingRuns.length === 0 ? (
             <div className="empty-state">
               <div className="empty-state-icon">
@@ -753,8 +766,8 @@ export function Board({
                             matchedCompletedRun.finished_at
                           )}
                         </span>
-                        <span className="message-run-stat" title="Estimated run cost">
-                          <DollarSign size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        <span className="message-run-stat" title="Estimated run cost (Bobcoins)">
+                          <BobcoinIcon size={ICON_SIZE.xs} />
                           {matchedCompletedRun.cost_usd.toFixed(4)}
                         </span>
                         {onOpenRuns && (
@@ -951,6 +964,7 @@ export function Board({
               })}
             </>
           )}
+          </div>
         </div>
 
         {showJumpButton && (
@@ -967,14 +981,22 @@ export function Board({
 
       {visiblePendingApprovals.length > 0 && (
         <section className="inline-approvals-strip" aria-label="Pending approvals">
+          <div className="inline-approvals-inner">
           <div className="inline-approvals-heading">
             <Inbox size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
             <span>Needs You ({visiblePendingApprovals.length})</span>
           </div>
           {visiblePendingApprovals.map((approval) => {
-            const isDeciding = decidingApprovalId === approval.id;
+            const isDeciding = decidingApproval?.id === approval.id;
+            const decidingApprovalAction = isDeciding ? decidingApproval.action : null;
             const note = approvalNotes[approval.id] ?? '';
+            const hasNote = note.trim().length > 0;
+            const requesterName = approval.agent_name.replace(/^@+/, '').trim();
+            const isWorkflowApproval = approval.workflow_step_index != null;
             const isBudgetGuardrail = approval.kind === 'guardrail_budget';
+            const isGuardrail = isBudgetGuardrail || approval.kind === 'guardrail_wakes';
+            const isStandardApproval = !isWorkflowApproval && !isGuardrail;
+            const isGitHubRequester = requesterName.toLowerCase() === 'github';
             const isUnlimited = Boolean(approvalUnlimited[approval.id]);
             const budgetStats = isBudgetGuardrail
               ? getBudgetGuardrailStats(
@@ -996,11 +1018,11 @@ export function Board({
                 <div className="inline-approval-header">
                   <div className="inline-approval-title-group">
                     <span className="inline-approval-title">{approval.title}</span>
-                    <span className="mention-chip">@{approval.agent_name}</span>
+                    <span className="mention-chip">@{requesterName}</span>
                     {approval.next_agent && (
                       <span className="inline-approval-meta">
                         <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        <span>@{approval.next_agent}</span>
+                        <span>@{approval.next_agent.replace(/^@+/, '').trim()}</span>
                       </span>
                     )}
                   </div>
@@ -1030,7 +1052,7 @@ export function Board({
                           }))
                         }
                       />
-                      <span>Unlimited budget</span>
+                      <span>Switch task budget to unlimited</span>
                     </label>
                     {!isUnlimited && (
                       <div className="guardrail-ceiling-field">
@@ -1039,8 +1061,8 @@ export function Board({
                           min={Math.max(0.01, budgetStats.currentSpend + 0.01).toFixed(2)}
                           step="1"
                           className={`input input-sm${!budgetValidation.valid ? ' is-invalid' : ''}`}
-                          placeholder={`Above $${budgetStats.currentSpend.toFixed(2)}`}
-                          aria-label={`New budget ceiling (USD) for ${approval.title}`}
+                          placeholder={`Above ${budgetStats.currentSpend.toFixed(2)} Bobcoins`}
+                          aria-label={`New budget ceiling (Bobcoins) for ${approval.title}`}
                           aria-invalid={!budgetValidation.valid}
                           value={ceilingValue}
                           onChange={(e) =>
@@ -1063,7 +1085,7 @@ export function Board({
                 <div className="inline-approval-actions">
                   <input
                     type="text"
-                    className="input inline-approval-note"
+                    className="input input-sm inline-approval-note"
                     placeholder="Optional note or requested changes..."
                     aria-label={`Decision note for ${approval.title}`}
                     value={note}
@@ -1074,19 +1096,95 @@ export function Board({
                     }}
                   />
                   <div className="inline-approval-btns">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger"
-                      disabled={isDeciding || !onDecideApproval}
-                      onClick={() => void handleDecideApproval(approval, 'rejected')}
-                    >
-                      {isDeciding && (
-                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                      )}
-                      {approval.kind === 'guardrail_budget' || approval.kind === 'guardrail_wakes'
-                        ? 'Reject'
-                        : 'Request Changes'}
-                    </button>
+                    {isWorkflowApproval ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={isDeciding || !onDecideApproval}
+                          onClick={() => void handleDecideApproval(approval, 'rejected', 'dismiss')}
+                        >
+                          {isDeciding && decidingApprovalAction === 'dismiss' ? (
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          Dismiss
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={isDeciding || !onDecideApproval}
+                          onClick={() => void handleDecideApproval(approval, 'rejected', 'skip')}
+                        >
+                          {isDeciding && decidingApprovalAction === 'skip' ? (
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <SkipForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          Skip Step
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          disabled={isDeciding || !onDecideApproval || !hasNote}
+                          title="Enter revision feedback above to re-run this step"
+                          onClick={() => void handleDecideApproval(approval, 'rejected')}
+                        >
+                          {isDeciding && decidingApprovalAction === 'rejected' ? (
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          Send Back to Revise
+                        </button>
+                      </>
+                    ) : isStandardApproval ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={isDeciding || !onDecideApproval}
+                          onClick={() => void handleDecideApproval(approval, 'rejected', 'dismiss')}
+                        >
+                          {isDeciding && decidingApprovalAction === 'dismiss' ? (
+                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          )}
+                          Dismiss
+                        </button>
+                        {hasNote && !isGitHubRequester && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={isDeciding || !onDecideApproval}
+                            onClick={() => void handleDecideApproval(approval, 'rejected')}
+                          >
+                            {isDeciding && decidingApprovalAction === 'rejected' ? (
+                              <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                            ) : (
+                              <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                            )}
+                            Request Changes
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={isDeciding || !onDecideApproval}
+                        onClick={() => void handleDecideApproval(approval, 'rejected')}
+                      >
+                        {isDeciding && decidingApprovalAction === 'rejected' ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        Reject
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
@@ -1097,8 +1195,10 @@ export function Board({
                       }
                       onClick={() => void handleDecideApproval(approval, 'approved')}
                     >
-                      {isDeciding && (
+                      {isDeciding && decidingApprovalAction === 'approved' ? (
                         <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                      ) : (
+                        <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       )}
                       Approve &amp; Continue
                     </button>
@@ -1107,11 +1207,13 @@ export function Board({
               </div>
             );
           })}
+          </div>
         </section>
       )}
 
       {isTaskDone ? (
         <div className="composer composer-readonly" role="status">
+          <div className="composer-inner composer-readonly-inner">
           <div className="composer-readonly-info">
             <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             <span>This task is completed and read-only. Reopen it to continue chatting or start a new task.</span>
@@ -1131,9 +1233,11 @@ export function Board({
               {reopeningTask ? 'Reopening...' : 'Reopen Task'}
             </button>
           )}
+          </div>
         </div>
       ) : isAgentBoard ? (
         <div className="composer composer-readonly agent-chat-footer" role="status">
+          <div className="composer-inner composer-readonly-inner">
           <div className="composer-readonly-info">
             <MessagesSquare size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
             <span>Agent Chat shows internal specialist delegations and reports.</span>
@@ -1148,9 +1252,11 @@ export function Board({
               Message Orchestrator in User Chat
             </button>
           )}
+          </div>
         </div>
       ) : (
         <div className="composer">
+          <div className="composer-inner">
           <div className="composer-top-row">
             <div className="composer-mentions">
               <span className="composer-label">Routed to:</span>
@@ -1192,6 +1298,7 @@ export function Board({
               )}
               {sending ? 'Sending...' : 'Send'}
             </button>
+          </div>
           </div>
         </div>
       )}

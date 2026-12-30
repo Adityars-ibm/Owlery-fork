@@ -317,8 +317,8 @@ export function InboxView({
                       min={Math.max(0.01, budgetStats.currentSpend + 0.01).toFixed(2)}
                       step="1"
                       className={`input input-sm${!budgetValidation.valid ? ' is-invalid' : ''}`}
-                      placeholder={`Above $${budgetStats.currentSpend.toFixed(2)}`}
-                      aria-label={`New budget ceiling (USD) for ${item.title}`}
+                      placeholder={`Above ${budgetStats.currentSpend.toFixed(2)} Bobcoins`}
+                      aria-label={`New budget ceiling (Bobcoins) for ${item.title}`}
                       aria-invalid={!budgetValidation.valid}
                       value={ceilingInputValue}
                       onChange={(e) =>

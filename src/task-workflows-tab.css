@@ -1,0 +1,695 @@
+/* Task Room Workflows tab & interactive flowchart */
+
+.twf-tab {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-1) 0 var(--space-6);
+}
+
+/* Toolbar */
+.twf-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.twf-toolbar-info {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.twf-toolbar-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  color: var(--text-primary);
+}
+
+.twf-toolbar-summary {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.twf-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Attach panel integration with src/workflows.css */
+.twf-tab .wf-attach-wrap {
+  gap: var(--space-2);
+}
+
+.twf-tab .wf-attach-panel {
+  border-color: var(--accent-border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+/* Queue info banner inside attach panel */
+.twf-queue-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+/* Selectable saved workflow card grid */
+.twf-saved-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-2);
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 1px;
+}
+
+.twf-saved-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface-elevated);
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.twf-saved-card:hover {
+  border-color: var(--border-strong);
+}
+
+.twf-saved-card:focus-visible {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.twf-saved-card.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.twf-saved-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.twf-saved-card-name {
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.twf-saved-card-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.twf-saved-card-quick:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.twf-saved-card-quick:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.twf-saved-card-chain {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.twf-saved-card-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+/* Per-workflow filter & run tracker bar */
+.twf-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.twf-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.twf-filter-counts {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  opacity: 0.85;
+}
+
+.twf-card.is-queued {
+  border-style: dashed;
+  border-color: var(--info-border);
+}
+
+/* Empty state */
+.twf-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: var(--space-3);
+  padding: var(--space-8) var(--space-6);
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.twf-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.twf-empty-title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.twf-empty-desc {
+  margin: 0;
+  max-width: 48ch;
+  font-size: var(--text-ui);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+/* Workflow cards list */
+.twf-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.twf-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.twf-card.is-active {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-soft), var(--shadow-xs);
+}
+
+.twf-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--bg-surface-elevated);
+}
+
+.twf-card.is-expanded .twf-card-header {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.twf-card-heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.twf-card-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.twf-card-title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  color: var(--text-primary);
+}
+
+.twf-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.twf-card-meta-sep {
+  color: var(--border-strong);
+}
+
+.twf-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.twf-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.twf-card-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Flowchart container */
+.twf-flowchart-scroll {
+  overflow-x: auto;
+  overflow-y: visible;
+  padding: var(--space-2) var(--space-1) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+  scrollbar-width: thin;
+}
+
+.twf-flowchart-track {
+  display: flex;
+  align-items: center;
+  min-width: max-content;
+  gap: 0;
+  padding: var(--space-2) var(--space-3);
+}
+
+/* Flowchart nodes */
+.twf-node {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-snug);
+  text-align: left;
+  flex-shrink: 0;
+  transition: border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out);
+}
+
+.twf-node-start,
+.twf-node-end {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+}
+
+.twf-node-step {
+  min-width: 152px;
+  max-width: 220px;
+  cursor: pointer;
+}
+
+.twf-node-step:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-surface-elevated);
+  transform: translateY(-1px);
+}
+
+.twf-node-step:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.twf-node-review {
+  min-width: 148px;
+  border-style: dashed;
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+/* Node status modifiers */
+.twf-node.status-pending {
+  border-color: var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.twf-node.status-running {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.twf-node.status-completed {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.twf-node.status-failed {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.twf-node.status-waiting_approval {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.twf-node.status-waiting_orchestrator {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.twf-node.status-skipped {
+  border-style: dashed;
+  border-color: var(--neutral-border);
+  background: var(--neutral-soft);
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+/* Active / selected highlights */
+.twf-node.is-current {
+  box-shadow: 0 0 0 2px var(--accent-border), var(--shadow-sm);
+}
+
+.twf-node.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 3px var(--accent-border);
+}
+
+.twf-node.is-current.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-border), 0 0 0 4px var(--accent-soft);
+}
+
+.twf-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.twf-node-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.twf-node-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+/* Edges & gate chips */
+.twf-edge {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  padding: 0 var(--space-2);
+  gap: var(--space-0-5);
+  color: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.twf-edge-line {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 24px;
+  color: var(--text-muted);
+}
+
+.twf-edge.state-done .twf-edge-line,
+.twf-edge.status-completed .twf-edge-line {
+  color: var(--success);
+}
+
+.twf-edge.state-active .twf-edge-line,
+.twf-edge.status-running .twf-edge-line {
+  color: var(--info);
+}
+
+.twf-edge.state-failed .twf-edge-line,
+.twf-edge.status-failed .twf-edge-line {
+  color: var(--danger);
+}
+
+.twf-edge.state-pending .twf-edge-line {
+  color: var(--border-strong);
+}
+
+.twf-edge-gate {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+.twf-edge-gate.gate-approval {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.twf-edge-gate.gate-orchestrator {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+/* Loop-back bar beneath the flowchart track */
+.twf-loop-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  margin: var(--space-1) var(--space-3) 0;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--accent-border);
+  border-top: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Selected step inspector */
+.twf-step-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-border);
+  background: var(--bg-surface-elevated);
+}
+
+.twf-step-inspector-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.twf-step-inspector-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.twf-step-inspector-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.twf-step-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.twf-step-inspector-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-wide);
+  color: var(--text-muted);
+}
+
+.twf-step-inspector-text {
+  margin: 0;
+  font-size: var(--text-ui);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 820px) {
+  .twf-toolbar {
+    padding: var(--space-3);
+  }
+
+  .twf-card-header {
+    padding: var(--space-3);
+  }
+
+  .twf-card-body {
+    padding: var(--space-3);
+  }
+
+  .twf-node-step {
+    min-width: 132px;
+  }
+
+  .twf-step-inspector {
+    padding: var(--space-3);
+  }
+}

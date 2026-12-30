@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   Globe,
+  Loader2,
   Pencil,
   Plus,
   Trash2,
@@ -16,6 +17,7 @@ import {
   type Memory,
 } from './api';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { SelectDropdown } from './SelectDropdown';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface MemoryViewProps {
@@ -149,6 +151,18 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
       <div key={mem.id} className="card">
         {isEditing ? (
           <div className="form-grid">
+            <div className="card-form-header">
+              <h2 className="modal-title">Edit Memory</h2>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Close edit memory form"
+                onClick={cancelEdit}
+                disabled={savingEdit}
+              >
+                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+              </button>
+            </div>
             <div className="field">
               <label className="field-label" htmlFor={`edit-key-${mem.id}`}>
                 Key
@@ -187,7 +201,11 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
                 onClick={() => void saveEdit(mem.id)}
                 disabled={savingEdit || !editKey.trim() || !editContent.trim()}
               >
-                <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                {savingEdit ? (
+                  <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                ) : (
+                  <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                )}
                 {savingEdit ? 'Saving...' : 'Save'}
               </button>
             </div>
@@ -253,6 +271,18 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
 
       {showAdd && (
         <form className="card card-form form-grid" onSubmit={(e) => void handleCreate(e)}>
+          <div className="card-form-header">
+            <h2 className="modal-title">Add Memory</h2>
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Close memory form"
+              onClick={() => setShowAdd(false)}
+              disabled={creating}
+            >
+              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+            </button>
+          </div>
           <div className="form-row-2">
             <div className="field">
               <label className="field-label" htmlFor="memory-key">
@@ -273,19 +303,19 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
               <label className="field-label" htmlFor="memory-scope">
                 Scope
               </label>
-              <select
+              <SelectDropdown
                 id="memory-scope"
-                className="select"
+                ariaLabel="Scope"
                 value={newScope}
-                onChange={(e) => setNewScope(e.target.value)}
-              >
-                <option value="__shared__">Project Memory (Shared)</option>
-                {agents.map((agent) => (
-                  <option key={agent.id} value={agent.id}>
-                    Agent: @{agent.name}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: '__shared__', label: 'Project Memory (Shared)' },
+                  ...agents.map((agent) => ({
+                    value: agent.id,
+                    label: `Agent: @${agent.name}`,
+                  })),
+                ]}
+                onChange={(nextScope) => setNewScope(nextScope)}
+              />
             </div>
           </div>
 
@@ -317,6 +347,7 @@ export function MemoryView({ projectId, memories, agents, onRefresh, onError }: 
               className="btn btn-primary"
               disabled={creating || !newKey.trim() || !newContent.trim()}
             >
+              {creating && <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />}
               {creating ? 'Saving...' : 'Save Memory'}
             </button>
           </div>

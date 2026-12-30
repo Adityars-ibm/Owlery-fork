@@ -48,6 +48,8 @@ Every piece of work lives in its own **Task Room** in the left sidebar — stric
 ![Owlery Task Room](docs/chat-room.png)
 - **Chat** — user-readable conversation with the built-in **Task Orchestrator** (your messages aligned right, Orchestrator replies and completion summaries aligned left, system/approval notices centered, formatted Markdown).
 - **Agent Chat** — internal delegations and specialist worker outputs (kept out of **User Chat** so it stays concise).
+- **Workflows** — dedicated workflow runner (`TaskWorkflowsTab.tsx`) with an interactive visual step flowchart, live step status/attempts, gate controls, and multi-workflow run history per task.
+- **Artifacts** — task-scoped deliverables (`TaskArtifactsTab.tsx`) created by agents via `owlery artifact create` or passively captured from Bob's `create_html_artifact` `stream-json` events, with an inline preview pane, **Open in Browser** new-tab view, download (`?download=1`), and delete.
 - **Task Memory** — structured task-scoped working memory (curated Orchestrator keys and `worker:<agent>:latest` reports), with inline create/edit/delete controls.
 - **Needs You** — pending approvals and guardrail cards for this task (with amber badge counts).
 - **Runs** — execution history for both **Orchestrator** and specialist workers, including prompts, parsed action lists/outputs, per-delegation turn/cost overrides, errors, durations, and incremental costs.
@@ -57,15 +59,21 @@ The Task Room header shows live status, **total task cost** against the configur
 ### Built-in Zero-Tool Task Orchestrator
 - Every message you post in an open Task Room routes directly to that task's built-in **Task Orchestrator** — no `@mentions` required. (Project Rooms without a `task_id` keep direct `@mention` dispatch.)
 - The Orchestrator runs on a persistent Bob session per task (`tasks.orchestrator_session_id`, rotated every 20 turns) with **all built-in tool groups disabled**, `--disable-mcp`, `--disable-subagents`, `--max-turns 1`, and a runtime `tool_use` kill-guard so it can only coordinate and never execute workspace work.
-- It drains pending FIFO notices (`user_message`, `worker_finished`, `workflow_gate`, `approval_decided`) in chronological batches and returns strict typed JSON `actions[]`: `update_task_memory`, `delegate` (parallel fan-out with atomic budget reservation), `cancel` (awaits worker exit before re-delegating), `wait`, `reply_user`, `ask_user`, `complete`, and workflow actions (`workflow_advance`, `workflow_send_back`, `workflow_complete`, `workflow_pause`).
+- It drains pending FIFO notices (`user_message`, `worker_finished`, `workflow_gate`, `workflow_completed`, `approval_decided`) in chronological batches and returns strict typed JSON `actions[]`: `update_task_memory`, `delegate` (parallel fan-out with atomic budget reservation), `delegate_ephemeral` (spawns a temporary, zero-context one-off worker in the task workspace with no saved agent/session/memory record), `cancel` (awaits worker exit before re-delegating), `wait`, `reply_user`, `ask_user`, `complete`, and workflow actions (`workflow_start`, `workflow_resume`, `workflow_advance`, `workflow_send_back`, `workflow_complete`, `workflow_pause`).
 - Guardrails pause automated dispatch and open a deduplicated **Needs You** card when a task hits its **budget ceiling** (`guardrail_budget`: raise ceiling or switch to **Unlimited**) or the default **12 consecutive automated wakes** without user input (`guardrail_wakes`: approve to reset to `0`). Rejecting a guardrail keeps dispatch paused.
 
 ### Saved Workflows & Orchestrator Gates
-- Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, ***PR Review*** [1-step read-only review for others' PRs], ***Address PR Comments*** [3-step triage → approval → builder fix → reviewer verify for your own PRs]) or custom workflows to a Task Room.
+- Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, ***PR Review*** [1-step read-only review for others' PRs], ***Address PR Comments*** [3-step triage → approval → builder fix → reviewer verify for your own PRs]) or custom workflows to a Task Room, and monitor or inspect them in the **Workflows** tab's visual step flowchart and multi-workflow run history.
+- The Orchestrator can also attach and launch saved workflows directly via `workflow_start` (or resume paused runs via `workflow_resume`) when a user request fits a configured pipeline.
 - Step gates support **`auto`** (server advances deterministically while enforcing budgets), **`approval`** (pauses for you in **Needs You**), and **`orchestrator`** (wakes the built-in Task Orchestrator at the gate and optional **Final Orchestrator Review**).
 - User messages sent while a workflow is active — including while **`waiting_approval`** — wake the Orchestrator immediately on its own serial lane so you can steer, advance, send back, or pause mid-run.
-- While a workflow is **`waiting_approval`** or **`paused`**, the Orchestrator can also issue side-channel `delegate` actions for off-pipeline questions or investigations without altering workflow state (`complete` remains blocked during `waiting_approval`, and workflow transitions stay restricted to user triggers).
+- While a workflow is **`waiting_approval`** or **`paused`**, the Orchestrator can also issue side-channel `delegate` / `delegate_ephemeral` actions for off-pipeline questions or investigations without altering workflow state (`complete` remains blocked during `waiting_approval`, and workflow transitions stay restricted to user triggers).
 - When a workflow completes with **Final Orchestrator Review** turned off, Owlery automatically wakes the Orchestrator once (`workflow_completed`) to post a concise summary in **User Chat**.
+
+### Task Artifacts
+- Agents can publish rich visual deliverables (HTML reports, diagrams, SVGs, Markdown docs, PNG/JPEG/WebP images, PDFs) directly to a Task Room's **Artifacts** tab via `owlery artifact create "<title>" --file <path>` (up to 5 MB), and Owlery also passively captures native Bob `create_html_artifact` `tool_use`/`tool_result` events from `stream-json`.
+- **Internal Preview & External Browser View:** Click any artifact to preview it inline inside the tab (strict `<iframe sandbox="">` for HTML/SVG, `<Markdown />` for Markdown, `<img>` for raster images, `<iframe>` for PDF, `<pre>` for plain text/JSON), open it in a new browser tab via **Open in Browser**, download it via `?download=1` (`Content-Disposition: attachment`), or delete it.
+- `/api/tasks/:taskId/artifacts/:id/view` serves raw content with `X-Content-Type-Options: nosniff` and enforces a strict sandbox CSP (`sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;`) on `text/html` and `image/svg+xml`.
 
 ### Persistent Per-Task Bob Sessions & Live Activity
 - Each `(task, agent)` pair keeps its own **`bob_session_id`** in `task_sessions`, so agents resume the right conversation (`bob run --resume <task-id>`) and can run **different tasks in parallel** without context pollution.
@@ -74,9 +82,11 @@ The Task Room header shows live status, **total task cost** against the configur
 - Runs stream via `bob run --format stream-json`, displaying live tool activity (`Reading ...`, `Editing ...`, `Running: ...`, `Writing response…`) right inside the working pill with an inline **Cancel (`×`)** button. Orchestrator JSON streams are suppressed from live chat bubbles.
 - Strict result validation catches `--max-cost` early stops, echoed prompts, and raw tool-output dumps so they never leak into chat.
 
-### Lazy Per-Task Git Worktrees & Draft PRs
+### Lazy Per-Task Git Worktrees, Setup Hooks & PR Hydration
 - All specialist workers lazily receive an isolated per-task worktree under `~/.owlery/worktrees/<repo>/<slug>-<id>` when they run on a task without one.
-- For PR tasks with no `builder` step (e.g., read-only **`PR Review`**), Owlery checks out a detached read-only PR worktree (`origin/<branch>` or `refs/pull/<num>/head`). If a target branch is already checked out elsewhere, Owlery falls back to an `owlery/<slug>-<id>` branch.
+- **Worktree Setup Hook:** Configure an optional per-project `worktree_setup_command` in **Project Settings** (`src/ProjectSettings.tsx`) to automatically bootstrap newly created worktrees (e.g. installing dependencies or linking `.env` files).
+- **Server-Side PR Hydration & Sync:** For tasks linked to a PR, Owlery hydrates PR metadata, CI check status, reviews, and inline comments server-side (`## PR Snapshot` on fresh runs, delta updates on resumed runs), verifies local worktree sync/dirty state against `headRefOid`, and keeps detached read-only PR worktrees (`origin/<branch>` or `refs/pull/<num>/head`) fast-forwarded cleanly before worker runs.
+- If a target branch is already checked out elsewhere, Owlery falls back to an `owlery/<slug>-<id>` branch.
 - `builder` has Bob subagents enabled for parallelizable subtasks and is instructed to commit, push, and open a **draft PR** (`gh pr create --draft`). Any GitHub PR URL or `PR #N` reference in its reply is auto-captured onto the Task Room header.
 - Offboarding a task warns you before removing the local worktree if it has uncommitted changes or unpushed commits.
 
@@ -101,11 +111,12 @@ The Task Orchestrator and specialist workers can pause for your input by submitt
 ### Project, Agent & Task Memory
 Memories are stored in SQLite across three distinct scopes:
 - **Task Memory (Per-Task Working Memory)** — isolated to a single Task Room (`task_memories`). Captures curated Orchestrator state plus automatic `worker:<agent>:latest` reports (`## Report` section extraction) and is viewable/editable in the **Task Memory** tab.
-- **Project Memory (Shared)** — injected into every agent on that project (architecture decisions, repo touchpoints, conventions).
+- **Project Memory (Shared)** — compact key previews are indexed into worker prompts (architecture decisions, repo touchpoints, conventions), with full entries fetched on demand via `owlery memory list|get|search`.
 - **Agent Memory (Private)** — scoped to a single agent on that project (role-specific patterns and gotchas).
 
-### Desktop Alerts, Theme & Profile
-- Use the sidebar footer to check **Profile** status, reconnect **SSE Stream**, inspect **Bob CLI** availability, enable native **Alerts** (for **Needs You** approvals and completed/failed runs when the tab is in the background), and cycle **Theme** (**System / Dark / Light**).
+### Notification Center, Desktop Alerts, Theme & Profile
+- **In-App Notification Center (`src/NotificationCenter.tsx`):** Persistent notifications stored in SQLite (`/api/notifications/*`) track PR events, approvals, and completed/failed runs with unread badge counts, mark-read/dismiss/clear controls, and one-click jump-to-tab navigation.
+- Use the sidebar footer to check **Profile** status, reconnect **SSE Stream**, inspect **Bob CLI** availability, enable native browser **Alerts** (for **Needs You** approvals and completed/failed runs when the tab is in the background), and cycle **Theme** (**System / Dark / Light**).
 - In **Task Rooms**, all user messages in **User Chat** route directly to the built-in Task Orchestrator (no `@mention` tagging needed), while **Agent Chat** displays internal specialist delegations and reports. In **Project Rooms** (no task attached), `@mentions` ignore code blocks, inline backticks, and email addresses.
 
 ## Starter Team Profiles
@@ -133,11 +144,21 @@ owlery remember fragile-area "Parser assumes UTF-8 input"
 owlery remember conventions "Run npm test before committing" --shared
 owlery remember oauth-findings "Safari cookie SameSite mismatch" --task-memory
 
-# Request user approval in Needs You
+# Query project/agent memory on demand
+owlery memory list [--shared|--mine|--all]
+owlery memory get "conventions" --shared
+owlery memory search "sqlite" --all
+
+# Publish a task-scoped artifact to the Task Room's Artifacts tab
+owlery artifact create "Architecture Overview" --file ./overview.html --description "High-level component diagram"
+owlery artifact create "Inline Summary" --html "<h1>Summary</h1><p>Done.</p>"
+
+# Request user approval in Needs You (supports inline brief or --brief-file <path>)
 owlery ask "Approve caching spec" "Brief summary and trade-offs..." \
   --next architect \
   --next-prompt "Start writing the OpenSpec based on the approved research brief." \
   --event spec
+owlery ask "Approve migration plan" --brief-file ./plan.md
 
 # Inspect attached workflow state (read-only; transitions are controlled by the Task Orchestrator)
 owlery workflow status
@@ -166,3 +187,4 @@ owlery workflow status
 | `OWLERY_PROFILE_PATH` | `~/.owlery/profile.json` | Path to the private (`0600`) user profile and relay credential file |
 | `OWLERY_RELAY_URL` | *(unset)* | Optional env-locked relay server URL override |
 | `OWLERY_RELAY_TOKEN` | *(unset)* | Optional env-locked relay bearer token override |
+| `OWLERY_CLI_TIMEOUT_MS` | `30000` | HTTP request timeout (ms) for `owlery` CLI helper calls |

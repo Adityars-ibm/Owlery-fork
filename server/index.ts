@@ -45,6 +45,10 @@ import {
 import { createProfileStore } from './profile.ts'
 
 const MAX_BODY_BYTES = 1024 * 1024
+const MAX_ARTIFACT_BYTES = 5 * 1024 * 1024
+const MAX_ARTIFACT_BODY_BYTES = 8 * 1024 * 1024
+const ARTIFACT_SANDBOX_CSP =
+  "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;"
 const SSE_HEARTBEAT_MS = 20_000
 const ACTIVE_WORKFLOW_STATUSES = new Set([
   'idle',
@@ -164,13 +168,74 @@ function sendError(res: ServerResponse, statusCode: number, message: string): vo
   sendJson(res, statusCode, { error: message })
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function resolveArtifactContentType(rawMediaType: string): string {
+  const baseType = rawMediaType.split(';')[0].trim().toLowerCase() || 'application/octet-stream'
+  if (
+    baseType.startsWith('text/') ||
+    baseType === 'image/svg+xml' ||
+    baseType === 'application/json' ||
+    baseType === 'application/javascript'
+  ) {
+    return `${baseType}; charset=utf-8`
+  }
+  return baseType
+}
+
+function extensionForMediaType(mediaType: string): string {
+  const baseType = mediaType.split(';')[0].trim().toLowerCase()
+  switch (baseType) {
+    case 'text/html':
+      return '.html'
+    case 'image/svg+xml':
+      return '.svg'
+    case 'text/markdown':
+      return '.md'
+    case 'image/png':
+      return '.png'
+    case 'image/jpeg':
+      return '.jpg'
+    case 'image/webp':
+      return '.webp'
+    case 'application/pdf':
+      return '.pdf'
+    case 'application/json':
+      return '.json'
+    case 'text/plain':
+      return '.txt'
+    default:
+      return ''
+  }
+}
+
+function buildArtifactDownloadFilename(
+  title: string,
+  artifactId: string | null,
+  id: string,
+  mediaType: string,
+): string {
+  const rawBase = (title || artifactId || id || 'artifact').trim()
+  const sanitized = rawBase
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100)
+  const base = sanitized || id || 'artifact'
+  const ext = extensionForMediaType(mediaType)
+  if (ext && !base.toLowerCase().endsWith(ext)) {
+    return `${base}${ext}`
+  }
+  return base
+}
+
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
     req.on('data', (chunk: Buffer) => {
       total += chunk.length
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         const err = new Error('Request body too large') as HttpError
         err.statusCode = 413
         reject(err)
@@ -1097,7 +1162,7 @@ export function createApp(options: CreateAppOptions = {}) {
       })!
 
       const summary = typeof body.summary === 'string' ? body.summary.trim() : ''
-      if (body.saveToMemory !== false && summary) {
+      if (body.saveToMemory === true && summary) {
         const memKey = `task:${slugifyTaskTitle(existing.title)}`
         const memory = db.upsertMemory(existing.project_id, null, memKey, summary)
         emit({ type: 'memory.created', projectId: existing.project_id, payload: memory })
@@ -1212,6 +1277,150 @@ export function createApp(options: CreateAppOptions = {}) {
       })
       sendJson(res, 200, { ok: true, task_id: task.id, key })
       return
+    }
+
+    // Task Artifacts
+    params = matchPath(pathname, '/api/tasks/:taskId/artifacts')
+    if (params) {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, db.listTaskArtifacts(task.id))
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, MAX_ARTIFACT_BODY_BYTES)
+        if (typeof body.title !== 'string' || !body.title.trim()) {
+          sendError(res, 400, 'title is required')
+          return
+        }
+        if (typeof body.content !== 'string') {
+          sendError(res, 400, 'content must be a string')
+          return
+        }
+        const isBase64 = Boolean(body.is_base64)
+        const rawBytes = Buffer.byteLength(body.content, 'utf8')
+        const decodedBytes = isBase64
+          ? Buffer.from(body.content, 'base64').byteLength
+          : rawBytes
+        if (
+          decodedBytes > MAX_ARTIFACT_BYTES ||
+          rawBytes > Math.ceil((MAX_ARTIFACT_BYTES * 4) / 3) + 64
+        ) {
+          sendError(res, 413, 'Artifact content exceeds 5 MB limit')
+          return
+        }
+        const mediaType =
+          typeof body.media_type === 'string' && body.media_type.trim()
+            ? body.media_type.trim()
+            : 'text/html'
+        const description = typeof body.description === 'string' ? body.description : ''
+        const artifactId =
+          typeof body.artifact_id === 'string' && body.artifact_id.trim()
+            ? body.artifact_id.trim()
+            : null
+        const agentName =
+          typeof body.agent_name === 'string' && body.agent_name.trim()
+            ? body.agent_name.trim()
+            : null
+        const runId =
+          typeof body.run_id === 'string' && body.run_id.trim()
+            ? body.run_id.trim()
+            : null
+        const summary = db.createTaskArtifact({
+          project_id: task.project_id,
+          task_id: task.id,
+          artifact_id: artifactId,
+          title: body.title.trim(),
+          description,
+          media_type: mediaType,
+          content: body.content,
+          is_base64: isBase64,
+          size_bytes: decodedBytes,
+          agent_name: agentName,
+          run_id: runId,
+        })
+        emit({
+          type: 'task_artifact_created',
+          projectId: task.project_id,
+          taskId: task.id,
+          artifact: summary,
+        })
+        sendJson(res, 201, summary)
+        return
+      }
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/artifacts/:id/view')
+    if (params && method === 'GET') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const artifact = db.getTaskArtifact(task.id, params.id)
+      if (!artifact) {
+        sendError(res, 404, 'Artifact not found')
+        return
+      }
+      const buf = artifact.is_base64
+        ? Buffer.from(artifact.content, 'base64')
+        : Buffer.from(artifact.content, 'utf8')
+      const baseType = artifact.media_type.split(';')[0].trim().toLowerCase()
+      res.statusCode = 200
+      res.setHeader('Content-Type', resolveArtifactContentType(artifact.media_type))
+      res.setHeader('Content-Length', buf.byteLength)
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      if (baseType === 'text/html' || baseType === 'image/svg+xml') {
+        res.setHeader('Content-Security-Policy', ARTIFACT_SANDBOX_CSP)
+      }
+      if (parsedUrl.searchParams.get('download') === '1') {
+        const filename = buildArtifactDownloadFilename(
+          artifact.title,
+          artifact.artifact_id,
+          artifact.id,
+          artifact.media_type,
+        )
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
+      }
+      res.end(buf)
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/artifacts/:id')
+    if (params) {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      if (method === 'GET') {
+        const artifact = db.getTaskArtifact(task.id, params.id)
+        if (!artifact) {
+          sendError(res, 404, 'Artifact not found')
+          return
+        }
+        sendJson(res, 200, artifact)
+        return
+      }
+      if (method === 'DELETE') {
+        const deleted = db.deleteTaskArtifact(task.id, params.id)
+        if (!deleted) {
+          sendError(res, 404, 'Artifact not found')
+          return
+        }
+        emit({
+          type: 'task_artifact_deleted',
+          projectId: task.project_id,
+          taskId: task.id,
+          artifactId: params.id,
+        })
+        sendJson(res, 200, { deleted: true })
+        return
+      }
     }
 
     // Workflows (project templates)
@@ -1537,7 +1746,9 @@ export function createApp(options: CreateAppOptions = {}) {
           return
         }
         const existingWf = db.getTaskWorkflow(task.id)
-        if (existingWf && ACTIVE_WORKFLOW_STATUSES.has(existingWf.status)) {
+        const hasActiveWf = Boolean(existingWf && ACTIVE_WORKFLOW_STATUSES.has(existingWf.status))
+        const shouldQueue = body.queue === true && hasActiveWf
+        if (hasActiveWf && !shouldQueue) {
           sendError(res, 409, 'Task already has an active workflow attached')
           return
         }
@@ -1595,10 +1806,22 @@ export function createApp(options: CreateAppOptions = {}) {
           workflow_id: workflowId,
           name,
           final_orchestrator_review: finalOrchestratorReview,
+          ...(shouldQueue ? { status: 'queued' as const } : {}),
           max_loops: maxLoops,
           max_cost_usd: maxCostUsd,
           steps: stepDefs,
         })
+
+        if (shouldQueue) {
+          emit({
+            type: 'task_workflow.updated',
+            projectId: task.project_id,
+            payload: { task_id: task.id, workflow: existingWf },
+          })
+          sendJson(res, 201, taskWorkflow)
+          return
+        }
+
         emit({ type: 'task_workflow.updated', projectId: task.project_id, payload: taskWorkflow })
 
         if (body.auto_start === true) {
@@ -1702,6 +1925,43 @@ export function createApp(options: CreateAppOptions = {}) {
       const body = await readJsonBody(req)
       const summary = typeof body.summary === 'string' ? body.summary : undefined
       sendJson(res, 200, bus.completeTaskWorkflow(params.taskId, summary))
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflows/:workflowId')
+    if (params && method === 'DELETE') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      const wf = db.getTaskWorkflowById(params.workflowId)
+      if (!wf || wf.task_id !== task.id) {
+        sendError(res, 404, 'Workflow not found for this task')
+        return
+      }
+      if (wf.status !== 'queued') {
+        sendError(res, 409, 'Only queued workflows can be removed from the queue')
+        return
+      }
+      db.deleteTaskWorkflowById(wf.id)
+      emit({
+        type: 'task_workflow.updated',
+        projectId: task.project_id,
+        payload: { task_id: task.id, workflow: db.getTaskWorkflow(task.id) },
+      })
+      sendJson(res, 200, { ok: true })
+      return
+    }
+
+    params = matchPath(pathname, '/api/tasks/:taskId/workflows/:workflowId/start')
+    if (params && method === 'POST') {
+      const task = db.getTask(params.taskId)
+      if (!task) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      sendJson(res, 200, bus.startQueuedTaskWorkflow(task.id, params.workflowId))
       return
     }
 
@@ -1933,7 +2193,34 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       if (method === 'GET') {
-        sendJson(res, 200, db.listMemories(project.id))
+        const rawScope = parsedUrl.searchParams.get('scope')
+        const scope = rawScope ? rawScope.trim().toLowerCase() : 'all'
+        if (scope !== 'all' && scope !== 'shared' && scope !== 'agent') {
+          sendError(res, 400, 'Invalid scope (expected "all", "shared", or "agent")')
+          return
+        }
+        const agentIdFilter = (parsedUrl.searchParams.get('agent_id') ?? '').trim()
+        const keyFilter = parsedUrl.searchParams.get('key')
+        const qFilter = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase()
+        let memories = db.listMemories(project.id)
+        if (scope === 'shared') {
+          memories = memories.filter((m) => m.agent_id === null)
+        } else if (scope === 'agent') {
+          memories = memories.filter((m) => m.agent_id !== null)
+        }
+        if (agentIdFilter) {
+          memories = memories.filter((m) => m.agent_id === agentIdFilter)
+        }
+        if (keyFilter !== null) {
+          memories = memories.filter((m) => m.key === keyFilter)
+        }
+        if (qFilter) {
+          memories = memories.filter(
+            (m) =>
+              m.key.toLowerCase().includes(qFilter) || m.content.toLowerCase().includes(qFilter),
+          )
+        }
+        sendJson(res, 200, memories)
         return
       }
       if (method === 'POST') {
@@ -2128,7 +2415,7 @@ export function createApp(options: CreateAppOptions = {}) {
               sendError(
                 res,
                 400,
-                `Approving a budget guardrail requires unlimited: true or new_max_cost_usd greater than current spend ($${currentSpend.toFixed(2)})`,
+                `Approving a budget guardrail requires unlimited: true or new_max_cost_usd greater than current spend (${currentSpend.toFixed(2)} Bobcoins)`,
               )
               return
             }
@@ -2223,7 +2510,7 @@ export function createApp(options: CreateAppOptions = {}) {
             existing.kind === 'guardrail_budget'
               ? body.unlimited === true
                 ? ' (switched to unlimited budget)'
-                : ` (raised ceiling to $${Number(body.new_max_cost_usd).toFixed(2)})`
+                : ` (raised ceiling to ${Number(body.new_max_cost_usd).toFixed(2)} Bobcoins)`
               : ' (wake counter reset to 0)'
           message = db.createMessage({
             project_id: existing.project_id,

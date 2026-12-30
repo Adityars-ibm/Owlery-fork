@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import path from 'node:path'
 import process from 'node:process'
 
 function fail(message) {
@@ -20,7 +21,13 @@ function parseArgs(argv) {
       arg === '--task' ||
       arg === '--next' ||
       arg === '--next-prompt' ||
-      arg === '--brief-file'
+      arg === '--brief-file' ||
+      arg === '--file' ||
+      arg === '--description' ||
+      arg === '--media-type' ||
+      arg === '--id' ||
+      arg === '--content' ||
+      arg === '--html'
     ) {
       const next = argv[i + 1]
       if (next === undefined) {
@@ -33,11 +40,17 @@ function parseArgs(argv) {
             ? 'nextPrompt'
             : arg === '--brief-file'
               ? 'briefFile'
-              : arg.slice(2)
+              : arg === '--media-type'
+                ? 'mediaType'
+                : arg.slice(2)
       flags[key] = next
       i += 1
     } else if (arg === '--shared') {
       flags.shared = true
+    } else if (arg === '--mine') {
+      flags.mine = true
+    } else if (arg === '--all') {
+      flags.all = true
     } else if (arg === '--task-memory') {
       flags.taskMemory = true
     } else if (arg.startsWith('--event=')) {
@@ -56,6 +69,18 @@ function parseArgs(argv) {
       flags.nextPrompt = arg.slice('--next-prompt='.length)
     } else if (arg.startsWith('--brief-file=')) {
       flags.briefFile = arg.slice('--brief-file='.length)
+    } else if (arg.startsWith('--file=')) {
+      flags.file = arg.slice('--file='.length)
+    } else if (arg.startsWith('--description=')) {
+      flags.description = arg.slice('--description='.length)
+    } else if (arg.startsWith('--media-type=')) {
+      flags.mediaType = arg.slice('--media-type='.length)
+    } else if (arg.startsWith('--id=')) {
+      flags.id = arg.slice('--id='.length)
+    } else if (arg.startsWith('--content=')) {
+      flags.content = arg.slice('--content='.length)
+    } else if (arg.startsWith('--html=')) {
+      flags.html = arg.slice('--html='.length)
     } else {
       positionals.push(arg)
     }
@@ -103,8 +128,73 @@ function getJson(url) {
   return requestJson(url, 'GET')
 }
 
+const ARTIFACT_EXT_MEDIA_TYPES = {
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.svg': 'image/svg+xml',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+}
+
+const BINARY_ARTIFACT_MEDIA_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/pdf',
+])
+
+function inferArtifactMediaType(filePath) {
+  const ext = path.extname(String(filePath)).toLowerCase()
+  return ARTIFACT_EXT_MEDIA_TYPES[ext] || 'text/plain'
+}
+
 function postJson(url, payload) {
   return requestJson(url, 'POST', payload)
+}
+
+function formatMemoryPreview(content, maxChars = 120) {
+  const singleLine = String(content ?? '').replace(/\s+/g, ' ').trim()
+  if (singleLine.length <= maxChars) return singleLine
+  return `${singleLine.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+function summarizeMemory(m) {
+  return {
+    key: m.key,
+    scope: m.agent_id === null ? 'shared' : 'agent',
+    updated_at: m.updated_at,
+    preview: formatMemoryPreview(m.content, 120),
+  }
+}
+
+function buildMemoryQueryParams(flags, agentId, extra = {}) {
+  const flagCount = (flags.shared ? 1 : 0) + (flags.mine ? 1 : 0) + (flags.all ? 1 : 0)
+  if (flagCount > 1) {
+    fail('Specify at most one of --shared, --mine, or --all')
+  }
+  const params = new URLSearchParams()
+  if (flags.shared) {
+    params.set('scope', 'shared')
+  } else if (flags.mine) {
+    if (!agentId) {
+      fail('Missing OWLERY_AGENT_ID environment variable (required for --mine)')
+    }
+    params.set('scope', 'agent')
+    params.set('agent_id', agentId)
+  } else if (flags.all) {
+    params.set('scope', 'all')
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined && v !== null) {
+      params.set(k, String(v))
+    }
+  }
+  return params
 }
 
 async function main() {
@@ -196,6 +286,51 @@ async function main() {
     return
   }
 
+  if (command === 'memory') {
+    const [sub, ...args] = positionals
+    const baseUrl = `${apiUrl}/api/projects/${encodeURIComponent(projectId)}/memories`
+
+    if (sub === 'list') {
+      const params = buildMemoryQueryParams(flags, agentId)
+      const qs = params.toString()
+      const entries = await getJson(qs ? `${baseUrl}?${qs}` : baseUrl)
+      console.log(JSON.stringify(Array.isArray(entries) ? entries.map(summarizeMemory) : []))
+      return
+    }
+
+    if (sub === 'get') {
+      const key = args.join(' ').trim()
+      if (!key) {
+        fail('Usage: owlery memory get "<key>" [--shared|--mine|--all]')
+      }
+      const params = buildMemoryQueryParams(flags, agentId, { key })
+      const entries = await getJson(`${baseUrl}?${params.toString()}`)
+      const match = Array.isArray(entries)
+        ? (agentId ? entries.find((m) => m.agent_id === agentId) : undefined) ||
+          entries.find((m) => m.agent_id === null) ||
+          (flags.all ? entries[0] : undefined)
+        : undefined
+      if (!match) {
+        fail(`Memory not found for key "${key}"`)
+      }
+      console.log(JSON.stringify(match))
+      return
+    }
+
+    if (sub === 'search') {
+      const query = args.join(' ').trim()
+      if (!query) {
+        fail('Usage: owlery memory search "<query>" [--shared|--mine|--all]')
+      }
+      const params = buildMemoryQueryParams(flags, agentId, { q: query })
+      const entries = await getJson(`${baseUrl}?${params.toString()}`)
+      console.log(JSON.stringify(Array.isArray(entries) ? entries.map(summarizeMemory) : []))
+      return
+    }
+
+    fail('Usage: owlery memory <list|get "<key>"|search "<query>"> [--shared|--mine|--all]')
+  }
+
   if (command === 'ask') {
     const [title, ...briefParts] = positionals
     let brief = ''
@@ -257,7 +392,79 @@ async function main() {
     fail('Usage: owlery workflow status [--task <id>] (workflow transitions are controlled by the Task Orchestrator)')
   }
 
-  fail('Usage: owlery <post|remember|ask|workflow> ...')
+  if (command === 'artifact') {
+    const [sub, ...titleParts] = positionals
+    if (sub !== 'create') {
+      fail('Usage: owlery artifact create "<title>" (--file <path> | --content "<str>" | --html "<str>") [--description "<summary>"] [--media-type <type>] [--id <slug>] [--task <id>]')
+    }
+    const title = titleParts.join(' ').trim()
+    if (!title) {
+      fail('Usage: owlery artifact create "<title>" (--file <path> | --content "<str>" | --html "<str>") [--description "<summary>"] [--media-type <type>] [--id <slug>] [--task <id>]')
+    }
+    const taskId =
+      flags.task !== undefined
+        ? String(flags.task).trim() || null
+        : (process.env.OWLERY_TASK_ID || '').trim() || null
+    if (!taskId) {
+      fail('Missing OWLERY_TASK_ID environment variable (or pass --task <id>)')
+    }
+
+    const sourceCount =
+      (flags.file !== undefined ? 1 : 0) +
+      (flags.content !== undefined ? 1 : 0) +
+      (flags.html !== undefined ? 1 : 0)
+    if (sourceCount === 0) {
+      fail('Specify one of --file <path>, --content "<str>", or --html "<str>"')
+    }
+    if (sourceCount > 1) {
+      fail('Specify only one of --file, --content, or --html')
+    }
+
+    let mediaType = flags.mediaType ? String(flags.mediaType).trim() : ''
+    let content = ''
+    let isBase64 = false
+
+    if (flags.file !== undefined) {
+      const filePath = String(flags.file)
+      const inferredType = inferArtifactMediaType(filePath)
+      if (!mediaType) {
+        mediaType = inferredType
+      }
+      const normalizedType = mediaType.split(';')[0].trim().toLowerCase()
+      isBase64 =
+        BINARY_ARTIFACT_MEDIA_TYPES.has(normalizedType) ||
+        BINARY_ARTIFACT_MEDIA_TYPES.has(inferredType)
+      try {
+        content = isBase64
+          ? fs.readFileSync(filePath).toString('base64')
+          : fs.readFileSync(filePath, 'utf8')
+      } catch (err) {
+        fail(`Failed to read --file "${filePath}": ${err instanceof Error ? err.message : String(err)}`)
+      }
+    } else if (flags.html !== undefined) {
+      content = String(flags.html)
+      if (!mediaType) mediaType = 'text/html'
+    } else {
+      content = String(flags.content)
+      if (!mediaType) mediaType = 'text/html'
+    }
+
+    const runId = (process.env.OWLERY_RUN_ID || '').trim() || null
+    const result = await postJson(`${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/artifacts`, {
+      title,
+      description: flags.description !== undefined ? String(flags.description) : '',
+      artifact_id: flags.id !== undefined ? String(flags.id).trim() || null : null,
+      media_type: mediaType,
+      content,
+      is_base64: isBase64,
+      agent_name: agentName || null,
+      run_id: runId,
+    })
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  fail('Usage: owlery <post|remember|memory|ask|workflow|artifact> ...')
 }
 
 main().catch((err) => {
