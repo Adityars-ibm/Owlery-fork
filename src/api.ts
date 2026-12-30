@@ -256,6 +256,7 @@ export interface Message {
   event_type: string | null;
   mentions: string[];
   hop_count: number;
+  run_id?: string | null;
   created_at: string;
 }
 
@@ -366,6 +367,8 @@ export interface PrStatusSnapshot {
 export interface Health {
   ok: boolean;
   bobAvailable: boolean;
+  platform?: string;
+  native_folder_picker?: boolean;
 }
 
 export interface BrowseFolderEntry {
@@ -897,8 +900,13 @@ export function deleteMemory(memId: string): Promise<void> {
   });
 }
 
-export function listRuns(projectId: string): Promise<Run[]> {
-  return apiFetch<Run[]>(`/api/projects/${encodeURIComponent(projectId)}/runs`);
+export function listRuns(projectId: string, opts?: { summary?: boolean }): Promise<Run[]> {
+  const qs = opts?.summary ? '?summary=1' : '';
+  return apiFetch<Run[]>(`/api/projects/${encodeURIComponent(projectId)}/runs${qs}`);
+}
+
+export function getRun(runId: string): Promise<Run> {
+  return apiFetch<Run>(`/api/runs/${encodeURIComponent(runId)}`);
 }
 
 export function cancelRun(runId: string): Promise<Run> {

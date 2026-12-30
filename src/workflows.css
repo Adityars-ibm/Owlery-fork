@@ -253,9 +253,10 @@
   background: var(--warning-soft);
 }
 
-.wf-gate-badge.gate-lead {
+.wf-gate-badge.gate-orchestrator {
   color: var(--info);
   background: var(--info-soft);
+  border-color: var(--info-border);
 }
 
 .wf-card-actions {
@@ -524,7 +525,7 @@
 }
 
 .wf-step-chip.status-waiting_approval,
-.wf-step-chip.status-waiting_lead {
+.wf-step-chip.status-waiting_orchestrator {
   border-color: var(--warning-border);
   background: var(--warning-soft);
   color: var(--warning);
@@ -570,7 +571,7 @@
   background: var(--warning-soft);
 }
 
-.wf-step-chip-gate.gate-lead {
+.wf-step-chip-gate.gate-orchestrator {
   color: var(--info);
   background: var(--info-soft);
 }
@@ -659,7 +660,7 @@
 }
 
 .wf-detail-step.status-waiting_approval,
-.wf-detail-step.status-waiting_lead {
+.wf-detail-step.status-waiting_orchestrator {
   border-color: var(--warning-border);
 }
 

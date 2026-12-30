@@ -1,10 +1,14 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import type { Agent, Memory, Message, OrchestratorNotice, Project, Task, TaskMemory } from './db.ts'
+
+const execFileAsync = promisify(execFile)
 
 const MAX_BUFFER_BYTES = 5 * 1024 * 1024
 const MAX_LINE_BUFFER_BYTES = 256 * 1024
@@ -140,7 +144,7 @@ export interface RunAgentInput {
   apiUrl: string
   workflowContext?: WorkflowContext | null
   onActivity?: (activity: string) => void
-  onDelta?: (text: string) => void
+  onDelta?: (text: string, delta: string, reset?: boolean) => void
 }
 
 export interface RunOrchestratorInput {
@@ -150,6 +154,7 @@ export interface RunOrchestratorInput {
   prompt: string
   fallbackPrompt?: string | null
   resumeSessionId?: string | null
+  resumeCumulativeCostUsd?: number
   maxCostUsd?: number | null
   onActivity?: (activity: string) => void
 }
@@ -175,6 +180,7 @@ export interface BobRunnerOptions {
   bobBin?: string
   runTimeoutMs?: number
   idleTimeoutMs?: number
+  deltaThrottleMs?: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -188,6 +194,9 @@ function readNonNegativeNumber(value: unknown): number | null {
   return value
 }
 
+const BOB_AVAILABILITY_TTL_MS = 30_000
+const bobAvailabilityCache = new Map<string, { value: boolean; expiresAt: number }>()
+
 export function checkBobAvailable(bobBin?: string): boolean {
   const bin = bobBin || process.env.OWLERY_BOB_BIN || 'bob'
   const res = spawnSync(bin, ['--version'], {
@@ -195,6 +204,24 @@ export function checkBobAvailable(bobBin?: string): boolean {
     timeout: 3000,
   })
   return !res.error && res.status === 0
+}
+
+export async function checkBobAvailableAsync(bobBin?: string): Promise<boolean> {
+  const bin = bobBin || process.env.OWLERY_BOB_BIN || 'bob'
+  const now = Date.now()
+  const cached = bobAvailabilityCache.get(bin)
+  if (cached && cached.expiresAt > now) {
+    return cached.value
+  }
+  let available = false
+  try {
+    await execFileAsync(bin, ['--version'], { timeout: 3000 })
+    available = true
+  } catch {
+    available = false
+  }
+  bobAvailabilityCache.set(bin, { value: available, expiresAt: now + BOB_AVAILABILITY_TTL_MS })
+  return available
 }
 
 export function formatToolActivity(toolName: string, parameters?: unknown): string {
@@ -495,7 +522,18 @@ function formatPendingNotices(notices: OrchestratorNotice[]): string {
       const body = isUntrusted
         ? `<untrusted_data kind="${n.kind}">\n${truncateText(summary, 3000)}\n</untrusted_data>`
         : truncateText(summary, 2000)
-      return `${idx + 1}. [${n.created_at}] ${n.kind}: ${body}`
+      const lines = [`${idx + 1}. [${n.created_at}] ${n.kind}: ${body}`]
+      const deferred = n.payload.deferred_delegations
+      if (n.kind === 'approval_decided' && Array.isArray(deferred) && deferred.length > 0) {
+        lines.push(`   Deferred delegations previously blocked by budget guardrail (re-issue if still appropriate):`)
+        for (const item of deferred) {
+          if (isRecord(item) && typeof item.agent === 'string') {
+            const promptText = typeof item.prompt === 'string' ? truncateText(item.prompt, 500) : ''
+            lines.push(`   - @${item.agent}: ${promptText}`)
+          }
+        }
+      }
+      return lines.join('\n')
     })
     .join('\n')
 }
@@ -969,8 +1007,19 @@ function shellQuote(value: string): string {
 }
 
 function ensureShimDir(): string {
-  const shimDir = path.join(os.tmpdir(), 'owlery-shim')
-  fs.mkdirSync(shimDir, { recursive: true })
+  let shimDir = path.join(os.homedir(), '.owlery', 'bin')
+  try {
+    fs.mkdirSync(shimDir, { recursive: true, mode: 0o700 })
+  } catch {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : process.pid
+    shimDir = path.join(os.tmpdir(), `owlery-shim-${uid}`)
+    fs.mkdirSync(shimDir, { recursive: true, mode: 0o700 })
+  }
+  try {
+    fs.chmodSync(shimDir, 0o700)
+  } catch {
+    // Ignore chmod failures on filesystems that don't support POSIX modes.
+  }
   const shimPath = path.join(shimDir, 'owlery')
   const script = `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(OWLERY_CLI_PATH)} "$@"\n`
   try {
@@ -985,9 +1034,9 @@ function ensureShimDir(): string {
     `.owlery.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`,
   )
   try {
-    fs.writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o755 })
+    fs.writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o700 })
     try {
-      fs.chmodSync(tmpPath, 0o755)
+      fs.chmodSync(tmpPath, 0o700)
     } catch {
       // Ignore chmod failures on filesystems that don't support POSIX modes.
     }
@@ -1077,6 +1126,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     'OWLERY_RUN_IDLE_TIMEOUT_MS',
     DEFAULT_IDLE_TIMEOUT_MS,
   )
+  const deltaThrottleMs =
+    options.deltaThrottleMs !== undefined && Number.isFinite(options.deltaThrottleMs) && options.deltaThrottleMs >= 0
+      ? options.deltaThrottleMs
+      : 50
   const active = new Map<string, ActiveProcess>()
   const cancelledRunIds = new Set<string>()
 
@@ -1138,7 +1191,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     resumeCumulativeCostUsd: number
     forbidToolUse?: boolean
     onActivity?: (activity: string) => void
-    onDelta?: (text: string) => void
+    onDelta?: (text: string, delta: string, reset?: boolean) => void
   }): Promise<RunAgentResult> {
     if (cancelledRunIds.has(opts.runId)) {
       return Promise.resolve({
@@ -1152,12 +1205,17 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     }
 
     return new Promise<RunAgentResult>((resolve) => {
+      const stdoutDecoder = new StringDecoder('utf8')
+      const stderrDecoder = new StringDecoder('utf8')
       let stdout = ''
       let stderr = ''
       let lineBuffer = ''
       let lastActivity = ''
       let writingNotified = false
       let streamText = ''
+      let pendingDelta = ''
+      let streamResetPending = false
+      let deltaTimer: NodeJS.Timeout | null = null
       let settled = false
       let finalized = false
       let runTimer: NodeJS.Timeout | null = null
@@ -1178,12 +1236,32 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         }
       }
 
-      const emitDelta = (text: string) => {
-        if (!opts.onDelta) return
+      const flushDelta = () => {
+        if (deltaTimer) {
+          clearTimeout(deltaTimer)
+          deltaTimer = null
+        }
+        if (!opts.onDelta || !pendingDelta) return
+        const chunk = pendingDelta
+        const shouldReset = streamResetPending
+        pendingDelta = ''
+        streamResetPending = false
         try {
-          opts.onDelta(text)
+          opts.onDelta(streamText, chunk, shouldReset)
         } catch {
           // Ignore delta listener errors so runs keep executing cleanly.
+        }
+      }
+
+      const queueDelta = (delta: string) => {
+        if (!opts.onDelta || !delta) return
+        pendingDelta += delta
+        if (deltaThrottleMs === 0) {
+          flushDelta()
+          return
+        }
+        if (!deltaTimer) {
+          deltaTimer = setTimeout(flushDelta, deltaThrottleMs)
         }
       }
 
@@ -1192,6 +1270,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       const finish = (result: RunAgentResult) => {
         if (settled) return
         settled = true
+        if (deltaTimer) {
+          clearTimeout(deltaTimer)
+          deltaTimer = null
+        }
         if (runTimer) {
           clearTimeout(runTimer)
           runTimer = null
@@ -1299,13 +1381,17 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
               killForToolViolation(typeof parsed.tool_name === 'string' ? parsed.tool_name : 'tool')
               return
             }
+            flushDelta()
             streamText = ''
+            streamResetPending = true
             if (typeof parsed.tool_name === 'string') {
               writingNotified = false
               emitActivity(formatToolActivity(parsed.tool_name, parsed.parameters))
             }
           } else if (parsed.type === 'tool_result') {
+            flushDelta()
             streamText = ''
+            streamResetPending = true
           } else if (parsed.type === 'message' && parsed.role === 'assistant') {
             if (!writingNotified) {
               writingNotified = true
@@ -1313,7 +1399,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
             }
             if (typeof parsed.content === 'string') {
               streamText += parsed.content
-              emitDelta(streamText)
+              queueDelta(parsed.content)
             }
           }
         } catch {
@@ -1321,9 +1407,8 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         }
       }
 
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        resetIdleTimer()
-        const text = chunk.toString()
+      const consumeStdoutText = (text: string) => {
+        if (!text) return
         stdout = appendCapped(stdout, text, true)
         if (opts.onActivity || opts.onDelta || opts.forbidToolUse) {
           lineBuffer += text
@@ -1336,10 +1421,19 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
             processStreamLine(line)
           }
         }
+      }
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        resetIdleTimer()
+        const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk)
+        consumeStdoutText(text)
       })
       child.stderr?.on('data', (chunk: Buffer | string) => {
         resetIdleTimer()
-        stderr = appendCapped(stderr, chunk, false)
+        const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk)
+        if (text) {
+          stderr = appendCapped(stderr, text, false)
+        }
       })
 
       child.once('error', (err) => {
@@ -1371,10 +1465,19 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
           clearTimeout(drainTimer)
           drainTimer = null
         }
+        const trailingStdout = stdoutDecoder.end()
+        if (trailingStdout) {
+          consumeStdoutText(trailingStdout)
+        }
+        const trailingStderr = stderrDecoder.end()
+        if (trailingStderr) {
+          stderr = appendCapped(stderr, trailingStderr, false)
+        }
         if (lineBuffer.trim()) {
           processStreamLine(lineBuffer)
           lineBuffer = ''
         }
+        flushDelta()
         const parsed = parseBobResult(stdout)
         const rawSessionCost = parsed?.costUsd ?? (opts.resumeSessionId ? opts.resumeCumulativeCostUsd : 0)
         const sameSession =
@@ -1583,9 +1686,11 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
   async function runOrchestrator(input: RunOrchestratorInput): Promise<RunAgentResult> {
     const workspacePath = input.task.worktree_path || input.project.path
     const resumeSessionId = input.resumeSessionId?.trim() || null
+    const baseCap = input.maxCostUsd
+    const resumeOffset = resumeSessionId ? (input.resumeCumulativeCostUsd ?? 0) : 0
     const maxCost =
-      input.maxCostUsd !== null && input.maxCostUsd !== undefined && input.maxCostUsd > 0
-        ? input.maxCostUsd
+      baseCap !== null && baseCap !== undefined && baseCap > 0
+        ? resumeOffset + baseCap
         : null
     const args = buildArgs({
       workspacePath,
@@ -1605,7 +1710,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       env: process.env,
       prompt: input.prompt,
       resumeSessionId,
-      resumeCumulativeCostUsd: 0,
+      resumeCumulativeCostUsd: resumeOffset,
       forbidToolUse: true,
       onActivity: input.onActivity,
     })
@@ -1620,6 +1725,10 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         // Ignore.
       }
       const retryPrompt = input.fallbackPrompt || input.prompt
+      const freshMaxCost =
+        baseCap !== null && baseCap !== undefined && baseCap > 0
+          ? baseCap
+          : null
       const retryArgs = buildArgs({
         workspacePath,
         resumeSessionId: null,
@@ -1627,7 +1736,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
         disableMcp: true,
         disableSubagents: true,
         maxTurns: 1,
-        maxCost,
+        maxCost: freshMaxCost,
         prompt: retryPrompt,
       })
       const retryResult = await runProcess({
@@ -1644,6 +1753,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       return {
         ...retryResult,
         costUsd: firstResult.costUsd + retryResult.costUsd,
+        sessionCostUsd: retryResult.sessionCostUsd,
         usedFreshFallback: true,
       }
     }
@@ -1663,6 +1773,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
       OWLERY_API_URL: input.apiUrl,
       OWLERY_PROJECT_ID: input.project.id,
       OWLERY_TASK_ID: input.task?.id || '',
+      OWLERY_RUN_ID: input.runId,
       OWLERY_AGENT_ID: input.agent.id,
       OWLERY_AGENT_NAME: input.agent.name,
       OWLERY_HOP_COUNT: String(input.hopCount),

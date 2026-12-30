@@ -47,6 +47,7 @@ import {
 } from './api';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import { findMissingWorkflowAgents } from './workflowTemplates';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface WorkflowStepperProps {
   task: Task;
@@ -305,16 +306,14 @@ export function WorkflowStepper({
     }
   };
 
-  const handleDetach = async () => {
-    if (!workflow) return;
-    const confirmed = window.confirm(
-      `Detach workflow "${workflow.name}" from this task?`
-    );
-    if (!confirmed) return;
+  const [confirmDetachOpen, setConfirmDetachOpen] = useState(false);
 
+  const handleConfirmDetach = async () => {
+    if (!workflow) return;
     setBusyAction('detach');
     try {
       await detachTaskWorkflow(task.id);
+      setConfirmDetachOpen(false);
       setDetailsOpen(false);
       onWorkflowUpdated(null);
     } catch (err) {
@@ -784,7 +783,7 @@ export function WorkflowStepper({
                       type="button"
                       className="btn btn-sm btn-ghost wf-detach-btn"
                       disabled={busyAction !== null}
-                      onClick={() => void handleDetach()}
+                      onClick={() => setConfirmDetachOpen(true)}
                       title="Detach workflow from task"
                     >
                       {busyAction === 'detach' ? (
@@ -1157,6 +1156,23 @@ export function WorkflowStepper({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmDetachOpen && workflow !== null}
+        title={workflow ? `Detach "${workflow.name}"?` : 'Detach workflow?'}
+        description={
+          workflow
+            ? `Detach workflow "${workflow.name}" from this task?`
+            : ''
+        }
+        confirmLabel="Detach"
+        variant="danger"
+        busy={busyAction === 'detach'}
+        onConfirm={() => void handleConfirmDetach()}
+        onCancel={() => {
+          if (busyAction !== 'detach') setConfirmDetachOpen(false);
+        }}
+      />
     </div>
   );
 }

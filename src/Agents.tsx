@@ -27,6 +27,7 @@ import {
   type AgentTemplateId,
 } from './agentTemplates';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface AgentsProps {
   projectId: string;
@@ -100,6 +101,7 @@ export function Agents({
   const [wakeTaskId, setWakeTaskId] = useState('');
   const [wakingId, setWakingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingDeleteAgent, setPendingDeleteAgent] = useState<Agent | null>(null);
 
   const openTasks = useMemo(
     () => (tasks ?? []).filter((t) => t.status === 'open'),
@@ -256,18 +258,16 @@ export function Agents({
     }
   };
 
-  const handleDelete = async (agent: Agent) => {
-    const confirmed = window.confirm(
-      `Delete agent "@${agent.name}"? Its memories and runs will also be removed.`
-    );
-    if (!confirmed) return;
-
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteAgent) return;
+    const agent = pendingDeleteAgent;
     setBusyId(agent.id);
     try {
       await deleteAgent(agent.id);
       if (editingAgentId === agent.id) {
         closeForm();
       }
+      setPendingDeleteAgent(null);
       onRefresh();
     } catch (err) {
       onError(err);
@@ -285,6 +285,8 @@ export function Agents({
       setWakeTaskId('');
       onRefresh();
     } catch (err) {
+      // Refresh so any guardrail_budget approval created server-side on 409 surfaces immediately.
+      onRefresh();
       onError(err);
     } finally {
       setWakingId(null);
@@ -295,8 +297,7 @@ export function Agents({
     <div className="view-scroll">
       <div className="view-toolbar">
         <div className="view-subheading">
-          Agents wake automatically on <code className="inline-code-hint">@mentions</code> or
-          subscribed event types.
+          Specialist agents delegated automatically by the Task Orchestrator, or woken manually.
         </div>
         <button type="button" className="btn btn-primary" onClick={() => openCreateForm()}>
           <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -749,7 +750,7 @@ export function Agents({
                     className="btn-icon danger push-right"
                     title={`Delete @${agent.name}`}
                     aria-label={`Delete @${agent.name}`}
-                    onClick={() => void handleDelete(agent)}
+                    onClick={() => setPendingDeleteAgent(agent)}
                     disabled={isBusy}
                   >
                     <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -760,6 +761,25 @@ export function Agents({
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDeleteAgent !== null}
+        title={pendingDeleteAgent ? `Delete @${pendingDeleteAgent.name}?` : 'Delete agent?'}
+        description={
+          pendingDeleteAgent
+            ? `Delete agent "@${pendingDeleteAgent.name}"? Its memories and runs will also be removed.`
+            : ''
+        }
+        confirmLabel="Delete"
+        variant="danger"
+        busy={pendingDeleteAgent !== null && busyId === pendingDeleteAgent.id}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!pendingDeleteAgent || busyId !== pendingDeleteAgent.id) {
+            setPendingDeleteAgent(null);
+          }
+        }}
+      />
     </div>
   );
 }

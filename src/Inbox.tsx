@@ -16,12 +16,14 @@ import {
 } from './api';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import { Markdown } from './Markdown';
+import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
 
 interface InboxViewProps {
   approvals: Approval[];
   tasks: Task[];
   agents: Agent[];
   activeTaskId?: string | null;
+  taskCostUsd?: number;
   onOpenTaskBoard: (taskId: string) => void;
   onRefresh: () => void;
   onError: (err: unknown) => void;
@@ -105,6 +107,7 @@ export function InboxView({
   tasks,
   agents,
   activeTaskId,
+  taskCostUsd,
   onOpenTaskBoard,
   onRefresh,
   onError,
@@ -140,22 +143,35 @@ export function InboxView({
 
   const handleDecision = async (approval: Approval, decision: 'approved' | 'rejected') => {
     if (decidingId) return;
+    const isBudgetGuardrail = approval.kind === 'guardrail_budget' && decision === 'approved';
+    const isUnlimited = Boolean(unlimitedById[approval.id]);
+    const liveSpend = approval.task_id && approval.task_id === activeTaskId ? taskCostUsd : undefined;
+    const stats = getBudgetGuardrailStats(
+      approval.title,
+      approval.brief,
+      liveSpend,
+      approval.task_id ? taskMap.get(approval.task_id)?.max_cost_usd : undefined
+    );
+    const rawCeiling = ceilingById[approval.id] ?? stats.defaultCeiling;
+    const validation = isBudgetGuardrail
+      ? validateBudgetCeiling(rawCeiling, isUnlimited, stats.currentSpend)
+      : { valid: true, parsed: undefined, error: null };
+    if (isBudgetGuardrail && !validation.valid) {
+      return;
+    }
+
     setDecidingId(approval.id);
     setDecidingAction(decision);
     try {
       const note = notesById[approval.id]?.trim();
-      const isBudgetGuardrail = approval.kind === 'guardrail_budget' && decision === 'approved';
-      const isUnlimited = Boolean(unlimitedById[approval.id]);
-      const rawCeiling = ceilingById[approval.id]?.trim();
-      const parsedCeiling = rawCeiling ? Number.parseFloat(rawCeiling) : undefined;
       await decideApproval(approval.id, {
         decision,
         note: note || undefined,
         ...(isBudgetGuardrail
           ? isUnlimited
             ? { unlimited: true }
-            : parsedCeiling !== undefined && Number.isFinite(parsedCeiling)
-              ? { new_max_cost_usd: parsedCeiling }
+            : validation.parsed !== undefined
+              ? { new_max_cost_usd: validation.parsed }
               : {}
           : {}),
       });
@@ -181,6 +197,16 @@ export function InboxView({
     const targetName = item.next_agent ? cleanHandle(item.next_agent) : requesterName;
     const noteValue = notesById[item.id] ?? '';
     const hasNote = noteValue.trim().length > 0;
+    const isBudgetGuardrail = item.kind === 'guardrail_budget';
+    const isUnlimited = Boolean(unlimitedById[item.id]);
+    const liveSpend = item.task_id && item.task_id === activeTaskId ? taskCostUsd : undefined;
+    const budgetStats = isBudgetGuardrail
+      ? getBudgetGuardrailStats(item.title, item.brief, liveSpend, linkedTask?.max_cost_usd)
+      : null;
+    const ceilingInputValue = budgetStats ? (ceilingById[item.id] ?? budgetStats.defaultCeiling) : '';
+    const budgetValidation = budgetStats
+      ? validateBudgetCeiling(ceilingInputValue, isUnlimited, budgetStats.currentSpend)
+      : { valid: true, parsed: undefined, error: null };
 
     return (
       <article
@@ -234,30 +260,39 @@ export function InboxView({
 
         {isPending ? (
           <>
-            {item.kind === 'guardrail_budget' ? (
+            {isBudgetGuardrail && budgetStats ? (
               <div className="approval-guardrail-controls">
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
-                    checked={Boolean(unlimitedById[item.id])}
+                    checked={isUnlimited}
                     onChange={(e) =>
                       setUnlimitedById((prev) => ({ ...prev, [item.id]: e.target.checked }))
                     }
                   />
                   <span>Switch task budget to unlimited</span>
                 </label>
-                {!unlimitedById[item.id] && (
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="1"
-                    className="input input-sm"
-                    placeholder="New ceiling (USD), e.g. 40"
-                    value={ceilingById[item.id] ?? ''}
-                    onChange={(e) =>
-                      setCeilingById((prev) => ({ ...prev, [item.id]: e.target.value }))
-                    }
-                  />
+                {!isUnlimited && (
+                  <div className="guardrail-ceiling-field">
+                    <input
+                      type="number"
+                      min={Math.max(0.01, budgetStats.currentSpend + 0.01).toFixed(2)}
+                      step="1"
+                      className={`input input-sm${!budgetValidation.valid ? ' is-invalid' : ''}`}
+                      placeholder={`Above $${budgetStats.currentSpend.toFixed(2)}`}
+                      aria-label={`New budget ceiling (USD) for ${item.title}`}
+                      aria-invalid={!budgetValidation.valid}
+                      value={ceilingInputValue}
+                      onChange={(e) =>
+                        setCeilingById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                      }
+                    />
+                    {!budgetValidation.valid && budgetValidation.error && (
+                      <span className="guardrail-validation-error" role="alert">
+                        {budgetValidation.error}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
             ) : item.kind === 'guardrail_wakes' ? (
@@ -324,7 +359,7 @@ export function InboxView({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={isBusy}
+                    disabled={isBusy || (isBudgetGuardrail && !budgetValidation.valid)}
                     onClick={() => void handleDecision(item, 'approved')}
                   >
                     {isBusy && decidingAction === 'approved' ? (

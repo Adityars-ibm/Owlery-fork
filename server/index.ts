@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
-import { checkBobAvailable, createBobRunner } from './bob.ts'
+import { checkBobAvailableAsync, createBobRunner } from './bob.ts'
 import type { SpawnFn } from './bob.ts'
 import { createDb } from './db.ts'
 import type {
@@ -16,22 +16,25 @@ import type {
   MessageAuthorType,
   MessageChannel,
   Task,
+  TaskSession,
   TaskStatus,
+  TaskWorkflow,
   WorkflowStepDef,
 } from './db.ts'
 import { createEventBus, parseMentions } from './events.ts'
 import type { SseEvent } from './events.ts'
 import {
   checkGhAvailable,
+  checkGhAvailableAsync,
   createPrWatcher,
   listGitHubIssues,
   listGitHubPrs,
 } from './github.ts'
 import type { ExecFileFn, fetchPrStatus } from './github.ts'
 import {
-  createTaskWorktree,
-  getWorktreeGitStatus,
-  removeTaskWorktree,
+  createTaskWorktreeAsync,
+  getWorktreeGitStatusAsync,
+  removeTaskWorktreeAsync,
   slugifyTaskTitle,
 } from './worktree.ts'
 
@@ -122,12 +125,20 @@ function getErrorStatus(err: unknown): number {
   return 500
 }
 
+const ALLOWED_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
+const ALLOWED_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
+
+function readSingleHeader(value: string | string[] | undefined): string | undefined {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value) && value.length > 0) return value[0]
+  return undefined
+}
+
 function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin
-  if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+  res.setHeader('Vary', 'Origin')
+  const origin = readSingleHeader(req.headers.origin)
+  if (origin && ALLOWED_ORIGIN_RE.test(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin)
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*')
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
@@ -362,6 +373,22 @@ export function createApp(options: CreateAppOptions = {}) {
   heartbeat.unref()
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const hostHeader = readSingleHeader(req.headers.host)
+    if (hostHeader !== undefined && !ALLOWED_HOST_RE.test(hostHeader)) {
+      sendError(res, 403, 'Forbidden host')
+      return
+    }
+    const originHeader = readSingleHeader(req.headers.origin)
+    if (originHeader !== undefined && !ALLOWED_ORIGIN_RE.test(originHeader)) {
+      sendError(res, 403, 'Forbidden origin')
+      return
+    }
+    const secFetchSite = readSingleHeader(req.headers['sec-fetch-site'])
+    if (secFetchSite?.trim().toLowerCase() === 'cross-site') {
+      sendError(res, 403, 'Forbidden cross-site request')
+      return
+    }
+
     setCorsHeaders(req, res)
     const method = req.method || 'GET'
     if (method === 'OPTIONS') {
@@ -377,7 +404,9 @@ export function createApp(options: CreateAppOptions = {}) {
     if (method === 'GET' && pathname === '/api/health') {
       sendJson(res, 200, {
         ok: true,
-        bobAvailable: checkBobAvailable(options.bobBin),
+        bobAvailable: await checkBobAvailableAsync(options.bobBin),
+        platform: process.platform,
+        native_folder_picker: process.platform === 'darwin',
       })
       return
     }
@@ -436,7 +465,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
       let stats: fs.Stats
       try {
-        stats = fs.statSync(resolvedDir)
+        stats = await fs.promises.stat(resolvedDir)
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code
         if (code === 'ENOENT') {
@@ -454,37 +483,45 @@ export function createApp(options: CreateAppOptions = {}) {
 
       let entries: fs.Dirent[]
       try {
-        entries = fs.readdirSync(resolvedDir, { withFileTypes: true })
+        entries = await fs.promises.readdir(resolvedDir, { withFileTypes: true })
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to read directory'
         sendError(res, 400, message)
         return
       }
 
-      const dirs: BrowseFolderEntry[] = []
-      for (const entry of entries) {
+      const candidates = entries.filter((entry) => {
         const name = entry.name
-        if (!includeHidden && name.startsWith('.')) continue
-        if (lowerQuery && !name.toLowerCase().includes(lowerQuery)) continue
+        if (!includeHidden && name.startsWith('.')) return false
+        if (lowerQuery && !name.toLowerCase().includes(lowerQuery)) return false
+        return true
+      })
 
-        const fullPath = path.join(resolvedDir, name)
-        let isDir = entry.isDirectory()
-        if (!isDir && entry.isSymbolicLink()) {
-          try {
-            isDir = fs.statSync(fullPath).isDirectory()
-          } catch {
-            isDir = false
+      const resolvedEntries = await Promise.all(
+        candidates.map(async (entry): Promise<BrowseFolderEntry | null> => {
+          const name = entry.name
+          const fullPath = path.join(resolvedDir, name)
+          let isDir = entry.isDirectory()
+          if (!isDir && entry.isSymbolicLink()) {
+            try {
+              isDir = (await fs.promises.stat(fullPath)).isDirectory()
+            } catch {
+              isDir = false
+            }
           }
-        }
-        if (!isDir) continue
+          if (!isDir) return null
+          let isGitRepo = false
+          try {
+            await fs.promises.access(path.join(fullPath, '.git'))
+            isGitRepo = true
+          } catch {
+            isGitRepo = false
+          }
+          return { name, path: fullPath, isGitRepo }
+        }),
+      )
 
-        dirs.push({
-          name,
-          path: fullPath,
-          isGitRepo: fs.existsSync(path.join(fullPath, '.git')),
-        })
-      }
-
+      const dirs = resolvedEntries.filter((item): item is BrowseFolderEntry => item !== null)
       dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
       const parentDir = path.dirname(resolvedDir)
       sendJson(res, 200, {
@@ -549,7 +586,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await bus.cancelProjectRuns(existing.id)
       for (const task of db.listTasks(existing.id)) {
         if (task.worktree_path) {
-          removeTaskWorktree(existing.path, task.worktree_path)
+          await removeTaskWorktreeAsync(existing.path, task.worktree_path)
         }
       }
       db.deleteProject(existing.id)
@@ -570,7 +607,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await bus.cancelProjectRuns(project.id)
       for (const task of db.listTasks(project.id)) {
         if (task.worktree_path) {
-          removeTaskWorktree(project.path, task.worktree_path)
+          await removeTaskWorktreeAsync(project.path, task.worktree_path)
         }
       }
       const result = db.resetProjectData(project.id, { includeAgentsAndWorkflows })
@@ -609,7 +646,33 @@ export function createApp(options: CreateAppOptions = {}) {
           }
           status = rawStatus
         }
-        sendJson(res, 200, db.listTasks(project.id, status).map(enrichTask))
+        const tasks = db.listTasks(project.id, status)
+        const allSessions = db.listProjectTaskSessions(project.id)
+        const sessionsByTask = new Map<string, TaskSession[]>()
+        for (const s of allSessions) {
+          const list = sessionsByTask.get(s.task_id)
+          if (list) {
+            list.push(s)
+          } else {
+            sessionsByTask.set(s.task_id, [s])
+          }
+        }
+        const allWorkflows = db.listProjectTaskWorkflows(project.id)
+        const workflowByTask = new Map<string, TaskWorkflow>()
+        for (const wf of allWorkflows) {
+          if (!workflowByTask.has(wf.task_id)) {
+            workflowByTask.set(wf.task_id, wf)
+          }
+        }
+        sendJson(
+          res,
+          200,
+          tasks.map((task) => ({
+            ...task,
+            sessions: sessionsByTask.get(task.id) ?? [],
+            workflow: workflowByTask.get(task.id) ?? null,
+          })),
+        )
         return
       }
       if (method === 'POST') {
@@ -641,11 +704,12 @@ export function createApp(options: CreateAppOptions = {}) {
             ? body.branch_name.trim()
             : null
         if (body.createWorktree !== false) {
-          const { worktreePath, branchName } = createTaskWorktree(
+          const { worktreePath, branchName } = await createTaskWorktreeAsync(
             project.path,
             task.id,
             task.title,
             options.worktreeRoot,
+            requestedBranch,
           )
           if (worktreePath || branchName || prUrl) {
             task =
@@ -730,7 +794,7 @@ export function createApp(options: CreateAppOptions = {}) {
         await bus.cancelTaskRuns(existing.id)
         const project = db.getProject(existing.project_id)
         if (project && existing.worktree_path) {
-          removeTaskWorktree(project.path, existing.worktree_path)
+          await removeTaskWorktreeAsync(project.path, existing.worktree_path)
         }
         db.deleteRunsForTask(existing.id)
         db.deleteTask(existing.id)
@@ -753,7 +817,7 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       const targetPath = existing.worktree_path || project.path
-      sendJson(res, 200, getWorktreeGitStatus(targetPath))
+      sendJson(res, 200, await getWorktreeGitStatusAsync(targetPath))
       return
     }
 
@@ -768,16 +832,18 @@ export function createApp(options: CreateAppOptions = {}) {
       const body = await readJsonBody(req)
       await bus.cancelTaskRuns(existing.id)
       if (project && existing.worktree_path) {
-        removeTaskWorktree(project.path, existing.worktree_path)
+        await removeTaskWorktreeAsync(project.path, existing.worktree_path)
       }
       db.deleteTaskSessionsForTask(existing.id)
       db.consumePendingNoticesForTask(existing.id)
+      db.pruneConsumedOrchestratorNoticesForTask(existing.id)
       const closed_at = new Date().toISOString()
       const updated = db.updateTask(existing.id, {
         status: 'done',
         closed_at,
         worktree_path: null,
         orchestrator_session_id: null,
+        orchestrator_cumulative_cost_usd: 0,
       })!
 
       const summary = typeof body.summary === 'string' ? body.summary.trim() : ''
@@ -979,7 +1045,7 @@ export function createApp(options: CreateAppOptions = {}) {
         sendError(res, 404, 'Project not found')
         return
       }
-      const available = Boolean(options.ghExecFn) || checkGhAvailable(options.ghBin)
+      const available = Boolean(options.ghExecFn) || (await checkGhAvailableAsync(options.ghBin))
       if (!available) {
         sendJson(res, 200, { available: false, items: [], repo: project.github_issues_repo })
         return
@@ -1016,7 +1082,7 @@ export function createApp(options: CreateAppOptions = {}) {
         sendError(res, 404, 'Project not found')
         return
       }
-      const available = Boolean(options.ghExecFn) || checkGhAvailable(options.ghBin)
+      const available = Boolean(options.ghExecFn) || (await checkGhAvailableAsync(options.ghBin))
       if (!available) {
         sendJson(res, 200, { available: false, items: [] })
         return
@@ -1444,6 +1510,10 @@ export function createApp(options: CreateAppOptions = {}) {
           typeof body.thread_id === 'string' && body.thread_id.trim()
             ? body.thread_id.trim()
             : null
+        const run_id =
+          typeof body.run_id === 'string' && body.run_id.trim()
+            ? body.run_id.trim()
+            : null
         const hop_count =
           body.hop_count !== undefined && Number.isFinite(Number(body.hop_count))
             ? Math.max(0, Math.floor(Number(body.hop_count)))
@@ -1453,6 +1523,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const message = db.createMessage({
           project_id: project.id,
           task_id: taskId,
+          run_id,
           thread_id,
           author_type,
           author_name,
@@ -1775,6 +1846,21 @@ export function createApp(options: CreateAppOptions = {}) {
           if (workflowPausedForBudget) {
             bus.resumeTaskWorkflow(existing.task_id)
           } else {
+            let deferredDelegations: unknown[] | undefined
+            if (existing.kind === 'guardrail_budget' && existing.payload_json) {
+              try {
+                const parsed: unknown = JSON.parse(existing.payload_json)
+                if (
+                  parsed &&
+                  typeof parsed === 'object' &&
+                  Array.isArray((parsed as Record<string, unknown>).deferred_delegations)
+                ) {
+                  deferredDelegations = (parsed as Record<string, unknown>).deferred_delegations as unknown[]
+                }
+              } catch {
+                // Ignore malformed payload_json.
+              }
+            }
             bus.enqueueTaskOrchestratorNotice(
               existing.task_id,
               'approval_decided',
@@ -1784,6 +1870,9 @@ export function createApp(options: CreateAppOptions = {}) {
                 title: existing.title,
                 status: 'approved',
                 decisionNote: trimmedNote || null,
+                ...(deferredDelegations && deferredDelegations.length > 0
+                  ? { deferred_delegations: deferredDelegations }
+                  : {}),
               },
               { resetConsecutiveWakes: true },
             )
@@ -1877,21 +1966,69 @@ export function createApp(options: CreateAppOptions = {}) {
             hop_count: 0,
           })
           emit({ type: 'message.created', projectId: existing.project_id, payload: message })
-          bus.enqueueTaskOrchestratorNotice(
-            existing.task_id,
-            'approval_decided',
-            {
-              approvalId: existing.id,
-              kind: existing.kind,
-              title: existing.title,
-              brief: existing.brief,
-              nextAgent: existing.next_agent,
-              nextPrompt: existing.next_prompt,
-              status: 'approved',
-              decisionNote: trimmedNote || null,
-            },
-            { resetConsecutiveWakes: true },
-          )
+          const activeWf = db.getTaskWorkflow(existing.task_id)
+          const isPrWatcherWithActiveWf =
+            existing.agent_name.toLowerCase() === 'github' &&
+            Boolean(existing.next_agent) &&
+            activeWf !== null &&
+            (activeWf.status === 'running' || activeWf.status === 'waiting_orchestrator')
+          if (isPrWatcherWithActiveWf && existing.next_agent) {
+            const targetAgent = db.getAgentByName(existing.project_id, existing.next_agent)
+            if (targetAgent && targetAgent.status !== 'paused') {
+              const directPrompt = [
+                existing.next_prompt || existing.brief,
+                trimmedNote ? `User note: ${trimmedNote}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+              try {
+                bus.wakeAgent(targetAgent.id, directPrompt, existing.task_id)
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err)
+                const noticeMsg = db.createMessage({
+                  project_id: existing.project_id,
+                  task_id: existing.task_id,
+                  author_type: 'system',
+                  author_name: 'owlery',
+                  body: `Could not wake @${existing.next_agent} for "${existing.title}" (${reason}).`,
+                  channel: 'user',
+                  event_type: null,
+                  mentions: [],
+                  hop_count: 0,
+                })
+                emit({ type: 'message.created', projectId: existing.project_id, payload: noticeMsg })
+              }
+            } else {
+              const noticeMsg = db.createMessage({
+                project_id: existing.project_id,
+                task_id: existing.task_id,
+                author_type: 'system',
+                author_name: 'owlery',
+                body: `Could not wake @${existing.next_agent} for "${existing.title}" (${!targetAgent ? 'agent not found' : 'agent is paused'}).`,
+                channel: 'user',
+                event_type: null,
+                mentions: [],
+                hop_count: 0,
+              })
+              emit({ type: 'message.created', projectId: existing.project_id, payload: noticeMsg })
+            }
+          } else {
+            bus.enqueueTaskOrchestratorNotice(
+              existing.task_id,
+              'approval_decided',
+              {
+                approvalId: existing.id,
+                kind: existing.kind,
+                title: existing.title,
+                brief: existing.brief,
+                nextAgent: existing.next_agent,
+                nextPrompt: existing.next_prompt,
+                status: 'approved',
+                decisionNote: trimmedNote || null,
+              },
+              { resetConsecutiveWakes: true },
+            )
+          }
         } else if (trimmedNote) {
           message = db.createMessage({
             project_id: existing.project_id,
@@ -1994,7 +2131,23 @@ export function createApp(options: CreateAppOptions = {}) {
         return
       }
       const taskId = parseTaskIdQuery(parsedUrl.searchParams.get('taskId'))
-      sendJson(res, 200, db.listRuns(project.id, taskId))
+      const summaryOnly = parsedUrl.searchParams.get('summary') === '1'
+      sendJson(
+        res,
+        200,
+        summaryOnly ? db.listRunSummaries(project.id, taskId) : db.listRuns(project.id, taskId),
+      )
+      return
+    }
+
+    params = matchPath(pathname, '/api/runs/:runId')
+    if (params && method === 'GET') {
+      const run = db.getRun(params.runId)
+      if (!run) {
+        sendError(res, 404, 'Run not found')
+        return
+      }
+      sendJson(res, 200, run)
       return
     }
 

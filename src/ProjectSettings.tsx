@@ -9,6 +9,7 @@ import {
   type ResetProjectResult,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface ProjectSettingsProps {
   project: Project;
@@ -77,16 +78,13 @@ export function ProjectSettings({
     setResetSummary(null);
   }, [project.id, project.name, project.description, project.github_issues_repo]);
 
-  useEffect(() => {
-    if (!dangerAction) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !dangerSubmitting) {
-        setDangerAction(null);
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [dangerAction, dangerSubmitting]);
+  const dangerModalRef = useModalFocusTrap<HTMLDivElement>({
+    active: dangerAction !== null,
+    onClose: () => {
+      if (!dangerSubmitting) setDangerAction(null);
+    },
+    closeOnEscape: !dangerSubmitting,
+  });
 
   const isDirty =
     name.trim() !== project.name ||
@@ -398,6 +396,7 @@ export function ProjectSettings({
           }}
         >
           <div
+            ref={dangerModalRef}
             className="modal-card settings-danger-modal"
             role="dialog"
             aria-modal="true"

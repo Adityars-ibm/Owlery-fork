@@ -30,6 +30,7 @@ import {
   findMissingWorkflowAgents,
   type WorkflowTemplate,
 } from './workflowTemplates';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface WorkflowsProps {
   projectId: string;
@@ -300,18 +301,18 @@ export function Workflows({
     }
   };
 
-  const handleDelete = async (wf: Workflow) => {
-    const confirmed = window.confirm(
-      `Delete shared workflow "${wf.name}"? Tasks already using it will keep their snapshot.`
-    );
-    if (!confirmed) return;
+  const [pendingDeleteWf, setPendingDeleteWf] = useState<Workflow | null>(null);
 
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteWf) return;
+    const wf = pendingDeleteWf;
     setBusyId(wf.id);
     try {
       await deleteWorkflow(wf.id);
       if (editingId === wf.id) {
         closeForm();
       }
+      setPendingDeleteWf(null);
       onRefresh();
     } catch (err) {
       onError(err);
@@ -840,7 +841,7 @@ export function Workflows({
                     className="btn-icon danger push-right"
                     title={`Delete workflow "${wf.name}"`}
                     aria-label={`Delete workflow "${wf.name}"`}
-                    onClick={() => void handleDelete(wf)}
+                    onClick={() => setPendingDeleteWf(wf)}
                     disabled={isBusy}
                   >
                     <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -851,6 +852,25 @@ export function Workflows({
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDeleteWf !== null}
+        title={pendingDeleteWf ? `Delete "${pendingDeleteWf.name}"?` : 'Delete workflow?'}
+        description={
+          pendingDeleteWf
+            ? `Delete shared workflow "${pendingDeleteWf.name}"? Tasks already using it will keep their snapshot.`
+            : ''
+        }
+        confirmLabel="Delete"
+        variant="danger"
+        busy={pendingDeleteWf !== null && busyId === pendingDeleteWf.id}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!pendingDeleteWf || busyId !== pendingDeleteWf.id) {
+            setPendingDeleteWf(null);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -143,12 +143,14 @@ async function main() {
         ? String(flags.task).trim() || null
         : (process.env.OWLERY_TASK_ID || '').trim() || null
 
+    const runId = (process.env.OWLERY_RUN_ID || '').trim() || null
     const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/messages`, {
       author_type: 'agent',
       author_name: agentName,
       body,
       channel,
       task_id: taskId,
+      run_id: runId,
       event_type: flags.event || null,
       thread_id: flags.thread || null,
       hop_count: hopCount,

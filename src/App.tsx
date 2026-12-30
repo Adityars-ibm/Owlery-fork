@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   Activity,
   AlertCircle,
@@ -31,8 +41,11 @@ import {
   Inbox,
   ListTodo,
   Loader2,
+  Menu,
   MessageSquare,
   MessagesSquare,
+  Monitor,
+  Moon,
   Pencil,
   Plus,
   Radio,
@@ -40,6 +53,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Sun,
   Terminal,
   Trash2,
   Workflow as WorkflowIcon,
@@ -97,20 +111,58 @@ import {
   type Workflow,
   type WorkflowStepGate,
 } from './api';
-import { Agents } from './Agents';
 import { AGENT_TEMPLATES } from './agentTemplates';
 import { Board } from './Board';
-import { GitHubImportModal } from './GitHubImportModal';
+import { ConfirmDialog } from './ConfirmDialog';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
-import { MemoryView } from './Memory';
-import { ProjectSettings } from './ProjectSettings';
 import { PrStatusBar } from './PrStatusBar';
-import { Runs } from './Runs';
+import { Runs, type RunsScope } from './Runs';
 import { TaskMemoryPanel } from './TaskMemoryPanel';
-import { Workflows } from './Workflows';
+import { useModalFocusTrap } from './useModalFocusTrap';
 import { WorkflowStepper } from './WorkflowStepper';
 import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
+
+const Agents = lazy(() => import('./Agents').then((m) => ({ default: m.Agents })));
+const GitHubImportModal = lazy(() =>
+  import('./GitHubImportModal').then((m) => ({ default: m.GitHubImportModal }))
+);
+const MemoryView = lazy(() => import('./Memory').then((m) => ({ default: m.MemoryView })));
+const ProjectSettings = lazy(() =>
+  import('./ProjectSettings').then((m) => ({ default: m.ProjectSettings }))
+);
+const Workflows = lazy(() => import('./Workflows').then((m) => ({ default: m.Workflows })));
+
+type ThemeMode = 'system' | 'dark' | 'light';
+const THEME_STORAGE_KEY = 'owlery.theme';
+const TASK_TAB_ORDER: readonly TaskTabKey[] = [
+  'chat',
+  'agent-chat',
+  'task-memory',
+  'inbox',
+  'runs',
+];
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'dark' || raw === 'light' || raw === 'system') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'system';
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div className="view-loading" role="status" aria-live="polite">
+      <Loader2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="spin" />
+      <span>Loading view…</span>
+    </div>
+  );
+}
 
 type MainMode = 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
 type TaskTabKey = 'chat' | 'agent-chat' | 'task-memory' | 'inbox' | 'runs';
@@ -310,6 +362,32 @@ export function App() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [taskTab, setTaskTab] = useState<TaskTabKey>('chat');
   const [showCompletedTasks, setShowCompletedTasks] = useState(false);
+  const [runsScope, setRunsScope] = useState<RunsScope>('task');
+  const [focusComposerToken, setFocusComposerToken] = useState(0);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialTheme);
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<Project | null>(null);
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [pendingDeleteTask, setPendingDeleteTask] = useState<Task | null>(null);
+  const tabButtonRefs = useRef<Partial<Record<TaskTabKey, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (themeMode === 'system') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', themeMode);
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [themeMode]);
+
+  const cycleThemeMode = () => {
+    setThemeMode((prev) => (prev === 'system' ? 'dark' : prev === 'dark' ? 'light' : 'system'));
+  };
 
   const [agents, setAgents] = useState<Agent[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -555,7 +633,7 @@ export function App() {
   const refreshRuns = useCallback(
     async (projectId: string) => {
       try {
-        const list = await listRuns(projectId);
+        const list = await listRuns(projectId, { summary: true });
         if (activeProjectIdRef.current === projectId) {
           setRuns(list);
           const runningIds = new Set(
@@ -1005,12 +1083,44 @@ export function App() {
         // Live assistant text stream: update in place without HTTP refetch.
         if (type === 'run.delta') {
           if (pid && ev.projectId === pid && ev.payload && typeof ev.payload === 'object') {
-            const p = ev.payload as { runId?: unknown; text?: unknown };
-            if (typeof p.runId === 'string' && typeof p.text === 'string') {
-              const { runId, text } = p;
-              setStreamingTextByRunId((prev) =>
-                prev[runId] === text ? prev : { ...prev, [runId]: text }
-              );
+            const p = ev.payload as {
+              runId?: unknown;
+              text?: unknown;
+              delta?: unknown;
+              reset?: unknown;
+            };
+            if (typeof p.runId === 'string') {
+              const runId = p.runId;
+              const isReset = p.reset === true;
+              if (typeof p.delta === 'string') {
+                const chunk = p.delta;
+                setStreamingTextByRunId((prev) => {
+                  if (isReset) {
+                    const nextVal = typeof p.text === 'string' ? p.text : chunk;
+                    return prev[runId] === nextVal ? prev : { ...prev, [runId]: nextVal };
+                  }
+                  if (!(runId in prev) && typeof p.text === 'string') {
+                    return { ...prev, [runId]: p.text };
+                  }
+                  if (chunk.length === 0) {
+                    return prev;
+                  }
+                  return {
+                    ...prev,
+                    [runId]: (prev[runId] ?? '') + chunk,
+                  };
+                });
+              } else if (isReset) {
+                const nextVal = typeof p.text === 'string' ? p.text : '';
+                setStreamingTextByRunId((prev) =>
+                  prev[runId] === nextVal ? prev : { ...prev, [runId]: nextVal }
+                );
+              } else if (typeof p.text === 'string') {
+                const text = p.text;
+                setStreamingTextByRunId((prev) =>
+                  prev[runId] === text ? prev : { ...prev, [runId]: text }
+                );
+              }
             }
           }
           return;
@@ -1909,17 +2019,18 @@ export function App() {
     }
   };
 
-  const handleDeleteProject = async (project: Project) => {
-    const confirmed = window.confirm(
-      `Delete project "${project.name}"? This removes all its tasks, agents, messages, memories, and runs.`
-    );
-    if (!confirmed) return;
-
+  const handleConfirmDeleteProject = async () => {
+    if (!pendingDeleteProject) return;
+    const project = pendingDeleteProject;
+    setDeletingProject(true);
     try {
       await deleteProject(project.id);
+      setPendingDeleteProject(null);
       await refreshProjects();
     } catch (err) {
       reportError(err);
+    } finally {
+      setDeletingProject(false);
     }
   };
 
@@ -2016,26 +2127,21 @@ export function App() {
     [refreshTaskWorkflowHistory]
   );
 
-  useEffect(() => {
-    if (!showAddProject && !showNewTaskModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (showAddProject && !creatingProject) {
-        closeAddProjectModal();
-      } else if (showNewTaskModal && !creatingTask) {
-        closeNewTaskModal();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    showAddProject,
-    creatingProject,
-    closeAddProjectModal,
-    showNewTaskModal,
-    creatingTask,
-    closeNewTaskModal,
-  ]);
+  const addProjectModalRef = useModalFocusTrap<HTMLFormElement>({
+    active: showAddProject,
+    onClose: () => {
+      if (!creatingProject) closeAddProjectModal();
+    },
+    closeOnEscape: !creatingProject,
+  });
+
+  const newTaskModalRef = useModalFocusTrap<HTMLFormElement>({
+    active: showNewTaskModal,
+    onClose: () => {
+      if (!creatingTask) closeNewTaskModal();
+    },
+    closeOnEscape: !creatingTask,
+  });
 
   const handleCreateTask = async (e: FormEvent) => {
     e.preventDefault();
@@ -2419,6 +2525,11 @@ export function App() {
     setQuickSwitcherIndex(0);
   }, []);
 
+  const quickSwitcherModalRef = useModalFocusTrap<HTMLDivElement>({
+    active: showQuickSwitcher,
+    onClose: closeQuickSwitcher,
+  });
+
   const selectQuickSwitcherItem = useCallback(
     (item: (typeof quickSwitcherItems)[number]) => {
       if (item.kind === 'project') {
@@ -2467,6 +2578,9 @@ export function App() {
         } else if (showGitChanges) {
           e.preventDefault();
           setShowGitChanges(false);
+        } else if (mobileSidebarOpen) {
+          e.preventDefault();
+          setMobileSidebarOpen(false);
         }
       }
     };
@@ -2485,6 +2599,7 @@ export function App() {
     savingScope,
     showSessionsPopover,
     showGitChanges,
+    mobileSidebarOpen,
     openQuickSwitcher,
     closeQuickSwitcher,
     closeNewTaskModal,
@@ -2512,16 +2627,14 @@ export function App() {
     }
   };
 
-  const handleDeleteActiveTask = async () => {
-    if (!activeProject || !activeTask || deletingTask) return;
-    const confirmed = window.confirm(
-      `Delete task "${activeTask.title}"? Its messages, approvals, and local worktree will be removed.`
-    );
-    if (!confirmed) return;
+  const handleConfirmDeleteTask = async () => {
+    if (!activeProject || !pendingDeleteTask || deletingTask) return;
+    const targetTask = pendingDeleteTask;
 
     setDeletingTask(true);
     try {
-      await deleteTask(activeTask.id);
+      await deleteTask(targetTask.id);
+      setPendingDeleteTask(null);
       await refreshTasks(activeProject.id);
       void refreshMessages(activeProject.id);
       void refreshApprovals(activeProject.id);
@@ -2572,6 +2685,28 @@ export function App() {
   const selectTaskRoom = (taskId: string) => {
     setActiveTaskId(taskId);
     setMainMode('task');
+    setMobileSidebarOpen(false);
+  };
+
+  const handleTaskTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, current: TaskTabKey) => {
+    const idx = TASK_TAB_ORDER.indexOf(current);
+    if (idx === -1) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % TASK_TAB_ORDER.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + TASK_TAB_ORDER.length) % TASK_TAB_ORDER.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = TASK_TAB_ORDER.length - 1;
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextKey = TASK_TAB_ORDER[nextIdx];
+      setTaskTab(nextKey);
+      tabButtonRefs.current[nextKey]?.focus();
+    }
   };
 
   const activeTaskPrUrl =
@@ -2643,10 +2778,11 @@ export function App() {
         void refreshRuns(activeProject.id);
         void refreshAgents(activeProject.id);
       } catch (err) {
+        void refreshApprovals(activeProject.id);
         reportError(err);
       }
     },
-    [activeProject, activeTask, agents, refreshRuns, refreshAgents, reportError]
+    [activeProject, activeTask, agents, refreshRuns, refreshAgents, refreshApprovals, reportError]
   );
 
   const handleStartPrReviewWorkflow = useCallback(async () => {
@@ -2695,8 +2831,15 @@ export function App() {
         (!customWfSaveAsTemplate || Boolean(customWfName.trim()))));
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
+    <div className={`app-shell${mobileSidebarOpen ? ' mobile-sidebar-open' : ''}`}>
+      {mobileSidebarOpen && (
+        <div
+          className="mobile-sidebar-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+      <aside className={`sidebar${mobileSidebarOpen ? ' is-open' : ''}`}>
         <div className="brand-header">
           <div className="brand-mark">
             <span className="brand-icon" aria-hidden="true">
@@ -2707,16 +2850,26 @@ export function App() {
               <div className="brand-subtitle">Multi-agent control room</div>
             </div>
           </div>
-          <button
-            type="button"
-            className="sidebar-quick-open-btn"
-            onClick={openQuickSwitcher}
-            title="Quick switcher (Cmd/Ctrl+K)"
-            aria-label="Open quick switcher"
-          >
-            <Search size={12} />
-            <span>⌘K</span>
-          </button>
+          <div className="brand-header-actions">
+            <button
+              type="button"
+              className="sidebar-quick-open-btn"
+              onClick={openQuickSwitcher}
+              title="Quick switcher (Cmd/Ctrl+K)"
+              aria-label="Open quick switcher"
+            >
+              <Search size={12} />
+              <span>⌘K</span>
+            </button>
+            <button
+              type="button"
+              className="btn-icon mobile-sidebar-close-btn"
+              aria-label="Close navigation menu"
+              onClick={() => setMobileSidebarOpen(false)}
+            >
+              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+            </button>
+          </div>
         </div>
 
         <div className="sidebar-scroll">
@@ -2750,7 +2903,10 @@ export function App() {
                       <button
                         type="button"
                         className="project-item-main"
-                        onClick={() => setActiveProjectId(project.id)}
+                        onClick={() => {
+                          setActiveProjectId(project.id);
+                          setMobileSidebarOpen(false);
+                        }}
                       >
                         <Folder
                           size={ICON_SIZE.sm}
@@ -2769,7 +2925,7 @@ export function App() {
                         className="btn-icon danger project-delete-btn"
                         title={`Delete ${project.name}`}
                         aria-label={`Delete ${project.name}`}
-                        onClick={() => void handleDeleteProject(project)}
+                        onClick={() => setPendingDeleteProject(project)}
                       >
                         <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                       </button>
@@ -2918,7 +3074,10 @@ export function App() {
                   <button
                     type="button"
                     className={`sidebar-nav-item${mainMode === 'agents' ? ' active' : ''}`}
-                    onClick={() => setMainMode('agents')}
+                    onClick={() => {
+                      setMainMode('agents');
+                      setMobileSidebarOpen(false);
+                    }}
                   >
                     <Bot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Agents</span>
@@ -2928,7 +3087,10 @@ export function App() {
                   <button
                     type="button"
                     className={`sidebar-nav-item${mainMode === 'workflows' ? ' active' : ''}`}
-                    onClick={() => setMainMode('workflows')}
+                    onClick={() => {
+                      setMainMode('workflows');
+                      setMobileSidebarOpen(false);
+                    }}
                   >
                     <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Workflows</span>
@@ -2937,7 +3099,10 @@ export function App() {
                   <button
                     type="button"
                     className={`sidebar-nav-item${mainMode === 'memory' ? ' active' : ''}`}
-                    onClick={() => setMainMode('memory')}
+                    onClick={() => {
+                      setMainMode('memory');
+                      setMobileSidebarOpen(false);
+                    }}
                   >
                     <Brain size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Memory</span>
@@ -2946,7 +3111,10 @@ export function App() {
                   <button
                     type="button"
                     className={`sidebar-nav-item${mainMode === 'settings' ? ' active' : ''}`}
-                    onClick={() => setMainMode('settings')}
+                    onClick={() => {
+                      setMainMode('settings');
+                      setMobileSidebarOpen(false);
+                    }}
                   >
                     <Settings size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     <span>Settings</span>
@@ -3031,10 +3199,50 @@ export function App() {
                 : 'Off'}
             </span>
           </button>
+
+          <button
+            type="button"
+            className="status-row status-row-btn"
+            onClick={cycleThemeMode}
+            title={`Theme: ${themeMode} (click to cycle System / Dark / Light)`}
+            aria-label={`Theme: ${themeMode}. Click to switch theme`}
+          >
+            <span className="status-row-label">
+              {themeMode === 'dark' ? (
+                <Moon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              ) : themeMode === 'light' ? (
+                <Sun size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              ) : (
+                <Monitor size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              )}
+              Theme
+            </span>
+            <span className="status-indicator muted theme-indicator">
+              {themeMode === 'system' ? 'System' : themeMode === 'dark' ? 'Dark' : 'Light'}
+            </span>
+          </button>
         </div>
       </aside>
 
       <main className="main-pane">
+        <div className="mobile-top-bar">
+          <button
+            type="button"
+            className="btn-icon mobile-menu-btn"
+            aria-label="Open navigation menu"
+            aria-expanded={mobileSidebarOpen}
+            onClick={() => setMobileSidebarOpen(true)}
+          >
+            <Menu size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
+          </button>
+          <span className="mobile-top-title">
+            {activeTask && mainMode === 'task'
+              ? activeTask.title
+              : activeProject
+                ? activeProject.name
+                : 'Owlery'}
+          </span>
+        </div>
         {error && (
           <div className="error-banner" role="alert">
             <div className="error-banner-text">
@@ -3090,17 +3298,20 @@ export function App() {
               </div>
             </header>
             <div className="view-container">
-              <Agents
-                projectId={activeProject.id}
-                agents={agents}
-                tasks={tasks}
-                activeTaskId={activeTaskId}
-                onRefresh={() => {
-                  void refreshAgents(activeProject.id);
-                  void refreshRuns(activeProject.id);
-                }}
-                onError={reportError}
-              />
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <Agents
+                  projectId={activeProject.id}
+                  agents={agents}
+                  tasks={tasks}
+                  activeTaskId={activeTaskId}
+                  onRefresh={() => {
+                    void refreshAgents(activeProject.id);
+                    void refreshRuns(activeProject.id);
+                    void refreshApprovals(activeProject.id);
+                  }}
+                  onError={reportError}
+                />
+              </Suspense>
             </div>
           </>
         ) : mainMode === 'workflows' ? (
@@ -3122,13 +3333,15 @@ export function App() {
               </div>
             </header>
             <div className="view-container">
-              <Workflows
-                projectId={activeProject.id}
-                workflows={workflows}
-                agents={agents}
-                onRefresh={() => void refreshWorkflows(activeProject.id)}
-                onError={reportError}
-              />
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <Workflows
+                  projectId={activeProject.id}
+                  workflows={workflows}
+                  agents={agents}
+                  onRefresh={() => void refreshWorkflows(activeProject.id)}
+                  onError={reportError}
+                />
+              </Suspense>
             </div>
           </>
         ) : mainMode === 'memory' ? (
@@ -3150,13 +3363,15 @@ export function App() {
               </div>
             </header>
             <div className="view-container">
-              <MemoryView
-                projectId={activeProject.id}
-                memories={memories}
-                agents={agents}
-                onRefresh={() => void refreshMemories(activeProject.id)}
-                onError={reportError}
-              />
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <MemoryView
+                  projectId={activeProject.id}
+                  memories={memories}
+                  agents={agents}
+                  onRefresh={() => void refreshMemories(activeProject.id)}
+                  onError={reportError}
+                />
+              </Suspense>
             </div>
           </>
         ) : mainMode === 'settings' ? (
@@ -3178,26 +3393,28 @@ export function App() {
               </div>
             </header>
             <div className="view-container">
-              <ProjectSettings
-                project={activeProject}
-                onProjectUpdated={(updated) => {
-                  setProjects((prev) => upsertById(prev, updated));
-                }}
-                onProjectReset={() => {
-                  setActiveTaskId(null);
-                  setTaskMemories([]);
-                  setWorkflowHistory([]);
-                  setRunActivityByRunId({});
-                  setActivityLogByRunId({});
-                  setStreamingTextByRunId({});
-                  setPrStatusByTaskId({});
-                  void refreshActiveProjectData(activeProject.id);
-                }}
-                onProjectDeleted={() => {
-                  void refreshProjects();
-                }}
-                onError={reportError}
-              />
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <ProjectSettings
+                  project={activeProject}
+                  onProjectUpdated={(updated) => {
+                    setProjects((prev) => upsertById(prev, updated));
+                  }}
+                  onProjectReset={() => {
+                    setActiveTaskId(null);
+                    setTaskMemories([]);
+                    setWorkflowHistory([]);
+                    setRunActivityByRunId({});
+                    setActivityLogByRunId({});
+                    setStreamingTextByRunId({});
+                    setPrStatusByTaskId({});
+                    void refreshActiveProjectData(activeProject.id);
+                  }}
+                  onProjectDeleted={() => {
+                    void refreshProjects();
+                  }}
+                  onError={reportError}
+                />
+              </Suspense>
             </div>
           </>
         ) : !activeTask ? (
@@ -3297,6 +3514,8 @@ export function App() {
                       <span className="dot" />
                       {activeTask.status}
                     </span>
+                  </div>
+                  <div className="task-room-meta-row">
                     {activeTask.branch_name && (
                       <span className="task-pill" title={`Git branch: ${activeTask.branch_name}`}>
                         <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
@@ -3664,27 +3883,6 @@ export function App() {
                         onStartPrReviewWorkflow={handleStartPrReviewWorkflow}
                       />
                     )}
-                    {activeTask.status === 'open' && activeTask.orchestrator_session_id && (
-                      <button
-                        type="button"
-                        className="task-pill task-orch-reset-btn"
-                        title={`Reset Task Orchestrator session (${activeTask.orchestrator_session_id})`}
-                        aria-label="Reset Orchestrator session"
-                        disabled={resettingOrchestratorSession}
-                        onClick={() => void handleResetOrchestratorSession(activeTask.id)}
-                      >
-                        {resettingOrchestratorSession ? (
-                          <Loader2
-                            size={ICON_SIZE.xs}
-                            strokeWidth={ICON_STROKE}
-                            className="spin"
-                          />
-                        ) : (
-                          <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        )}
-                        Reset Orchestrator
-                      </button>
-                    )}
                     {(() => {
                       const taskMaxCost =
                         activeTask.max_cost_usd === undefined ? 20 : activeTask.max_cost_usd;
@@ -3852,7 +4050,7 @@ export function App() {
                     className="btn-icon danger"
                     title="Delete task"
                     aria-label="Delete task"
-                    onClick={() => void handleDeleteActiveTask()}
+                    onClick={() => setPendingDeleteTask(activeTask)}
                     disabled={deletingTask}
                   >
                     <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -3933,38 +4131,74 @@ export function App() {
                 onError={reportError}
               />
 
-              <nav className="tabs-bar" aria-label="Task room sections">
+              <div className="tabs-bar" role="tablist" aria-label="Task room sections">
                 <button
+                  ref={(el) => {
+                    tabButtonRefs.current.chat = el;
+                  }}
+                  id="task-tab-chat"
                   type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'chat'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'chat' ? 0 : -1}
                   className={`tab-btn${taskTab === 'chat' ? ' active' : ''}`}
                   onClick={() => setTaskTab('chat')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'chat')}
                 >
                   <MessageSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Chat
                   <span className="tab-count">{taskChatMessages.length}</span>
                 </button>
                 <button
+                  ref={(el) => {
+                    tabButtonRefs.current['agent-chat'] = el;
+                  }}
+                  id="task-tab-agent-chat"
                   type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'agent-chat'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'agent-chat' ? 0 : -1}
                   className={`tab-btn${taskTab === 'agent-chat' ? ' active' : ''}`}
                   onClick={() => setTaskTab('agent-chat')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'agent-chat')}
                 >
                   <MessagesSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Agent Chat
                   <span className="tab-count">{taskAgentMessages.length}</span>
                 </button>
                 <button
+                  ref={(el) => {
+                    tabButtonRefs.current['task-memory'] = el;
+                  }}
+                  id="task-tab-task-memory"
                   type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'task-memory'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'task-memory' ? 0 : -1}
                   className={`tab-btn${taskTab === 'task-memory' ? ' active' : ''}`}
                   onClick={() => setTaskTab('task-memory')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'task-memory')}
                 >
                   <BookOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Task Memory
                   <span className="tab-count">{taskMemories.length}</span>
                 </button>
                 <button
+                  ref={(el) => {
+                    tabButtonRefs.current.inbox = el;
+                  }}
+                  id="task-tab-inbox"
                   type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'inbox'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'inbox' ? 0 : -1}
                   className={`tab-btn${taskTab === 'inbox' ? ' active' : ''}`}
                   onClick={() => setTaskTab('inbox')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'inbox')}
                 >
                   <Inbox size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Needs You
@@ -3973,24 +4207,39 @@ export function App() {
                   </span>
                 </button>
                 <button
+                  ref={(el) => {
+                    tabButtonRefs.current.runs = el;
+                  }}
+                  id="task-tab-runs"
                   type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'runs'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'runs' ? 0 : -1}
                   className={`tab-btn${taskTab === 'runs' ? ' active' : ''}`}
                   onClick={() => setTaskTab('runs')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'runs')}
                 >
                   <Activity size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                   Runs
                   <span className="tab-count">{taskRuns.length}</span>
                   {taskHasActiveRun && <span className="tab-live-dot" title="Active run" />}
                 </button>
-              </nav>
+              </div>
             </header>
 
-            <div className="view-container">
+            <div
+              id="task-tabpanel"
+              className="view-container"
+              role="tabpanel"
+              aria-labelledby={`task-tab-${taskTab}`}
+            >
               {taskTab === 'chat' && (
                 <Board
                   projectId={activeProject.id}
                   projectPath={activeProject.path}
                   task={activeTask}
+                  taskCostUsd={activeTaskCostUsd}
                   channel="user"
                   messages={taskChatMessages}
                   agents={agents}
@@ -3999,6 +4248,9 @@ export function App() {
                   runActivityByRunId={runActivityByRunId}
                   activityLogByRunId={activityLogByRunId}
                   streamingTextByRunId={streamingTextByRunId}
+                  focusComposerToken={focusComposerToken}
+                  reopeningTask={reopeningTask}
+                  onReopenTask={() => void handleReopenActiveTask()}
                   onCancelRun={handleCancelRun}
                   onRetryRun={handleRetryRun}
                   onDecideApproval={handleDecideApprovalInline}
@@ -4012,6 +4264,7 @@ export function App() {
                   projectId={activeProject.id}
                   projectPath={activeProject.path}
                   task={activeTask}
+                  taskCostUsd={activeTaskCostUsd}
                   channel="agents"
                   messages={taskAgentMessages}
                   agents={agents}
@@ -4020,6 +4273,12 @@ export function App() {
                   runActivityByRunId={runActivityByRunId}
                   activityLogByRunId={activityLogByRunId}
                   streamingTextByRunId={streamingTextByRunId}
+                  reopeningTask={reopeningTask}
+                  onReopenTask={() => void handleReopenActiveTask()}
+                  onSwitchToUserChat={() => {
+                    setTaskTab('chat');
+                    setFocusComposerToken((n) => n + 1);
+                  }}
                   onCancelRun={handleCancelRun}
                   onRetryRun={handleRetryRun}
                   onDecideApproval={handleDecideApprovalInline}
@@ -4042,6 +4301,7 @@ export function App() {
                   tasks={tasks}
                   agents={agents}
                   activeTaskId={activeTask.id}
+                  taskCostUsd={activeTaskCostUsd}
                   onOpenTaskBoard={(taskId) => {
                     setActiveTaskId(taskId);
                     setMainMode('task');
@@ -4059,8 +4319,11 @@ export function App() {
               )}
               {taskTab === 'runs' && (
                 <Runs
-                  runs={taskRuns}
+                  runs={runsScope === 'all' ? runs : taskRuns}
                   agents={agents}
+                  tasks={tasks}
+                  scope={runsScope}
+                  onScopeChange={setRunsScope}
                   onRetryRun={handleRetryRun}
                   onRefresh={async () => {
                     await Promise.all([
@@ -4090,6 +4353,7 @@ export function App() {
           }}
         >
           <form
+            ref={addProjectModalRef}
             className={`modal-card${showFolderFinder ? ' wide' : ''}`}
             onSubmit={(e) => void handleCreateProject(e)}
           >
@@ -4134,20 +4398,22 @@ export function App() {
                     onChange={(e) => setProjPath(e.target.value)}
                     required
                   />
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handlePickNativeFolder()}
-                    disabled={pickingFolder || creatingProject}
-                    title="Choose folder with native Finder dialog"
-                  >
-                    {pickingFolder ? (
-                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <FolderOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    )}
-                    Finder
-                  </button>
+                  {health?.native_folder_picker !== false && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handlePickNativeFolder()}
+                      disabled={pickingFolder || creatingProject}
+                      title="Choose folder with native Finder dialog"
+                    >
+                      {pickingFolder ? (
+                        <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                      ) : (
+                        <FolderOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                      )}
+                      Finder
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`btn${showFolderFinder ? ' btn-active-toggle' : ''}`}
@@ -4330,6 +4596,7 @@ export function App() {
           }}
         >
           <form
+            ref={newTaskModalRef}
             className={`modal-card${taskWorkflowMode === 'custom' ? ' wide' : ''}`}
             onSubmit={(e) => void handleCreateTask(e)}
           >
@@ -4810,24 +5077,35 @@ export function App() {
 
       {/* GitHub Import Modal */}
       {showGitHubImport && activeProject && (
-        <GitHubImportModal
-          projectId={activeProject.id}
-          projectName={activeProject.name}
-          githubIssuesRepo={activeProject.github_issues_repo ?? null}
-          workflows={workflows}
-          agents={agents}
-          onClose={() => setShowGitHubImport(false)}
-          onImported={(task, wf) => {
-            setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
-            setActiveTaskId(task.id);
-            setMainMode('task');
-            setTaskTab('chat');
-            if (wf) {
-              void refreshTaskWorkflowHistory(task.id);
-            }
-          }}
-          onError={reportError}
-        />
+        <Suspense
+          fallback={
+            <div className="modal-backdrop" role="status" aria-live="polite">
+              <div className="modal-card modal-loading-card">
+                <Loader2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="spin" />
+                <span>Loading GitHub import…</span>
+              </div>
+            </div>
+          }
+        >
+          <GitHubImportModal
+            projectId={activeProject.id}
+            projectName={activeProject.name}
+            githubIssuesRepo={activeProject.github_issues_repo ?? null}
+            workflows={workflows}
+            agents={agents}
+            onClose={() => setShowGitHubImport(false)}
+            onImported={(task, wf) => {
+              setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+              setActiveTaskId(task.id);
+              setMainMode('task');
+              setTaskTab('chat');
+              if (wf) {
+                void refreshTaskWorkflowHistory(task.id);
+              }
+            }}
+            onError={reportError}
+          />
+        </Suspense>
       )}
 
       {/* Quick Switcher Modal (Cmd/Ctrl+K) */}
@@ -4843,7 +5121,7 @@ export function App() {
             }
           }}
         >
-          <div className="modal-card quick-switcher-card">
+          <div ref={quickSwitcherModalRef} className="modal-card quick-switcher-card">
             <div className="quick-switcher-input-wrap">
               <Search size={15} className="quick-switcher-search-icon" />
               <input
@@ -4929,6 +5207,40 @@ export function App() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDeleteProject !== null}
+        title={pendingDeleteProject ? `Delete "${pendingDeleteProject.name}"?` : 'Delete project?'}
+        description={
+          pendingDeleteProject
+            ? `Delete project "${pendingDeleteProject.name}"? This removes all its tasks, agents, messages, memories, and runs.`
+            : ''
+        }
+        confirmLabel="Delete Project"
+        variant="danger"
+        busy={deletingProject}
+        onConfirm={() => void handleConfirmDeleteProject()}
+        onCancel={() => {
+          if (!deletingProject) setPendingDeleteProject(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteTask !== null}
+        title={pendingDeleteTask ? `Delete "${pendingDeleteTask.title}"?` : 'Delete task?'}
+        description={
+          pendingDeleteTask
+            ? `Delete task "${pendingDeleteTask.title}"? Its messages, approvals, and local worktree will be removed.`
+            : ''
+        }
+        confirmLabel="Delete Task"
+        variant="danger"
+        busy={deletingTask}
+        onConfirm={() => void handleConfirmDeleteTask()}
+        onCancel={() => {
+          if (!deletingTask) setPendingDeleteTask(null);
+        }}
+      />
     </div>
   );
 }

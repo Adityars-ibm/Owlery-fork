@@ -823,7 +823,7 @@ describe('server/bob.ts', () => {
     assert.deepEqual(runner.getActiveRunIds(), [])
   })
 
-  it('createBobRunner emits accumulated onDelta text (even without onActivity) and resets on tool_use/tool_result', async () => {
+  it('createBobRunner batches onDelta with 50ms throttle, passes incremental delta, and flushes on tool_use/tool_result/finalize', async () => {
     const deltas = []
     const stream = [
       JSON.stringify({ type: 'message', role: 'assistant', content: 'Let me ' }),
@@ -877,17 +877,124 @@ describe('server/bob.ts', () => {
       prompt: 'go',
       hopCount: 0,
       apiUrl: 'http://127.0.0.1:8787',
-      onDelta: (text) => deltas.push(text),
+      onDelta: (text, delta, reset) => deltas.push({ text, delta, reset: Boolean(reset) }),
     })
 
     assert.equal(res.status, 'completed')
     assert.deepEqual(deltas, [
-      'Let me ',
-      'Let me check.',
-      'Between tools',
-      'Final ',
-      'Final answer!',
+      { text: 'Let me check.', delta: 'Let me check.', reset: false },
+      { text: 'Between tools', delta: 'Between tools', reset: true },
+      { text: 'Final answer!', delta: 'Final answer!', reset: true },
     ])
+  })
+
+  it('createBobRunner decodes multi-byte UTF-8 safely across split pipe chunks and sets OWLERY_RUN_ID in a private 0o700 shim dir', async () => {
+    const fsMod = await import('node:fs')
+    const pathMod = await import('node:path')
+    const payload =
+      JSON.stringify({ type: 'message', role: 'assistant', content: 'Hello 🌍 — café 日本語' }) +
+      '\n' +
+      JSON.stringify({
+        type: 'result',
+        status: 'success',
+        last_message: 'Hello 🌍 — café 日本語',
+        stats: { task_id: 'utf8-task', session_costs: 0.02 },
+      }) +
+      '\n'
+    const buf = Buffer.from(payload, 'utf8')
+    const emojiIdx = buf.indexOf(Buffer.from('🌍', 'utf8'))
+    assert.ok(emojiIdx > 0)
+
+    let seenEnv = null
+    const runner = createBobRunner({
+      deltaThrottleMs: 0,
+      spawnFn: (_cmd, _args, opts) => {
+        seenEnv = opts.env
+        const child = createFakeChild()
+        setImmediate(() => {
+          // Split directly inside the 4-byte emoji UTF-8 sequence
+          child.stdout.write(buf.subarray(0, emojiIdx + 2))
+          setImmediate(() => {
+            child.stdout.write(buf.subarray(emojiIdx + 2))
+            child.stdout.end()
+            child.emit('close', 0, null)
+          })
+        })
+        return child
+      },
+    })
+
+    const deltas = []
+    const res = await runner.run({
+      runId: 'run-utf8-123',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      agent: {
+        id: 'a',
+        project_id: 'p',
+        name: 'builder',
+        role_prompt: 'Build',
+        subscriptions: [],
+        status: 'running',
+        max_turns: null,
+        max_cost_usd: null,
+        created_at: '',
+      },
+      prompt: 'go',
+      hopCount: 0,
+      apiUrl: 'http://127.0.0.1:8787',
+      onDelta: (text, delta) => deltas.push({ text, delta }),
+    })
+
+    assert.equal(res.status, 'completed')
+    assert.equal(res.output, 'Hello 🌍 — café 日本語')
+    assert.deepEqual(deltas, [{ text: 'Hello 🌍 — café 日本語', delta: 'Hello 🌍 — café 日本語' }])
+    assert.equal(seenEnv.OWLERY_RUN_ID, 'run-utf8-123')
+    const firstPath = String(seenEnv.PATH || '').split(pathMod.delimiter)[0]
+    assert.ok(!firstPath.endsWith('/owlery-shim'), `shim dir must not be shared /tmp/owlery-shim (got ${firstPath})`)
+    const stat = fsMod.statSync(firstPath)
+    assert.equal(stat.mode & 0o777, 0o700)
+  })
+
+  it('runOrchestrator offsets --max-cost by resumeCumulativeCostUsd and returns only turn delta cost', async () => {
+    const seenArgs = []
+    let call = 0
+    const runner = createBobRunner({
+      spawnFn: (_cmd, args) => {
+        call += 1
+        seenArgs.push([...args])
+        const child = createFakeChild()
+        setImmediate(() => {
+          const out =
+            JSON.stringify({
+              type: 'result',
+              status: 'success',
+              last_message: JSON.stringify({ actions: [{ type: 'reply_user', message: 'ok' }] }),
+              stats: { task_id: 'orch-sess-1', session_costs: call === 1 ? 0.65 : 0.9 },
+            }) + '\n'
+          child.stdout.write(out)
+          child.stdout.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+
+    const res = await runner.runOrchestrator({
+      runId: 'orch-r1',
+      project: { id: 'p', name: 'P', path: '/tmp', description: '', created_at: '' },
+      task: { id: 't', project_id: 'p', title: 'T', description: '', scope: '', status: 'open', branch_name: null, worktree_path: null, pr_url: null, source_url: null, orchestrator_session_id: 'orch-sess-1', orchestrator_cumulative_cost_usd: 0.5, max_cost_usd: 5, max_consecutive_wakes: 12, consecutive_wakes: 0, created_at: '', closed_at: null },
+      prompt: 'next',
+      resumeSessionId: 'orch-sess-1',
+      resumeCumulativeCostUsd: 0.5,
+      maxCostUsd: 1.0,
+    })
+
+    assert.equal(res.status, 'completed')
+    const maxCostIdx = seenArgs[0].indexOf('--max-cost')
+    assert.ok(maxCostIdx >= 0)
+    assert.equal(Number(seenArgs[0][maxCostIdx + 1]), 1.5)
+    assert.ok(Math.abs(res.costUsd - 0.15) < 1e-6)
+    assert.ok(Math.abs(res.sessionCostUsd - 0.65) < 1e-6)
   })
 
   it('createBobRunner emits fallback activity message before retrying a failed resumed session', async () => {

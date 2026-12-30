@@ -1842,4 +1842,89 @@ describe('Workflow Engine & REST API', () => {
       }
     })
   })
+
+  it('rejects forward workflow_send_back, resolves repeated agents backwards, clears target summary, and enters final_orchestrator_review from paused/running', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'sendback-safety.sqlite'))
+      const project = db.createProject({ name: 'SendBackSafety', path: dir })
+      db.createAgent({ project_id: project.id, name: 'dev', role_prompt: 'Dev' })
+      db.createAgent({ project_id: project.id, name: 'qa', role_prompt: 'QA' })
+      const task = db.createTask({ project_id: project.id, title: 'Send-back safety' })
+      const wf = db.createTaskWorkflow({
+        project_id: project.id,
+        task_id: task.id,
+        name: 'Repeated dev',
+        final_orchestrator_review: true,
+        max_loops: 3,
+        steps: [
+          { agent: 'dev', gate: 'auto' },
+          { agent: 'qa', gate: 'auto' },
+          { agent: 'dev', gate: 'approval' },
+        ],
+      })
+      const executed = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            executed.push(input.agent.name)
+            return { status: 'completed', output: 'done dev', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+          runOrchestrator: async () => ({
+            status: 'completed',
+            output: '{"actions":[{"type":"workflow_complete","summary":"Final OK"}]}',
+            error: null,
+            costUsd: 0,
+            sessionCostUsd: 0,
+            sessionId: null,
+          }),
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        db.updateTaskWorkflow(wf.id, {
+          status: 'waiting_approval',
+          current_step_index: 2,
+          steps: [
+            { agent: 'dev', gate: 'auto', status: 'completed', summary: 'old dev 0', attempts: 1 },
+            { agent: 'qa', gate: 'auto', status: 'completed', summary: 'qa summary', attempts: 1 },
+            { agent: 'dev', gate: 'approval', status: 'waiting_approval', summary: 'old dev 2', attempts: 1 },
+          ],
+        })
+
+        // Forward jump from step 1 to step 2 must be rejected with 400
+        db.updateTaskWorkflow(wf.id, { current_step_index: 1, status: 'paused' })
+        assert.throws(
+          () => bus.sendBackTaskWorkflow(task.id, 2, 'cannot skip ahead'),
+          (err) => err.statusCode === 400,
+        )
+
+        // Repeated agent name resolves backwards from current_step_index=2 -> step 2 (not step 0), clearing stale summary on targetIdx
+        db.updateTaskWorkflow(wf.id, { current_step_index: 2, status: 'waiting_approval' })
+        bus.sendBackTaskWorkflow(task.id, 'dev', 'fix latest dev step')
+        const afterSendBack = db.getTaskWorkflowById(wf.id)
+        assert.equal(afterSendBack.current_step_index, 2)
+        assert.equal(afterSendBack.steps[0].summary, 'old dev 0')
+        assert.equal(afterSendBack.steps[2].summary, null)
+        await bus.waitForIdle()
+
+        // Advancing final step from paused with final_orchestrator_review enters waiting_orchestrator
+        db.updateTaskWorkflow(wf.id, { status: 'paused', current_step_index: 2 })
+        bus.advanceTaskWorkflow(task.id, 'Manual advance from paused')
+        const afterAdvance = db.getTaskWorkflowById(wf.id)
+        assert.equal(afterAdvance.status, 'waiting_orchestrator')
+        assert.ok(executed.length >= 1)
+        await bus.waitForIdle()
+        assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+      } finally {
+        await bus.shutdown()
+        db.close()
+      }
+    })
+  })
 })
