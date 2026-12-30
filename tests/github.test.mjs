@@ -208,7 +208,7 @@ describe('server/github.ts', () => {
         '--limit',
         '20',
         '--json',
-        'number,title,body,url,state,isDraft,headRefName,baseRefName,author,reviewDecision,updatedAt',
+        'number,title,body,url,state,isDraft,headRefName,baseRefName,author,reviewDecision,updatedAt,statusCheckRollup,mergeable',
         '--search',
         'review-requested:@me',
       ])
@@ -225,6 +225,10 @@ describe('server/github.ts', () => {
           author: 'bob',
           reviewDecision: null,
           updatedAt: '2026-12-28T12:00:00Z',
+          ciSummary: 'none',
+          failedCheckCount: 0,
+          pendingCheckCount: 0,
+          mergeable: null,
         },
       ])
 
@@ -235,6 +239,175 @@ describe('server/github.ts', () => {
       await listGitHubPrs('/tmp/repo', { filter: 'all', execFn })
       assert.ok(!calls[2].args.includes('--author'))
       assert.ok(!calls[2].args.includes('--search'))
+    })
+
+    it('parses statusCheckRollup (passing, failing with count, pending, empty/missing) and mergeable', async () => {
+      const execFn = async () => ({
+        stdout: JSON.stringify([
+          {
+            number: 1,
+            title: 'Passing PR',
+            body: '',
+            url: 'https://github.com/acme/owlery/pull/1',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/pass',
+            baseRefName: 'main',
+            author: { login: 'me' },
+            reviewDecision: 'APPROVED',
+            updatedAt: '2026-12-28T12:00:00Z',
+            mergeable: 'MERGEABLE',
+            statusCheckRollup: [
+              {
+                __typename: 'CheckRun',
+                workflowName: 'CI',
+                name: 'tests',
+                status: 'COMPLETED',
+                conclusion: 'FAILURE',
+                startedAt: '2026-12-28T11:00:00Z',
+                completedAt: '2026-12-28T11:02:00Z',
+              },
+              {
+                __typename: 'CheckRun',
+                workflowName: 'CI',
+                name: 'tests',
+                status: 'COMPLETED',
+                conclusion: 'SUCCESS',
+                startedAt: '2026-12-28T11:10:00Z',
+                completedAt: '2026-12-28T11:12:00Z',
+              },
+              {
+                __typename: 'StatusContext',
+                context: 'ci/lint',
+                state: 'SUCCESS',
+              },
+            ],
+          },
+          {
+            number: 2,
+            title: 'Failing PR',
+            body: '',
+            url: 'https://github.com/acme/owlery/pull/2',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/fail',
+            baseRefName: 'main',
+            author: { login: 'me' },
+            reviewDecision: 'CHANGES_REQUESTED',
+            updatedAt: '2026-12-28T12:05:00Z',
+            mergeable: 'CONFLICTING',
+            statusCheckRollup: [
+              {
+                __typename: 'CheckRun',
+                name: 'unit-tests',
+                status: 'COMPLETED',
+                conclusion: 'FAILURE',
+              },
+              {
+                __typename: 'StatusContext',
+                context: 'ci/typecheck',
+                state: 'ERROR',
+              },
+              {
+                __typename: 'CheckRun',
+                name: 'build',
+                status: 'IN_PROGRESS',
+                conclusion: null,
+              },
+            ],
+          },
+          {
+            number: 3,
+            title: 'Pending PR',
+            body: '',
+            url: 'https://github.com/acme/owlery/pull/3',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/pending',
+            baseRefName: 'main',
+            author: { login: 'me' },
+            reviewDecision: null,
+            updatedAt: '2026-12-28T12:10:00Z',
+            mergeable: 'UNKNOWN',
+            statusCheckRollup: [
+              {
+                __typename: 'CheckRun',
+                name: 'build',
+                status: 'QUEUED',
+                conclusion: null,
+              },
+              {
+                __typename: 'StatusContext',
+                context: 'ci/deploy',
+                state: 'PENDING',
+              },
+              {
+                __typename: 'CheckRun',
+                name: 'lint',
+                status: 'COMPLETED',
+                conclusion: 'SUCCESS',
+              },
+            ],
+          },
+          {
+            number: 4,
+            title: 'Empty rollup PR',
+            body: '',
+            url: 'https://github.com/acme/owlery/pull/4',
+            state: 'OPEN',
+            isDraft: true,
+            headRefName: 'feat/empty',
+            baseRefName: 'main',
+            author: { login: 'me' },
+            reviewDecision: null,
+            updatedAt: '2026-12-28T12:15:00Z',
+            mergeable: '',
+            statusCheckRollup: [],
+          },
+          {
+            number: 5,
+            title: 'Missing rollup PR',
+            body: '',
+            url: 'https://github.com/acme/owlery/pull/5',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/missing',
+            baseRefName: 'main',
+            author: { login: 'me' },
+            reviewDecision: null,
+            updatedAt: '2026-12-28T12:20:00Z',
+          },
+        ]),
+        stderr: '',
+      })
+
+      const prs = await listGitHubPrs('/tmp/repo', { filter: 'mine', execFn })
+      assert.equal(prs.length, 5)
+
+      assert.equal(prs[0].ciSummary, 'passing')
+      assert.equal(prs[0].failedCheckCount, 0)
+      assert.equal(prs[0].pendingCheckCount, 0)
+      assert.equal(prs[0].mergeable, 'MERGEABLE')
+
+      assert.equal(prs[1].ciSummary, 'failing')
+      assert.equal(prs[1].failedCheckCount, 2)
+      assert.equal(prs[1].pendingCheckCount, 1)
+      assert.equal(prs[1].mergeable, 'CONFLICTING')
+
+      assert.equal(prs[2].ciSummary, 'pending')
+      assert.equal(prs[2].failedCheckCount, 0)
+      assert.equal(prs[2].pendingCheckCount, 2)
+      assert.equal(prs[2].mergeable, 'UNKNOWN')
+
+      assert.equal(prs[3].ciSummary, 'none')
+      assert.equal(prs[3].failedCheckCount, 0)
+      assert.equal(prs[3].pendingCheckCount, 0)
+      assert.equal(prs[3].mergeable, null)
+
+      assert.equal(prs[4].ciSummary, 'none')
+      assert.equal(prs[4].failedCheckCount, 0)
+      assert.equal(prs[4].pendingCheckCount, 0)
+      assert.equal(prs[4].mergeable, null)
     })
   })
 
@@ -615,6 +788,200 @@ describe('server/github.ts', () => {
       assert.equal(statusContextSnap.ciSummary, 'passing')
       assert.equal(statusContextSnap.checks.length, 1)
       assert.equal(statusContextSnap.checks[0].detailsUrl, 'https://ci.example.com/2')
+    })
+
+    it('detects workflow runs awaiting maintainer approval (action_required) without treating them as passing or failing', async () => {
+      const prUrl = 'https://github.com/docling-project/docling-pipelines/pull/1066'
+      const headSha = '3e784ff142d1bd40fff85f54d02b966ab8267975'
+      const makePrPayload = () => ({
+        number: 1066,
+        title: 'refactor(logging): replace print with logger in production paths',
+        url: prUrl,
+        state: 'OPEN',
+        isDraft: false,
+        mergeable: 'MERGEABLE',
+        reviewDecision: 'REVIEW_REQUIRED',
+        headRefName: 'refactor/f-string-logger-replacement',
+        baseRefName: 'main',
+        headRefOid: headSha,
+        statusCheckRollup: [
+          {
+            __typename: 'CheckRun',
+            workflowName: 'AI PR Triage',
+            name: 'context',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            detailsUrl: 'https://github.com/docling-project/docling-pipelines/actions/runs/52523686592/job/1',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: '',
+            name: 'DCO',
+            status: 'COMPLETED',
+            conclusion: 'SUCCESS',
+            detailsUrl: 'https://probot.github.io/apps/dco/',
+          },
+          {
+            __typename: 'CheckRun',
+            workflowName: '',
+            name: 'Mergify Merge Queue',
+            status: 'COMPLETED',
+            conclusion: 'NEUTRAL',
+            detailsUrl: 'https://dashboard.mergify.com/queues/1066',
+          },
+        ],
+        reviews: [],
+        comments: [],
+      })
+
+      // 1. action_required workflow run turns ciSummary into pending (not passing, not failing)
+      const calls = []
+      const approvalSnap = await fetchPrStatus('/tmp/repo', prUrl, {
+        execFn: async (_file, args) => {
+          calls.push(args)
+          if (args[0] === 'pr' && args[1] === 'view') {
+            return { stdout: JSON.stringify(makePrPayload()), stderr: '' }
+          }
+          if (args[0] === 'api' && args[1].includes('/actions/runs?head_sha=')) {
+            assert.equal(
+              args[1],
+              `repos/docling-project/docling-pipelines/actions/runs?head_sha=${headSha}&per_page=100`,
+            )
+            return {
+              stdout: JSON.stringify({
+                workflow_runs: [
+                  {
+                    id: 52523686592,
+                    workflow_id: 101,
+                    name: 'AI PR Triage',
+                    event: 'pull_request_target',
+                    status: 'completed',
+                    conclusion: 'success',
+                    html_url: 'https://github.com/docling-project/docling-pipelines/actions/runs/52523686592',
+                    created_at: '2026-12-29T12:46:45Z',
+                    updated_at: '2026-12-29T12:49:09Z',
+                  },
+                  {
+                    id: 52523687092,
+                    workflow_id: 202,
+                    name: 'CI Pipeline',
+                    event: 'pull_request',
+                    status: 'completed',
+                    conclusion: 'action_required',
+                    html_url: 'https://github.com/docling-project/docling-pipelines/actions/runs/52523687092',
+                    created_at: '2026-12-29T12:46:45Z',
+                    updated_at: '2026-12-29T12:46:45Z',
+                  },
+                ],
+              }),
+              stderr: '',
+            }
+          }
+          return { stdout: '[]', stderr: '' }
+        },
+      })
+
+      assert.equal(approvalSnap.ciSummary, 'pending')
+      assert.equal(approvalSnap.failedChecks.length, 0)
+      assert.equal(approvalSnap.pendingChecks.length, 1)
+      assert.deepEqual(approvalSnap.pendingChecks[0], {
+        name: 'CI Pipeline',
+        status: 'ACTION_REQUIRED',
+        conclusion: null,
+        detailsUrl: 'https://github.com/docling-project/docling-pipelines/actions/runs/52523687092',
+      })
+
+      // 2. Older action_required superseded by newer success run of the same workflow
+      const supersededSnap = await fetchPrStatus('/tmp/repo', prUrl, {
+        execFn: async (_file, args) => {
+          if (args[0] === 'pr' && args[1] === 'view') {
+            return { stdout: JSON.stringify(makePrPayload()), stderr: '' }
+          }
+          if (args[0] === 'api' && args[1].includes('/actions/runs?head_sha=')) {
+            return {
+              stdout: JSON.stringify({
+                workflow_runs: [
+                  {
+                    id: 1,
+                    workflow_id: 202,
+                    name: 'CI Pipeline',
+                    event: 'pull_request',
+                    status: 'completed',
+                    conclusion: 'action_required',
+                    html_url: 'https://github.com/docling-project/docling-pipelines/actions/runs/1',
+                    created_at: '2026-12-29T12:46:45Z',
+                    updated_at: '2026-12-29T12:46:45Z',
+                  },
+                  {
+                    id: 2,
+                    workflow_id: 202,
+                    name: 'CI Pipeline',
+                    event: 'pull_request',
+                    status: 'completed',
+                    conclusion: 'success',
+                    html_url: 'https://github.com/docling-project/docling-pipelines/actions/runs/2',
+                    created_at: '2026-12-29T13:00:00Z',
+                    updated_at: '2026-12-29T13:05:00Z',
+                  },
+                ],
+              }),
+              stderr: '',
+            }
+          }
+          return { stdout: '[]', stderr: '' }
+        },
+      })
+      assert.equal(supersededSnap.ciSummary, 'passing')
+      assert.equal(supersededSnap.pendingChecks.length, 0)
+
+      // 3. Non-PR event (e.g. push) with action_required is ignored
+      const pushEventSnap = await fetchPrStatus('/tmp/repo', prUrl, {
+        execFn: async (_file, args) => {
+          if (args[0] === 'pr' && args[1] === 'view') {
+            return { stdout: JSON.stringify(makePrPayload()), stderr: '' }
+          }
+          if (args[0] === 'api' && args[1].includes('/actions/runs?head_sha=')) {
+            return {
+              stdout: JSON.stringify({
+                workflow_runs: [
+                  {
+                    id: 3,
+                    workflow_id: 303,
+                    name: 'Deploy',
+                    event: 'push',
+                    status: 'completed',
+                    conclusion: 'action_required',
+                    html_url: 'https://github.com/docling-project/docling-pipelines/actions/runs/3',
+                    created_at: '2026-12-29T12:46:45Z',
+                    updated_at: '2026-12-29T12:46:45Z',
+                  },
+                ],
+              }),
+              stderr: '',
+            }
+          }
+          return { stdout: '[]', stderr: '' }
+        },
+      })
+      assert.equal(pushEventSnap.ciSummary, 'passing')
+      assert.equal(pushEventSnap.pendingChecks.length, 0)
+
+      // 4. Graceful fallback when actions/runs API call fails
+      const fallbackSnap = await fetchPrStatus('/tmp/repo', prUrl, {
+        execFn: async (_file, args) => {
+          if (args[0] === 'pr' && args[1] === 'view') {
+            return { stdout: JSON.stringify(makePrPayload()), stderr: '' }
+          }
+          if (args[0] === 'api' && args[1].includes('/actions/runs?head_sha=')) {
+            throw new Error('rate limit exceeded')
+          }
+          return { stdout: '[]', stderr: '' }
+        },
+      })
+      assert.equal(fallbackSnap.ciSummary, 'passing')
+      assert.equal(fallbackSnap.failedChecks.length, 0)
+      assert.equal(fallbackSnap.pendingChecks.length, 0)
+      assert.equal(fallbackSnap.error, null)
     })
   })
 
@@ -1202,7 +1569,7 @@ describe('server/github.ts', () => {
       let issueCalls = 0
       let prCalls = 0
       let lastIssueOpts = null
-      let lastPrOpts = null
+      const seenPrFilters = []
       let currentIssues = [
         {
           number: 10,
@@ -1230,6 +1597,25 @@ describe('server/github.ts', () => {
           updatedAt: '2026-12-28T11:00:00Z',
         },
       ]
+      let currentMyPrs = [
+        {
+          number: 30,
+          title: 'My own PR',
+          body: 'Own PR details',
+          url: 'https://github.com/acme/owlery/pull/30',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/mine',
+          baseRefName: 'main',
+          author: 'me',
+          reviewDecision: null,
+          updatedAt: '2026-12-28T11:30:00Z',
+          ciSummary: 'passing',
+          failedCheckCount: 0,
+          pendingCheckCount: 0,
+          mergeable: 'MERGEABLE',
+        },
+      ]
 
       const watcher = createGitHubQueueWatcher({
         db,
@@ -1243,8 +1629,8 @@ describe('server/github.ts', () => {
         },
         listPrsFn: async (_repoPath, opts) => {
           prCalls += 1
-          lastPrOpts = opts
-          return currentPrs
+          seenPrFilters.push(opts.filter)
+          return opts.filter === 'mine' ? currentMyPrs : currentPrs
         },
       })
 
@@ -1257,13 +1643,15 @@ describe('server/github.ts', () => {
         assert.ok(q1)
         assert.deepEqual(q1, q2)
         assert.equal(issueCalls, 1)
-        assert.equal(prCalls, 1)
+        assert.equal(prCalls, 2)
         assert.equal(lastIssueOpts?.assignee, '@me')
         assert.equal(lastIssueOpts?.repo, 'acme/central-issues')
-        assert.equal(lastPrOpts?.filter, 'review-requested')
+        assert.deepEqual(seenPrFilters.slice(0, 2), ['review-requested', 'mine'])
         assert.equal(q1.available, true)
         assert.equal(q1.issues.length, 1)
         assert.equal(q1.prs.length, 1)
+        assert.equal(q1.myPrs.length, 1)
+        assert.equal(q1.myPrs[0].number, 30)
         assert.equal(q1.repo, 'acme/central-issues')
         assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 1)
 
@@ -1271,20 +1659,20 @@ describe('server/github.ts', () => {
         const qCached = await watcher.getQueue(project.id)
         assert.equal(qCached?.syncedAt, q1.syncedAt)
         assert.equal(issueCalls, 1)
-        assert.equal(prCalls, 1)
+        assert.equal(prCalls, 2)
         assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 1)
 
         // Force refresh: refetches and emits even when unchanged
         const qForced = await watcher.getQueue(project.id, { force: true })
         assert.ok(qForced)
         assert.equal(issueCalls, 2)
-        assert.equal(prCalls, 2)
+        assert.equal(prCalls, 4)
         assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
 
         // pollAll with unchanged items: fetches, does NOT emit
         await watcher.pollAll()
         assert.equal(issueCalls, 3)
-        assert.equal(prCalls, 3)
+        assert.equal(prCalls, 6)
         assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
 
         // pollAll with changed items: emits github.queue_updated
@@ -1305,6 +1693,118 @@ describe('server/github.ts', () => {
         assert.equal(issueCalls, 4)
         assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 3)
         assert.equal(watcher.getCachedQueue(project.id)?.issues.length, 2)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('surfaces errors if myPrs fails while issues and review-requested PRs succeed, and fingerprints myPrs changes', async () => {
+      const db = createDb(':memory:')
+      const events = []
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+
+      let failMyPrs = true
+      let currentMyPrs = [
+        {
+          number: 51,
+          title: 'Initial my PR',
+          body: '',
+          url: 'https://github.com/acme/owlery/pull/51',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/my-pr',
+          baseRefName: 'main',
+          author: 'me',
+          reviewDecision: null,
+          updatedAt: '2026-12-28T11:00:00Z',
+          ciSummary: 'pending',
+          failedCheckCount: 0,
+          pendingCheckCount: 1,
+          mergeable: 'MERGEABLE',
+        },
+      ]
+
+      const watcher = createGitHubQueueWatcher({
+        db,
+        emit: (ev) => events.push(ev),
+        isGhAvailableFn: async () => true,
+        listIssuesFn: async () => [
+          {
+            number: 1,
+            title: 'Issue 1',
+            body: '',
+            url: 'https://github.com/acme/owlery/issues/1',
+            state: 'OPEN',
+            author: 'alice',
+            labels: [],
+            updatedAt: '2026-12-28T10:00:00Z',
+          },
+        ],
+        listPrsFn: async (_path, opts) => {
+          if (opts.filter === 'mine') {
+            if (failMyPrs) {
+              const err = new Error('my PRs fetch failed')
+              err.stderr = 'gh: rate limit exceeded for mine'
+              throw err
+            }
+            return currentMyPrs
+          }
+          return [
+            {
+              number: 2,
+              title: 'Review PR',
+              body: '',
+              url: 'https://github.com/acme/owlery/pull/2',
+              state: 'OPEN',
+              isDraft: false,
+              headRefName: 'feat/review',
+              baseRefName: 'main',
+              author: 'bob',
+              reviewDecision: null,
+              updatedAt: '2026-12-28T10:30:00Z',
+            },
+          ]
+        },
+      })
+
+      try {
+        // 1. myPrs fails while issues & review-requested PRs succeed
+        const q1 = await watcher.getQueue(project.id)
+        assert.ok(q1)
+        assert.equal(q1.available, true)
+        assert.equal(q1.issues.length, 1)
+        assert.equal(q1.prs.length, 1)
+        assert.deepEqual(q1.myPrs, [])
+        assert.equal(q1.error, 'gh: rate limit exceeded for mine')
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 1)
+
+        // 2. myPrs recovers -> fingerprint changes -> emits update
+        failMyPrs = false
+        await watcher.pollAll()
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
+        const q2 = watcher.getCachedQueue(project.id)
+        assert.equal(q2?.error, null)
+        assert.equal(q2?.myPrs.length, 1)
+        assert.equal(q2?.myPrs[0].ciSummary, 'pending')
+
+        // 3. Unchanged myPrs -> pollAll does NOT emit
+        await watcher.pollAll()
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 2)
+
+        // 4. myPrs CI summary changes -> fingerprint detects change and emits
+        currentMyPrs = [
+          {
+            ...currentMyPrs[0],
+            ciSummary: 'failing',
+            failedCheckCount: 1,
+            pendingCheckCount: 0,
+          },
+        ]
+        await watcher.pollAll()
+        assert.equal(events.filter((e) => e.type === 'github.queue_updated').length, 3)
+        assert.equal(watcher.getCachedQueue(project.id)?.myPrs[0].ciSummary, 'failing')
+        assert.equal(watcher.getCachedQueue(project.id)?.myPrs[0].failedCheckCount, 1)
       } finally {
         watcher.stop()
         db.close()
@@ -1341,6 +1841,7 @@ describe('server/github.ts', () => {
         assert.equal(snap.available, false)
         assert.deepEqual(snap.issues, [])
         assert.deepEqual(snap.prs, [])
+        assert.deepEqual(snap.myPrs, [])
         assert.equal(snap.syncedAt, null)
         assert.equal(snap.error, null)
         assert.equal(availCalls, 1)
@@ -1382,20 +1883,20 @@ describe('server/github.ts', () => {
         // Default limit when github_queue_limit is null -> 50
         await watcher.getQueue(project.id)
         assert.deepEqual(seenIssueLimits, [50])
-        assert.deepEqual(seenPrLimits, [50])
+        assert.deepEqual(seenPrLimits, [50, 50])
 
         // Update project limit to 125 -> cache miss automatically refetches with 125
         db.updateProject(project.id, { github_queue_limit: 125 })
         await watcher.getQueue(project.id)
         assert.deepEqual(seenIssueLimits, [50, 125])
-        assert.deepEqual(seenPrLimits, [50, 125])
+        assert.deepEqual(seenPrLimits, [50, 50, 125, 125])
 
         // invalidateProject clears cache so next getQueue refetches even with same limit
         watcher.invalidateProject(project.id)
         assert.equal(watcher.getCachedQueue(project.id), null)
         await watcher.getQueue(project.id)
         assert.deepEqual(seenIssueLimits, [50, 125, 125])
-        assert.deepEqual(seenPrLimits, [50, 125, 125])
+        assert.deepEqual(seenPrLimits, [50, 50, 125, 125, 125, 125])
       } finally {
         watcher.stop()
         db.close()
@@ -1564,6 +2065,49 @@ describe('server/github.ts', () => {
           .filter((m) => m.body.startsWith('CI failed on PR #91:'))
         assert.equal(ciMsgs.length, 1)
         assert.match(ciMsgs[0].body, /lint, unit-tests/)
+      } finally {
+        watcher.stop()
+        db.close()
+      }
+    })
+
+    it('does not defer real CI failure alerts when the only pending check is ACTION_REQUIRED', async () => {
+      const db = createDb(':memory:')
+      const project = db.createProject({ name: 'Owlery', path: '/tmp/owlery' })
+      const task = db.createTask({
+        project_id: project.id,
+        title: 'Fork PR DCO failure test',
+        pr_url: 'https://github.com/acme/owlery/pull/1066',
+      })
+
+      const watcher = createPrWatcher({
+        db,
+        emit: () => {},
+        fetchPrStatusFn: async () =>
+          makeSnapshot({
+            url: 'https://github.com/acme/owlery/pull/1066',
+            number: 1066,
+            ciSummary: 'failing',
+            failedChecks: [
+              { name: 'DCO', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+            ],
+            pendingChecks: [
+              {
+                name: 'CI Pipeline',
+                status: 'ACTION_REQUIRED',
+                conclusion: null,
+                detailsUrl: 'https://github.com/acme/owlery/actions/runs/52523687092',
+              },
+            ],
+          }),
+      })
+
+      try {
+        await watcher.refreshTask(task.id)
+        const approvals = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals.length, 1)
+        assert.equal(approvals[0].title, 'CI failed on PR #1066')
+        assert.match(approvals[0].next_prompt, /DCO/)
       } finally {
         watcher.stop()
         db.close()
@@ -2147,6 +2691,399 @@ describe('server/github.ts', () => {
 
         const notifEvents = emitted.filter((e) => e.type === 'notification.created')
         assert.equal(notifEvents.length, 5)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  describe('external PR read-only handling', () => {
+    it('fetchPrStatus requests author field and parses snapshot.author', async () => {
+      const prUrl = 'https://github.com/acme/repo/pull/850'
+      let capturedArgs = null
+      const snap = await fetchPrStatus('/tmp/repo', prUrl, {
+        execFn: async (_file, args) => {
+          if (args[0] === 'pr' && args[1] === 'view') {
+            capturedArgs = args
+            return {
+              stdout: JSON.stringify({
+                number: 850,
+                title: 'External PR',
+                url: prUrl,
+                state: 'OPEN',
+                isDraft: false,
+                mergeable: 'MERGEABLE',
+                reviewDecision: 'CHANGES_REQUESTED',
+                headRefName: 'fix/ext',
+                baseRefName: 'main',
+                author: { login: 'contributor' },
+                statusCheckRollup: [],
+                reviews: [],
+                comments: [],
+              }),
+              stderr: '',
+            }
+          }
+          return { stdout: '[]', stderr: '' }
+        },
+      })
+
+      assert.ok(capturedArgs)
+      const jsonArgIndex = capturedArgs.indexOf('--json')
+      assert.ok(jsonArgIndex >= 0)
+      assert.match(capturedArgs[jsonArgIndex + 1], /\bauthor\b/)
+      assert.equal(snap.author, 'contributor')
+    })
+
+    it('suppresses CI/review/comment builder approvals on external PRs while still notifying on merge', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'ExtRepo', path: '/tmp/ext-repo' })
+        const extTask = db.createTask({
+          project_id: project.id,
+          title: 'PR #850: External PR',
+          pr_url: 'https://github.com/acme/repo/pull/850',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+
+        let snapshot = {
+          url: extTask.pr_url,
+          number: 850,
+          title: 'External PR',
+          state: 'OPEN',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          reviewDecision: 'CHANGES_REQUESTED',
+          headRefName: 'fix/ext',
+          baseRefName: 'main',
+          author: 'contributor',
+          ciSummary: 'failing',
+          checks: [],
+          failedChecks: [{ name: 'ci/tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null }],
+          pendingChecks: [],
+          reviews: [
+            {
+              id: 'rev-ext-1',
+              author: 'nsbayas',
+              state: 'CHANGES_REQUESTED',
+              body: 'Please remove unrelated changes',
+              submittedAt: '2026-12-30T08:00:00Z',
+              url: null,
+            },
+          ],
+          comments: [
+            {
+              id: 'c-ext-1',
+              kind: 'comment',
+              author: 'nsbayas',
+              body: 'Unaddressed comment',
+              createdAt: new Date(Date.now() + 60_000).toISOString(),
+              url: null,
+            },
+          ],
+          unaddressedCommentCount: 0,
+          unaddressedComments: [],
+          latestUnaddressedComment: null,
+          latestFeedback: 'Please remove unrelated changes',
+          fetchedAt: new Date().toISOString(),
+          error: null,
+        }
+
+        const watcher = createPrWatcher({
+          db,
+          emit: () => {},
+          getCurrentUserFn: async () => 'reviewer-me',
+          fetchPrStatusFn: async () => snapshot,
+        })
+
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(extTask.id)?.isOwnPr, false)
+        assert.equal(db.listApprovals(project.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listNotifications().length, 0)
+
+        // Merged transition must still notify
+        snapshot = { ...snapshot, state: 'MERGED' }
+        await watcher.pollAll()
+        const msgs = db.listMessages(project.id, 20, undefined, extTask.id)
+        assert.equal(msgs.length, 1)
+        assert.match(msgs[0].body, /PR #850 was merged/)
+        const notifs = db.listNotifications()
+        assert.equal(notifs.length, 1)
+        assert.equal(notifs[0].kind, 'pr_merged')
+      } finally {
+        db.close()
+      }
+    })
+
+    it('keeps CI/review builder approvals active on own PRs', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'OwnRepo', path: '/tmp/own-repo' })
+        const ownTask = db.createTask({
+          project_id: project.id,
+          title: 'PR #851: Own PR',
+          pr_url: 'https://github.com/acme/repo/pull/851',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+
+        const snapshot = {
+          url: ownTask.pr_url,
+          number: 851,
+          title: 'Own PR',
+          state: 'OPEN',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          reviewDecision: 'CHANGES_REQUESTED',
+          headRefName: 'feat/own',
+          baseRefName: 'main',
+          author: 'Reviewer-Me',
+          ciSummary: 'failing',
+          checks: [],
+          failedChecks: [{ name: 'ci/tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null }],
+          pendingChecks: [],
+          reviews: [
+            {
+              id: 'rev-own-1',
+              author: 'teammate',
+              state: 'CHANGES_REQUESTED',
+              body: 'Fix this bug',
+              submittedAt: '2026-12-30T08:00:00Z',
+              url: null,
+            },
+          ],
+          comments: [],
+          unaddressedCommentCount: 0,
+          unaddressedComments: [],
+          latestUnaddressedComment: null,
+          latestFeedback: 'Fix this bug',
+          fetchedAt: new Date().toISOString(),
+          error: null,
+        }
+
+        const watcher = createPrWatcher({
+          db,
+          emit: () => {},
+          getCurrentUserFn: async () => 'reviewer-me',
+          fetchPrStatusFn: async () => snapshot,
+        })
+
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(ownTask.id)?.isOwnPr, true)
+        const approvals = db.listApprovals(project.id, 'pending')
+        assert.equal(approvals.length, 2)
+        assert.ok(approvals.some((a) => a.title === 'CI failed on PR #851' && a.next_agent === 'builder'))
+        assert.ok(
+          approvals.some((a) => a.title === 'Changes requested on PR #851' && a.next_agent === 'builder'),
+        )
+      } finally {
+        db.close()
+      }
+    })
+
+    it('falls back to task.scope external PR marker when current user is unavailable', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'ScopeExtRepo', path: '/tmp/scope-ext-repo' })
+        const extTask = db.createTask({
+          project_id: project.id,
+          title: 'PR #852: Scoped External PR',
+          scope:
+            'GitHub PR: https://github.com/acme/repo/pull/852\nReview Mode: External PR review (read-only) — do NOT edit files, commit, push, or delegate builder to modify this PR.',
+          pr_url: 'https://github.com/acme/repo/pull/852',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+
+        const snapshot = {
+          url: extTask.pr_url,
+          number: 852,
+          title: 'Scoped External PR',
+          state: 'OPEN',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          reviewDecision: 'CHANGES_REQUESTED',
+          headRefName: 'fix/ext',
+          baseRefName: 'main',
+          author: 'contributor',
+          ciSummary: 'failing',
+          checks: [],
+          failedChecks: [{ name: 'ci/tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null }],
+          pendingChecks: [],
+          reviews: [
+            {
+              id: 'rev-scope-1',
+              author: 'nsbayas',
+              state: 'CHANGES_REQUESTED',
+              body: 'Keep PR focused',
+              submittedAt: '2026-12-30T08:00:00Z',
+              url: null,
+            },
+          ],
+          comments: [],
+          unaddressedCommentCount: 0,
+          unaddressedComments: [],
+          latestUnaddressedComment: null,
+          latestFeedback: 'Keep PR focused',
+          fetchedAt: new Date().toISOString(),
+          error: null,
+        }
+
+        const watcher = createPrWatcher({
+          db,
+          emit: () => {},
+          getCurrentUserFn: async () => null,
+          fetchPrStatusFn: async () => snapshot,
+        })
+
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(extTask.id)?.isOwnPr, null)
+        assert.equal(db.listApprovals(project.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listNotifications().length, 0)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  describe('headRefOid and getFreshStatus', () => {
+    it('populates headRefOid from fetchPrStatus and normalizes missing values to null', async () => {
+      const withSha = await fetchPrStatus('/tmp/repo', 'https://github.com/acme/owlery/pull/77', {
+        execFn: async (_file, args) => {
+          if (args[0] === 'api') return { stdout: '[]', stderr: '' }
+          return {
+            stdout: JSON.stringify({
+              number: 77,
+              title: 'With SHA',
+              url: 'https://github.com/acme/owlery/pull/77',
+              state: 'OPEN',
+              isDraft: false,
+              mergeable: 'MERGEABLE',
+              reviewDecision: null,
+              headRefName: 'feat/sha',
+              baseRefName: 'main',
+              headRefOid: '  abc123def456  ',
+              statusCheckRollup: [],
+              reviews: [],
+              comments: [],
+            }),
+            stderr: '',
+          }
+        },
+      })
+      assert.equal(withSha.headRefOid, 'abc123def456')
+
+      const withoutSha = await fetchPrStatus('/tmp/repo', 'https://github.com/acme/owlery/pull/78', {
+        execFn: async (_file, args) => {
+          if (args[0] === 'api') return { stdout: '[]', stderr: '' }
+          return {
+            stdout: JSON.stringify({
+              number: 78,
+              title: 'Without SHA',
+              url: 'https://github.com/acme/owlery/pull/78',
+              state: 'OPEN',
+              isDraft: false,
+              mergeable: 'MERGEABLE',
+              reviewDecision: null,
+              headRefName: 'feat/no-sha',
+              baseRefName: 'main',
+              headRefOid: '   ',
+              statusCheckRollup: [],
+              reviews: [],
+              comments: [],
+            }),
+            stderr: '',
+          }
+        },
+      })
+      assert.equal(withoutSha.headRefOid, null)
+    })
+
+    it('getFreshStatus returns cached snapshot within maxAgeMs, refreshes when stale, and falls back to cached on error', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'FreshRepo', path: '/tmp/fresh-repo' })
+        const task = db.createTask({
+          project_id: project.id,
+          title: 'PR #99: Freshness',
+          pr_url: 'https://github.com/acme/repo/pull/99',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+
+        let fetchCalls = 0
+        let mode = 'ok-1'
+        const watcher = createPrWatcher({
+          db,
+          emit: () => {},
+          getCurrentUserFn: async () => 'me',
+          fetchPrStatusFn: async () => {
+            fetchCalls += 1
+            if (mode === 'ok-1') {
+              return makeSnapshot({
+                url: task.pr_url,
+                number: 99,
+                headRefOid: 'sha-1',
+                fetchedAt: new Date().toISOString(),
+              })
+            }
+            if (mode === 'ok-stale') {
+              return makeSnapshot({
+                url: task.pr_url,
+                number: 99,
+                headRefOid: 'sha-stale',
+                fetchedAt: new Date(Date.now() - 60_000).toISOString(),
+              })
+            }
+            if (mode === 'ok-2') {
+              return makeSnapshot({
+                url: task.pr_url,
+                number: 99,
+                headRefOid: 'sha-2',
+                fetchedAt: new Date().toISOString(),
+              })
+            }
+            throw new Error('gh network failure')
+          },
+        })
+
+        // Empty cache triggers refresh
+        const first = await watcher.getFreshStatus(task.id, 30_000)
+        assert.equal(fetchCalls, 1)
+        assert.equal(first?.headRefOid, 'sha-1')
+
+        // Fresh cache hit does not trigger refresh
+        const second = await watcher.getFreshStatus(task.id, 30_000)
+        assert.equal(fetchCalls, 1)
+        assert.equal(second?.headRefOid, 'sha-1')
+
+        // Seed a stale cached entry, then verify getFreshStatus refreshes it
+        mode = 'ok-stale'
+        await watcher.refreshTask(task.id)
+        assert.equal(fetchCalls, 2)
+
+        mode = 'ok-2'
+        const refreshed = await watcher.getFreshStatus(task.id, 30_000)
+        assert.equal(fetchCalls, 3)
+        assert.equal(refreshed?.headRefOid, 'sha-2')
+
+        // Error during stale refresh falls back to last cached snapshot
+        mode = 'error'
+        const fallback = await watcher.getFreshStatus(task.id, -1)
+        assert.equal(fetchCalls, 4)
+        assert.equal(fallback?.headRefOid, 'sha-2')
+        assert.equal(fallback?.error, null)
+
+        // Error when cache has never been populated still returns error snapshot with headRefOid: null
+        const task2 = db.createTask({
+          project_id: project.id,
+          title: 'PR #100: Missing cache',
+          pr_url: 'https://github.com/acme/repo/pull/100',
+          created_at: '2026-01-01T00:00:00Z',
+        })
+        const missingCacheErr = await watcher.getFreshStatus(task2.id, 30_000)
+        assert.equal(fetchCalls, 5)
+        assert.equal(missingCacheErr?.headRefOid, null)
+        assert.match(missingCacheErr?.error ?? '', /gh network failure/)
       } finally {
         db.close()
       }

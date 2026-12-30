@@ -18,9 +18,20 @@ import {
   buildPrompt,
   parseOrchestratorActions,
 } from './bob.ts'
-import type { ActiveWorkerSnapshot, BobRunner, OrchestratorAction, WorkflowContext } from './bob.ts'
-import { createTaskWorktreeAsync, getWorktreeGitStatusAsync } from './worktree.ts'
+import type {
+  ActiveWorkerSnapshot,
+  BobRunner,
+  OrchestratorAction,
+  PrWorktreeStatus,
+  WorkflowContext,
+} from './bob.ts'
+import {
+  createTaskWorktreeAsync,
+  getWorktreeGitStatusAsync,
+  syncTaskWorktreeForPrAsync,
+} from './worktree.ts'
 import { extractPrRefFromText } from './github.ts'
+import type { PrStatusSnapshot } from './github.ts'
 
 const PR_URL_RE = /https:\/\/github\.com\/[^\s)\]>]+\/pull\/\d+/i
 const ORCHESTRATOR_ROTATE_EVERY_TURNS = 20
@@ -35,6 +46,11 @@ export interface SseEvent {
   payload?: unknown
 }
 
+export type PrStatusProvider = (
+  taskId: string,
+  opts?: { fresh?: boolean; maxAgeMs?: number },
+) => Promise<PrStatusSnapshot | null>
+
 export interface EventBusOptions {
   db: OwleryDb
   runner: BobRunner
@@ -43,6 +59,7 @@ export interface EventBusOptions {
   emit?: (event: SseEvent) => void
   worktreeRoot?: string
   orchestratorDebounceMs?: number
+  getPrStatus?: PrStatusProvider
 }
 
 interface QueuedTask {
@@ -200,7 +217,27 @@ export function createEventBus(options: EventBusOptions) {
   const orchestratorCancelledRunIds = new Set<string>()
   const activeRunIdsByAgent = new Map<string, Set<string>>()
   const reservedCostByRunId = new Map<string, { taskId: string; reservedUsd: number }>()
+  let prStatusProvider: PrStatusProvider | null = options.getPrStatus ?? null
   let shuttingDown = false
+
+  async function resolvePrStatus(
+    taskId: string,
+    opts?: { fresh?: boolean; maxAgeMs?: number },
+  ): Promise<PrStatusSnapshot | null> {
+    if (!prStatusProvider) return null
+    try {
+      return await prStatusProvider(taskId, opts)
+    } catch (err) {
+      console.error(`[events] failed to resolve PR status task=${taskId}:`, err)
+      return null
+    }
+  }
+
+  function computeReadOnlyPr(task: Task): boolean {
+    if (!task.pr_url) return false
+    const activeWf = db.getTaskWorkflow(task.id)
+    return Boolean(activeWf && !activeWf.steps.some((s) => s.agent.toLowerCase() === 'builder'))
+  }
 
   function clearOrchestratorDebounceTimer(taskId: string): void {
     const timer = orchestratorDebounceTimers.get(taskId)
@@ -832,6 +869,10 @@ export function createEventBus(options: EventBusOptions) {
           ? db.getLastOrchestratorRunStartedAt(activeTask.id, resumeSessionId)
           : null
 
+        const prStatus = activeTask.pr_url?.trim()
+          ? await resolvePrStatus(activeTask.id, { fresh: false })
+          : null
+
         const buildBaseInput = (repairError?: string | null) => ({
           project,
           task: activeTask,
@@ -844,6 +885,7 @@ export function createEventBus(options: EventBusOptions) {
           pendingNotices: filteredNotices,
           repairError: repairError ?? null,
           lastOrchestratorTurnAt,
+          prStatus,
         })
 
         const fullPrompt = buildOrchestratorPrompt(buildBaseInput())
@@ -1724,8 +1766,9 @@ export function createEventBus(options: EventBusOptions) {
     }
 
     const task = taskId ? db.getTask(taskId) : null
+    const existingTaskSession = taskId ? db.getTaskSession(taskId, agent.id) : null
     const sessionId = taskId
-      ? (db.getTaskSession(taskId, agent.id)?.bob_session_id ?? null)
+      ? (existingTaskSession?.bob_session_id ?? null)
       : agent.bob_session_id
 
     const projectMemories = db.listProjectMemories(agent.project_id)
@@ -1753,6 +1796,7 @@ export function createEventBus(options: EventBusOptions) {
       workflowContext: workflowContext ?? null,
       lastRunCutoff,
       isOrchestratorDelegation: Boolean(taskId && !workflowContext && promptOverride),
+      lastPrHeadSha: existingTaskSession?.last_pr_head_sha ?? null,
     }
     const prompt = sessionId
       ? buildContinuationPrompt(promptInput)
@@ -1861,13 +1905,9 @@ export function createEventBus(options: EventBusOptions) {
           continue
         }
 
+        let createdWorktreeThisRun = false
         if (task && task.worktree_path === null) {
-          const activeWf = db.getTaskWorkflow(task.id)
-          const readOnlyPr = Boolean(
-            task.pr_url &&
-              activeWf &&
-              !activeWf.steps.some((s) => s.agent.toLowerCase() === 'builder'),
-          )
+          const readOnlyPr = computeReadOnlyPr(task)
           const { worktreePath, branchName, setupError } = await createTaskWorktreeAsync(
             project.path,
             task.id,
@@ -1876,6 +1916,7 @@ export function createEventBus(options: EventBusOptions) {
             task.branch_name,
             { prUrl: task.pr_url, readOnlyPr, setupCommand: project.worktree_setup_command },
           )
+          createdWorktreeThisRun = Boolean(worktreePath)
           if (worktreePath || branchName) {
             task =
               db.updateTask(task.id, {
@@ -2001,10 +2042,56 @@ export function createEventBus(options: EventBusOptions) {
           }
         }
 
+        let prStatus: PrStatusSnapshot | null = null
+        let prWorktreeStatus: PrWorktreeStatus | null = null
+        if (item.taskId && task?.pr_url?.trim()) {
+          prStatus = await resolvePrStatus(task.id, { fresh: true, maxAgeMs: 30_000 })
+          if (task.worktree_path) {
+            const readOnlyPr = computeReadOnlyPr(task)
+            prWorktreeStatus = await syncTaskWorktreeForPrAsync(task.worktree_path, {
+              prUrl: task.pr_url,
+              readOnlyPr,
+              targetHeadSha: prStatus?.headRefOid ?? null,
+              fetchRemote: !createdWorktreeThisRun,
+            })
+          }
+          // Re-check run/task state after awaiting PR status / git sync.
+          const postPrRun = db.getRun(item.runId)
+          const postPrTask = db.getTask(item.taskId)
+          if (
+            shuttingDown ||
+            !postPrRun ||
+            postPrRun.status === 'cancelled' ||
+            !postPrTask ||
+            postPrTask.status === 'done'
+          ) {
+            releaseBudget(item.runId)
+            if (postPrRun && postPrRun.status === 'queued') {
+              const cancelled = db.updateRun(item.runId, {
+                status: 'cancelled',
+                error: shuttingDown
+                  ? 'Server shutting down'
+                  : 'Task was completed or deleted before execution',
+                finished_at: new Date().toISOString(),
+              })
+              if (cancelled) {
+                safeEmit({ type: 'run.updated', projectId: item.projectId, payload: cancelled })
+              }
+            }
+            if (item.workflowContext && !shuttingDown) {
+              pauseWorkflowIfActiveStepRun(item.taskId, item.runId, 'Step run cancelled')
+            }
+            reconcileAgentStatus(item.agentId, item.projectId)
+            continue
+          }
+          task = postPrTask
+        }
+
         // Rebuild prompt right before execution so the agent sees the latest board & memories.
         const lastRunCutoff = resumeSessionId
           ? getLastAgentRunCutoff(project.id, item.taskId, agent.id, item.runId)
           : null
+        const lastPrHeadSha = existingTaskSession?.last_pr_head_sha ?? null
         const promptInput = {
           project,
           agent,
@@ -2023,6 +2110,9 @@ export function createEventBus(options: EventBusOptions) {
           workflowContext: item.workflowContext ?? null,
           lastRunCutoff,
           isOrchestratorDelegation: Boolean(item.taskId && !item.workflowContext && item.promptOverride),
+          prStatus,
+          lastPrHeadSha,
+          prWorktreeStatus,
         }
         const fallbackPrompt = buildPrompt({
           ...promptInput,
@@ -2164,7 +2254,21 @@ export function createEventBus(options: EventBusOptions) {
               const nextCumulative = result.usedFreshFallback
                 ? result.sessionCostUsd
                 : Math.max(resumeCumulativeCostUsd, result.sessionCostUsd)
-              db.upsertTaskSession(item.taskId, agent.id, result.sessionId, nextCumulative)
+              const isSameSession =
+                !result.usedFreshFallback &&
+                Boolean(existingTaskSession) &&
+                existingTaskSession!.bob_session_id === result.sessionId
+              const nextPrHeadSha =
+                result.status === 'completed'
+                  ? (prStatus?.headRefOid ?? (isSameSession ? existingTaskSession!.last_pr_head_sha : null))
+                  : (isSameSession ? existingTaskSession!.last_pr_head_sha : null)
+              db.upsertTaskSession(
+                item.taskId,
+                agent.id,
+                result.sessionId,
+                nextCumulative,
+                nextPrHeadSha,
+              )
               taskUpdated = true
             } else if (
               result.status === 'failed' &&
@@ -3645,6 +3749,9 @@ export function createEventBus(options: EventBusOptions) {
     getOrchestratorLaneKey: makeOrchestratorLaneKey,
     getReservedTaskCost,
     hasActiveWorkersForTask,
+    setPrStatusProvider: (provider: PrStatusProvider | null) => {
+      prStatusProvider = provider
+    },
   }
 }
 

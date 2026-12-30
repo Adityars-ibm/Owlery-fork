@@ -34,6 +34,10 @@ export interface GitHubPullRequest {
   author: string
   reviewDecision: string | null
   updatedAt: string
+  ciSummary?: CiSummary
+  failedCheckCount?: number
+  pendingCheckCount?: number
+  mergeable?: string | null
 }
 
 export interface PrCheck {
@@ -82,6 +86,9 @@ export interface PrStatusSnapshot {
   reviewDecision: string | null
   headRefName: string
   baseRefName: string
+  headRefOid: string | null
+  author?: string
+  isOwnPr?: boolean | null
   ciSummary: CiSummary
   checks: PrCheck[]
   failedChecks: PrCheck[]
@@ -101,6 +108,7 @@ export interface GitHubQueueSnapshot {
   available: boolean
   issues: GitHubIssue[]
   prs: GitHubPullRequest[]
+  myPrs: GitHubPullRequest[]
   syncedAt: string | null
   error: string | null
   repo: string | null
@@ -142,6 +150,7 @@ export interface PrWatcher {
   start(): void
   stop(): void
   getCachedStatus(taskId: string): PrStatusSnapshot | null
+  getFreshStatus(taskId: string, maxAgeMs?: number): Promise<PrStatusSnapshot | null>
   refreshTask(taskId: string): Promise<PrStatusSnapshot | null>
   markCommentsSeen(taskId: string, seenAt: string): PrStatusSnapshot | null
   pollAll(): Promise<void>
@@ -189,7 +198,10 @@ const PENDING_STATUSES = new Set([
   'WAITING',
   'REQUESTED',
   'EXPECTED',
+  'ACTION_REQUIRED',
 ])
+
+const PR_WORKFLOW_EVENTS = new Set(['pull_request', 'pull_request_target', 'merge_group'])
 
 const defaultExecFn: ExecFileFn = async (file, args, options) => {
   const { stdout, stderr } = await execFileAsync(file, args, {
@@ -405,6 +417,106 @@ function computeCiSummary(
   if (failedChecks.length > 0) return 'failing'
   if (pendingChecks.length > 0) return 'pending'
   return 'passing'
+}
+
+function buildPrWorkflowRunsEndpoint(prUrl: string, headSha: string | null): string | null {
+  if (!headSha || !/^[0-9a-f]{7,64}$/i.test(headSha)) return null
+  const match = prUrl.match(/https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/\d+/i)
+  const encodedSha = encodeURIComponent(headSha)
+  if (match) {
+    return `repos/${match[1]}/${match[2]}/actions/runs?head_sha=${encodedSha}&per_page=100`
+  }
+  return `repos/{owner}/{repo}/actions/runs?head_sha=${encodedSha}&per_page=100`
+}
+
+function extractPendingWorkflowRunChecks(
+  rawPayload: unknown,
+  existingRawChecks: Record<string, unknown>[],
+): PrCheck[] {
+  let rawRuns: unknown[] = []
+  if (Array.isArray(rawPayload)) {
+    rawRuns = rawPayload
+  } else if (rawPayload && typeof rawPayload === 'object') {
+    const wfRuns = (rawPayload as Record<string, unknown>).workflow_runs
+    if (Array.isArray(wfRuns)) rawRuns = wfRuns
+  }
+  if (rawRuns.length === 0) return []
+
+  const existingWorkflowNames = new Set<string>()
+  for (const raw of existingRawChecks) {
+    if (typeof raw.workflowName === 'string' && raw.workflowName.trim()) {
+      existingWorkflowNames.add(raw.workflowName.trim().toLowerCase())
+    }
+  }
+
+  interface IndexedWorkflowRun {
+    run: Record<string, unknown>
+    name: string
+    ts: number | null
+    id: number
+  }
+  const latestByWorkflow = new Map<string, IndexedWorkflowRun>()
+
+  for (const item of rawRuns) {
+    if (!item || typeof item !== 'object') continue
+    const run = item as Record<string, unknown>
+    const event = typeof run.event === 'string' ? run.event.trim().toLowerCase() : ''
+    if (event && !PR_WORKFLOW_EVENTS.has(event)) continue
+
+    const name = (typeof run.name === 'string' && run.name.trim()) || 'workflow'
+    const key =
+      typeof run.workflow_id === 'number' && Number.isFinite(run.workflow_id)
+        ? `id:${run.workflow_id}`
+        : `name:${name.toLowerCase()}\0${event}`
+    const ts = parseCheckTimestampMs(run.updated_at ?? run.created_at)
+    const id = typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : -1
+    const candidate: IndexedWorkflowRun = { run, name, ts, id }
+
+    const existing = latestByWorkflow.get(key)
+    if (!existing) {
+      latestByWorkflow.set(key, candidate)
+      continue
+    }
+    const replace =
+      candidate.ts !== null && existing.ts !== null
+        ? candidate.ts !== existing.ts
+          ? candidate.ts > existing.ts
+          : candidate.id > existing.id
+        : candidate.ts !== null
+          ? true
+          : existing.ts !== null
+            ? false
+            : candidate.id > existing.id
+    if (replace) {
+      latestByWorkflow.set(key, candidate)
+    }
+  }
+
+  const pending: PrCheck[] = []
+  for (const entry of latestByWorkflow.values()) {
+    const status =
+      typeof entry.run.status === 'string' ? entry.run.status.trim().toUpperCase() : ''
+    const conclusion =
+      typeof entry.run.conclusion === 'string' ? entry.run.conclusion.trim().toUpperCase() : ''
+    const detailsUrl = normalizeNullableString(entry.run.html_url)
+
+    if (status === 'ACTION_REQUIRED' || conclusion === 'ACTION_REQUIRED') {
+      pending.push({
+        name: entry.name,
+        status: 'ACTION_REQUIRED',
+        conclusion: null,
+        detailsUrl,
+      })
+    } else if (PENDING_STATUSES.has(status) && !existingWorkflowNames.has(entry.name.toLowerCase())) {
+      pending.push({
+        name: entry.name,
+        status,
+        conclusion: null,
+        detailsUrl,
+      })
+    }
+  }
+  return pending
 }
 
 function parseReviews(raw: unknown): PrReview[] {
@@ -717,7 +829,7 @@ export async function listGitHubPrs(
     '--limit',
     String(limit),
     '--json',
-    'number,title,body,url,state,isDraft,headRefName,baseRefName,author,reviewDecision,updatedAt',
+    'number,title,body,url,state,isDraft,headRefName,baseRefName,author,reviewDecision,updatedAt,statusCheckRollup,mergeable',
   ]
   if (filter === 'review-requested') {
     args.push('--search', 'review-requested:@me')
@@ -731,19 +843,34 @@ export async function listGitHubPrs(
 
   return parsed
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item) => ({
-      number: Number(item.number ?? 0),
-      title: typeof item.title === 'string' ? item.title : '',
-      body: typeof item.body === 'string' ? item.body : '',
-      url: typeof item.url === 'string' ? item.url : '',
-      state: typeof item.state === 'string' ? item.state : '',
-      isDraft: Boolean(item.isDraft),
-      headRefName: typeof item.headRefName === 'string' ? item.headRefName : '',
-      baseRefName: typeof item.baseRefName === 'string' ? item.baseRefName : '',
-      author: extractAuthor(item.author),
-      reviewDecision: normalizeNullableString(item.reviewDecision),
-      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
-    }))
+    .map((item) => {
+      const rollupRaw = Array.isArray(item.statusCheckRollup) ? item.statusCheckRollup : []
+      const rawCheckItems = rollupRaw.filter(
+        (entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'),
+      )
+      const checks = dedupeCheckItems(rawCheckItems)
+      const failedChecks = checks.filter(isFailedCheck)
+      const pendingChecks = checks.filter(isPendingCheck)
+      const ciSummary = computeCiSummary(checks, failedChecks, pendingChecks)
+
+      return {
+        number: Number(item.number ?? 0),
+        title: typeof item.title === 'string' ? item.title : '',
+        body: typeof item.body === 'string' ? item.body : '',
+        url: typeof item.url === 'string' ? item.url : '',
+        state: typeof item.state === 'string' ? item.state : '',
+        isDraft: Boolean(item.isDraft),
+        headRefName: typeof item.headRefName === 'string' ? item.headRefName : '',
+        baseRefName: typeof item.baseRefName === 'string' ? item.baseRefName : '',
+        author: extractAuthor(item.author),
+        reviewDecision: normalizeNullableString(item.reviewDecision),
+        updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+        ciSummary,
+        failedCheckCount: failedChecks.length,
+        pendingCheckCount: pendingChecks.length,
+        mergeable: normalizeNullableString(item.mergeable),
+      }
+    })
 }
 
 export async function findLinkedPrForIssue(
@@ -821,7 +948,7 @@ export async function fetchPrStatus(
     'view',
     prUrlOrNumber,
     '--json',
-    'number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,statusCheckRollup,reviews,comments',
+    'number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,headRefOid,author,statusCheckRollup,reviews,comments',
   ]
 
   const { stdout } = await execFn(ghBin, args, { cwd: repoPath, timeout: DEFAULT_TIMEOUT_MS })
@@ -833,31 +960,55 @@ export async function fetchPrStatus(
   )
   const checks: PrCheck[] = dedupeCheckItems(rawCheckItems)
 
-  const failedChecks = checks.filter(isFailedCheck)
-  const pendingChecks = checks.filter(isPendingCheck)
-  const ciSummary = computeCiSummary(checks, failedChecks, pendingChecks)
-
   const reviews = parseReviews(raw.reviews)
   const conversationComments = parseComments(raw.comments)
   const latestFeedback = computeLatestFeedback(reviews, conversationComments)
 
   const resolvedUrl = typeof raw.url === 'string' && raw.url ? raw.url : prUrlOrNumber
   const resolvedNumber = Number(raw.number ?? extractPrNumberFromUrl(prUrlOrNumber))
+  const headSha = normalizeNullableString(raw.headRefOid)
 
-  let inlineComments: PrCommentSummary[] = []
   const inlineEndpoint = buildPrInlineCommentsEndpoint(resolvedUrl, resolvedNumber)
-  if (inlineEndpoint) {
-    try {
-      const { stdout: inlineStdout } = await execFn(ghBin, ['api', inlineEndpoint], {
-        cwd: repoPath,
-        timeout: DEFAULT_TIMEOUT_MS,
-      })
-      const inlineParsed: unknown = inlineStdout.trim() ? JSON.parse(inlineStdout) : []
-      inlineComments = parseInlineComments(inlineParsed)
-    } catch {
-      inlineComments = []
+  const workflowRunsEndpoint = buildPrWorkflowRunsEndpoint(resolvedUrl, headSha)
+
+  const [inlineComments, pendingWorkflowChecks] = await Promise.all([
+    inlineEndpoint
+      ? execFn(ghBin, ['api', inlineEndpoint], {
+          cwd: repoPath,
+          timeout: DEFAULT_TIMEOUT_MS,
+        })
+          .then(({ stdout: inlineStdout }) => {
+            const inlineParsed: unknown = inlineStdout.trim() ? JSON.parse(inlineStdout) : []
+            return parseInlineComments(inlineParsed)
+          })
+          .catch(() => [] as PrCommentSummary[])
+      : Promise.resolve([] as PrCommentSummary[]),
+    workflowRunsEndpoint
+      ? execFn(ghBin, ['api', workflowRunsEndpoint], {
+          cwd: repoPath,
+          timeout: DEFAULT_TIMEOUT_MS,
+        })
+          .then(({ stdout: runsStdout }) => {
+            const runsParsed: unknown = runsStdout.trim() ? JSON.parse(runsStdout) : {}
+            return extractPendingWorkflowRunChecks(runsParsed, rawCheckItems)
+          })
+          .catch(() => [] as PrCheck[])
+      : Promise.resolve([] as PrCheck[]),
+  ])
+
+  for (const wfCheck of pendingWorkflowChecks) {
+    const wfNameLower = wfCheck.name.toLowerCase()
+    const duplicate = checks.some(
+      (c) => c.name.toLowerCase() === wfNameLower && c.status.toUpperCase() === wfCheck.status.toUpperCase(),
+    )
+    if (!duplicate) {
+      checks.push(wfCheck)
     }
   }
+
+  const failedChecks = checks.filter(isFailedCheck)
+  const pendingChecks = checks.filter(isPendingCheck)
+  const ciSummary = computeCiSummary(checks, failedChecks, pendingChecks)
 
   const comments = combinePrComments(
     conversationComments,
@@ -876,6 +1027,8 @@ export async function fetchPrStatus(
     reviewDecision: normalizeNullableString(raw.reviewDecision),
     headRefName: typeof raw.headRefName === 'string' ? raw.headRefName : '',
     baseRefName: typeof raw.baseRefName === 'string' ? raw.baseRefName : '',
+    headRefOid: headSha,
+    author: extractAuthor(raw.author),
     ciSummary,
     checks,
     failedChecks,
@@ -984,6 +1137,18 @@ function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
     key: buildFingerprintKey(base),
   }
 }
+
+function resolveIsOwnPr(
+  snapshotAuthor: string | undefined,
+  currentUser: string | null,
+): boolean | null {
+  const authorNorm = typeof snapshotAuthor === 'string' ? snapshotAuthor.trim().toLowerCase() : ''
+  const userNorm = typeof currentUser === 'string' ? currentUser.trim().toLowerCase() : ''
+  if (!authorNorm || !userNorm) return null
+  return authorNorm === userNorm
+}
+
+const EXTERNAL_PR_SCOPE_RE = /Review Mode:\s*External PR review/i
 
 export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   const { db, emit } = options
@@ -1121,6 +1286,19 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     )
   }
 
+  function isExternalPrTask(taskId: string, snapshot: PrStatusSnapshot): boolean {
+    if (snapshot.isOwnPr === false) return true
+    try {
+      const scope = db.getTask?.(taskId)?.scope
+      if (typeof scope === 'string' && EXTERNAL_PR_SCOPE_RE.test(scope)) {
+        return true
+      }
+    } catch {
+      // Partial or mock db objects may omit getTask.
+    }
+    return false
+  }
+
   function handleTransitions(
     projectId: string,
     taskId: string,
@@ -1136,6 +1314,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     }
 
     const isOpenPr = next.state !== 'MERGED' && next.state !== 'CLOSED'
+    const isExternalPr = isExternalPrTask(taskId, snapshot)
     const prLabel = snapshot.number > 0 ? `PR #${snapshot.number}` : 'PR'
     let taskTitle: string | null = null
     try {
@@ -1148,7 +1327,8 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       isOpenPr && next.failedKey !== '' && next.failedKey !== (prev?.failedKey ?? '')
     const deferCiFailure =
       hasNewCiFailure &&
-      (snapshot.pendingChecks.length > 0 || options.isTaskWorkerActiveFn?.(taskId) === true)
+      (snapshot.pendingChecks.some((c) => c.status.toUpperCase() !== 'ACTION_REQUIRED') ||
+        options.isTaskWorkerActiveFn?.(taskId) === true)
 
     let nextToStore: PrFingerprint
     if (deferCiFailure) {
@@ -1204,7 +1384,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     }
 
     // 2. New CI failure (deferred while checks are pending or task worker is active)
-    if (hasNewCiFailure && !deferCiFailure) {
+    if (!isExternalPr && hasNewCiFailure && !deferCiFailure) {
       const title = `CI failed on ${prLabel}`
       if (!hasPendingApproval(projectId, taskId, title)) {
         const checkNames = snapshot.failedChecks.map((c) => c.name)
@@ -1262,7 +1442,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         (next.reviewDecision === 'CHANGES_REQUESTED' &&
           prev?.reviewDecision !== 'CHANGES_REQUESTED'))
 
-    if (isNewChangesRequested) {
+    if (!isExternalPr && isNewChangesRequested) {
       const latestCr = findLatestChangesRequestedReview(snapshot.reviews)
       const title = `Changes requested on ${prLabel}`
       const skipForLegacyUpgrade =
@@ -1358,7 +1538,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       next.unaddressedKey !== '' &&
       next.unaddressedKey !== (prev?.unaddressedKey ?? '') &&
       (snapshot.unaddressedComments?.length ?? 0) > 0
-    if (hasNewUnaddressedComments) {
+    if (!isExternalPr && hasNewUnaddressedComments) {
       const latest = snapshot.unaddressedComments[0]
       const count = snapshot.unaddressedComments.length
       emitNotification({
@@ -1400,7 +1580,11 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         return null
       }
       const seenCutoff = currentTask.pr_comments_seen_at ?? currentTask.created_at
-      const snapshot = applyUnaddressedToSnapshot(rawSnapshot, seenCutoff, currentUser)
+      const isOwnPr = resolveIsOwnPr(rawSnapshot.author, currentUser)
+      const snapshot: PrStatusSnapshot = {
+        ...applyUnaddressedToSnapshot(rawSnapshot, seenCutoff, currentUser),
+        isOwnPr,
+      }
       cache.set(task.id, snapshot)
       emit({
         type: 'task.pr_status',
@@ -1433,6 +1617,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
             reviewDecision: null,
             headRefName: task.branch_name ?? '',
             baseRefName: '',
+            headRefOid: null,
             ciSummary: 'none',
             checks: [],
             failedChecks: [],
@@ -1544,10 +1729,33 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     return cache.get(taskId) ?? null
   }
 
+  async function getFreshStatus(
+    taskId: string,
+    maxAgeMs = 30_000,
+  ): Promise<PrStatusSnapshot | null> {
+    const cached = cache.get(taskId)
+    if (cached && !cached.error) {
+      const fetchedMs = Date.parse(cached.fetchedAt)
+      if (Number.isFinite(fetchedMs) && Date.now() - fetchedMs <= maxAgeMs) {
+        return cached
+      }
+    }
+    try {
+      const refreshed = await refreshTask(taskId)
+      if (refreshed && refreshed.error && cached && !cached.error) {
+        return cached
+      }
+      return refreshed ?? cached ?? null
+    } catch {
+      return cached ?? null
+    }
+  }
+
   return {
     start,
     stop,
     getCachedStatus,
+    getFreshStatus,
     refreshTask,
     markCommentsSeen,
     pollAll,
@@ -1568,6 +1776,7 @@ function buildQueueFingerprint(snapshot: GitHubQueueSnapshot): string {
     error: snapshot.error,
     issues: snapshot.issues,
     prs: snapshot.prs,
+    myPrs: snapshot.myPrs,
   })
 }
 
@@ -1627,12 +1836,13 @@ export function createGitHubQueueWatcher(
           available: false,
           issues: [],
           prs: [],
+          myPrs: [],
           syncedAt: null,
           error: null,
           repo: project.github_issues_repo,
         }
       } else {
-        const [issuesRes, prsRes] = await Promise.allSettled([
+        const [issuesRes, prsRes, myPrsRes] = await Promise.allSettled([
           listIssuesFn(project.path, {
             assignee: '@me',
             state: 'open',
@@ -1643,6 +1853,13 @@ export function createGitHubQueueWatcher(
           }),
           listPrsFn(project.path, {
             filter: 'review-requested',
+            state: 'open',
+            limit: queueLimit,
+            ghBin,
+            execFn,
+          }),
+          listPrsFn(project.path, {
+            filter: 'mine',
             state: 'open',
             limit: queueLimit,
             ghBin,
@@ -1665,11 +1882,19 @@ export function createGitHubQueueWatcher(
           errors.push(formatError(prsRes.reason))
         }
 
+        let myPrs: GitHubPullRequest[] = []
+        if (myPrsRes.status === 'fulfilled') {
+          myPrs = myPrsRes.value
+        } else {
+          errors.push(formatError(myPrsRes.reason))
+        }
+
         snapshot = {
           projectId,
           available: true,
           issues,
           prs,
+          myPrs,
           syncedAt: new Date().toISOString(),
           error: errors.length > 0 ? errors.join('; ') : null,
           repo: project.github_issues_repo,

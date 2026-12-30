@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, FileCode2 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   buildVscodeUrl,
+  classifyBlockquoteCallout,
   parseMarkdownBlocks,
   type BlockNode,
   type InlineNode,
@@ -342,11 +343,32 @@ function renderBlocks(
             </table>
           </div>
         );
-      case 'blockquote':
+      case 'blockquote': {
+        const calloutKind = classifyBlockquoteCallout(block.children);
+        const calloutClass =
+          calloutKind === 'tldr-success'
+            ? 'md-blockquote md-callout-tldr md-callout-success'
+            : calloutKind === 'tldr-info'
+              ? 'md-blockquote md-callout-tldr md-callout-info'
+              : calloutKind === 'attention'
+                ? 'md-blockquote md-callout-attention'
+                : 'md-blockquote';
         return (
-          <blockquote key={key} className="md-blockquote">
+          <blockquote key={key} className={calloutClass}>
             {renderBlocks(block.children, knownAgentNames, projectPath, `${key}-q`)}
           </blockquote>
+        );
+      }
+      case 'details':
+        return (
+          <details key={key} className="md-details">
+            <summary className="md-details-summary">
+              {renderInlineNodes(block.summary, knownAgentNames, projectPath, `${key}-s`)}
+            </summary>
+            <div className="md-details-body">
+              {renderBlocks(block.children, knownAgentNames, projectPath, `${key}-d`)}
+            </div>
+          </details>
         );
       case 'list': {
         if (block.ordered) {

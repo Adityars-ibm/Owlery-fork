@@ -39,7 +39,7 @@ import {
   type Workflow,
 } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
-import { hasUnaddressedChangesRequested } from './prStatusUtils';
+import { getPendingCiLabel, hasUnaddressedChangesRequested } from './prStatusUtils';
 import './project-board.css';
 
 interface ProjectBoardProps {
@@ -63,7 +63,7 @@ interface ProjectBoardProps {
   onError: (err: unknown) => void;
 }
 
-type QueueFilter = 'all' | 'issues' | 'prs';
+type QueueFilter = 'all' | 'my-prs' | 'reviews' | 'issues';
 
 type QueueEntry =
   | {
@@ -74,12 +74,26 @@ type QueueEntry =
       updatedTs: number;
     }
   | {
-      kind: 'pr';
+      kind: 'my-pr';
+      key: string;
+      pr: GitHubPullRequest;
+      doneTask: Task | null;
+      updatedTs: number;
+    }
+  | {
+      kind: 'review-pr';
       key: string;
       pr: GitHubPullRequest;
       doneTask: Task | null;
       updatedTs: number;
     };
+
+function shouldPromoteMyPr(pr: GitHubPullRequest): boolean {
+  return (
+    pr.ciSummary === 'failing' ||
+    pr.reviewDecision?.toUpperCase() === 'CHANGES_REQUESTED'
+  );
+}
 
 function normalizeUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -319,9 +333,34 @@ export function ProjectBoard({
     return { openTaskUrls: openUrls, doneTaskByUrl: doneMap };
   }, [projectTasks]);
 
-  const allQueueEntries = useMemo<QueueEntry[]>(() => {
-    if (!queue || !queue.available) return [];
+  const { allQueueEntries, promotedMyPrs } = useMemo<{
+    allQueueEntries: QueueEntry[];
+    promotedMyPrs: GitHubPullRequest[];
+  }>(() => {
+    if (!queue || !queue.available) {
+      return { allQueueEntries: [], promotedMyPrs: [] };
+    }
     const entries: QueueEntry[] = [];
+    const promoted: GitHubPullRequest[] = [];
+    const myPrUrls = new Set<string>();
+
+    for (const pr of queue.myPrs ?? []) {
+      const norm = normalizeUrl(pr.url);
+      if (norm) myPrUrls.add(norm);
+      if (norm && openTaskUrls.has(norm)) continue;
+      const doneTask = norm ? doneTaskByUrl.get(norm) ?? null : null;
+      if (!doneTask && shouldPromoteMyPr(pr)) {
+        promoted.push(pr);
+        continue;
+      }
+      entries.push({
+        kind: 'my-pr',
+        key: `my-pr-${pr.number}`,
+        pr,
+        doneTask,
+        updatedTs: Date.parse(pr.updatedAt) || 0,
+      });
+    }
 
     for (const issue of queue.issues ?? []) {
       const norm = normalizeUrl(issue.url);
@@ -338,11 +377,11 @@ export function ProjectBoard({
 
     for (const pr of queue.prs ?? []) {
       const norm = normalizeUrl(pr.url);
-      if (norm && openTaskUrls.has(norm)) continue;
+      if (norm && (openTaskUrls.has(norm) || myPrUrls.has(norm))) continue;
       const doneTask = norm ? doneTaskByUrl.get(norm) ?? null : null;
       entries.push({
-        kind: 'pr',
-        key: `pr-${pr.number}`,
+        kind: 'review-pr',
+        key: `review-pr-${pr.number}`,
         pr,
         doneTask,
         updatedTs: Date.parse(pr.updatedAt) || 0,
@@ -350,22 +389,29 @@ export function ProjectBoard({
     }
 
     entries.sort((a, b) => b.updatedTs - a.updatedTs);
-    return entries;
+    promoted.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    return { allQueueEntries: entries, promotedMyPrs: promoted };
   }, [queue, openTaskUrls, doneTaskByUrl]);
+
+  const queueMyPrCount = useMemo(
+    () => allQueueEntries.filter((e) => e.kind === 'my-pr').length,
+    [allQueueEntries]
+  );
+
+  const queueReviewPrCount = useMemo(
+    () => allQueueEntries.filter((e) => e.kind === 'review-pr').length,
+    [allQueueEntries]
+  );
 
   const queueIssueCount = useMemo(
     () => allQueueEntries.filter((e) => e.kind === 'issue').length,
     [allQueueEntries]
   );
 
-  const queuePrCount = useMemo(
-    () => allQueueEntries.filter((e) => e.kind === 'pr').length,
-    [allQueueEntries]
-  );
-
   const visibleQueueEntries = useMemo(() => {
+    if (queueFilter === 'my-prs') return allQueueEntries.filter((e) => e.kind === 'my-pr');
+    if (queueFilter === 'reviews') return allQueueEntries.filter((e) => e.kind === 'review-pr');
     if (queueFilter === 'issues') return allQueueEntries.filter((e) => e.kind === 'issue');
-    if (queueFilter === 'prs') return allQueueEntries.filter((e) => e.kind === 'pr');
     return allQueueEntries;
   }, [allQueueEntries, queueFilter]);
 
@@ -433,7 +479,7 @@ export function ProjectBoard({
     const wfId =
       entry.kind === 'issue'
         ? defaultWorkflowForIssue(entry.issue, workflows)
-        : defaultWorkflowForPr(workflows);
+        : defaultWorkflowForPr(workflows, entry.kind === 'my-pr');
     setSelectedWorkflowId(wfId);
     setAutoStartWorkflow(Boolean(wfId));
     setExpandedQueueKey(entry.key);
@@ -489,9 +535,17 @@ export function ProjectBoard({
         const pr = entry.pr;
         const title = `PR #${pr.number}: ${pr.title}`;
         const description = summarizeBody(pr.body);
+        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
+        const shouldAddress =
+          entry.kind === 'my-pr' ||
+          Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
         const scopeLines = [
           `GitHub PR: ${pr.url}`,
           `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
+          pr.author ? `Author: @${pr.author}` : '',
+          !shouldAddress
+            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or delegate builder to modify this PR.'
+            : '',
           pr.body.trim() ? `\n${pr.body.trim()}` : '',
         ].filter(Boolean);
         created = await createTask(project.id, {
@@ -503,11 +557,9 @@ export function ProjectBoard({
           branch_name: pr.headRefName,
           createWorktree: false,
         });
-        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
-        const shouldAddress = Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
         kickoffPrompt = shouldAddress
           ? `Address review comments and CI status on GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`
-          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
+          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName})${pr.author ? ` by @${pr.author}` : ''}: ${pr.title}\n${pr.url}\nThis is someone else's PR — perform a read-only review for the user. Do NOT edit files, commit, push, or modify the PR.`;
       }
 
       let attachedWf: TaskWorkflow | null = null;
@@ -526,6 +578,53 @@ export function ProjectBoard({
       linkedPrReqIdRef.current += 1;
       setLinkedPrEntry(null);
       setExpandedQueueKey(null);
+      onTaskCreated(attachedWf ? { ...created, workflow: attachedWf } : created, attachedWf);
+    } catch (err) {
+      onError(err);
+    } finally {
+      setStartingKey(null);
+    }
+  };
+
+  const handleFixPromotedPr = async (pr: GitHubPullRequest) => {
+    const key = `promoted-my-pr-${pr.number}`;
+    if (startingKey) return;
+    setStartingKey(key);
+    try {
+      const title = `PR #${pr.number}: ${pr.title}`;
+      const description = summarizeBody(pr.body);
+      const scopeLines = [
+        `GitHub PR: ${pr.url}`,
+        `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
+        pr.author ? `Author: @${pr.author}` : '',
+        pr.body.trim() ? `\n${pr.body.trim()}` : '',
+      ].filter(Boolean);
+      const created = await createTask(project.id, {
+        title,
+        description,
+        scope: scopeLines.join('\n'),
+        source_url: pr.url,
+        pr_url: pr.url,
+        branch_name: pr.headRefName,
+        createWorktree: false,
+      });
+
+      const wfId = defaultWorkflowForPr(workflows, true);
+      const kickoffPrompt = `Address review comments and CI status on GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
+
+      let attachedWf: TaskWorkflow | null = null;
+      if (wfId) {
+        try {
+          attachedWf = await attachTaskWorkflow(created.id, {
+            workflow_id: wfId,
+            auto_start: true,
+            initial_prompt: kickoffPrompt,
+          });
+        } catch (wfErr) {
+          onError(wfErr);
+        }
+      }
+
       onTaskCreated(attachedWf ? { ...created, workflow: attachedWf } : created, attachedWf);
     } catch (err) {
       onError(err);
@@ -613,7 +712,67 @@ export function ProjectBoard({
       return (
         <span className="pb-pill warning">
           <Clock size={11} />
-          CI Pending
+          {getPendingCiLabel(prStatus)}
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderQueuePrCiBadge = (pr: GitHubPullRequest) => {
+    if (!pr.ciSummary || pr.ciSummary === 'none') return null;
+    if (pr.ciSummary === 'passing') {
+      return (
+        <span className="pb-pill success">
+          <CheckCircle2 size={11} />
+          CI Passing
+        </span>
+      );
+    }
+    if (pr.ciSummary === 'failing') {
+      const count = pr.failedCheckCount ?? 0;
+      return (
+        <span className="pb-pill danger">
+          <XCircle size={11} />
+          {count > 0 ? `CI Failing (${count})` : 'CI Failing'}
+        </span>
+      );
+    }
+    if (pr.ciSummary === 'pending') {
+      const count = pr.pendingCheckCount ?? 0;
+      return (
+        <span className="pb-pill warning">
+          <Clock size={11} />
+          {count > 0 ? `CI Pending (${count})` : 'CI Pending'}
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderReviewDecisionBadge = (decision: string | null | undefined) => {
+    const upper = decision?.toUpperCase();
+    if (upper === 'APPROVED') {
+      return (
+        <span className="pb-pill success">
+          <CheckCircle2 size={11} />
+          Approved
+        </span>
+      );
+    }
+    if (upper === 'CHANGES_REQUESTED') {
+      return (
+        <span className="pb-pill danger">
+          <AlertTriangle size={11} />
+          Changes Requested
+        </span>
+      );
+    }
+    if (upper === 'REVIEW_REQUIRED') {
+      return (
+        <span className="pb-pill warning">
+          <Clock size={11} />
+          Review Required
         </span>
       );
     }
@@ -634,6 +793,7 @@ export function ProjectBoard({
   };
 
   const openCount = needsYouTasks.length + inProgressTasks.length;
+  const needsYouCount = needsYouTasks.length + promotedMyPrs.length;
 
   return (
     <div className="pb-root">
@@ -650,7 +810,7 @@ export function ProjectBoard({
           </div>
           <div className="pb-subtitle" title={project.path}>
             {openCount} open task{openCount === 1 ? '' : 's'}
-            {needsYouTasks.length > 0 ? ` · ${needsYouTasks.length} needing attention` : ''}
+            {needsYouCount > 0 ? ` · ${needsYouCount} needing attention` : ''}
             {project.path ? ` · ${project.path}` : ''}
           </div>
         </div>
@@ -711,17 +871,24 @@ export function ProjectBoard({
                 </button>
                 <button
                   type="button"
+                  className={`pb-filter-pill${queueFilter === 'my-prs' ? ' active' : ''}`}
+                  onClick={() => setQueueFilter('my-prs')}
+                >
+                  My PRs ({queueMyPrCount})
+                </button>
+                <button
+                  type="button"
+                  className={`pb-filter-pill${queueFilter === 'reviews' ? ' active' : ''}`}
+                  onClick={() => setQueueFilter('reviews')}
+                >
+                  Reviews ({queueReviewPrCount})
+                </button>
+                <button
+                  type="button"
                   className={`pb-filter-pill${queueFilter === 'issues' ? ' active' : ''}`}
                   onClick={() => setQueueFilter('issues')}
                 >
                   Issues ({queueIssueCount})
-                </button>
-                <button
-                  type="button"
-                  className={`pb-filter-pill${queueFilter === 'prs' ? ' active' : ''}`}
-                  onClick={() => setQueueFilter('prs')}
-                >
-                  PRs ({queuePrCount})
                 </button>
               </div>
             </div>
@@ -754,9 +921,11 @@ export function ProjectBoard({
                       <span>
                         {allQueueEntries.length === 0
                           ? 'Queue is clear — all open GitHub items are already tracked or none found.'
-                          : queueFilter === 'issues'
-                            ? 'No untracked open issues.'
-                            : 'No untracked open PRs.'}
+                          : queueFilter === 'my-prs'
+                            ? 'No untracked open PRs authored by you.'
+                            : queueFilter === 'reviews'
+                              ? 'No untracked PRs awaiting your review.'
+                              : 'No untracked open issues.'}
                       </span>
                     </div>
                   ) : (
@@ -824,7 +993,7 @@ export function ProjectBoard({
                                   </span>
                                 );
                               })}
-                            {entry.kind === 'pr' && (
+                            {entry.kind !== 'issue' && (
                               <>
                                 {entry.pr.isDraft && <span className="pb-label-pill">Draft</span>}
                                 {entry.pr.headRefName && (
@@ -835,6 +1004,20 @@ export function ProjectBoard({
                               </>
                             )}
                           </div>
+
+                          {entry.kind !== 'issue' && (
+                            <div className="pb-badges">
+                              <span
+                                className={`pb-pill ${
+                                  entry.kind === 'my-pr' ? 'kind-my-pr' : 'kind-review'
+                                }`}
+                              >
+                                {entry.kind === 'my-pr' ? 'My PR' : 'Review'}
+                              </span>
+                              {renderQueuePrCiBadge(entry.pr)}
+                              {renderReviewDecisionBadge(entry.pr.reviewDecision)}
+                            </div>
+                          )}
 
                           {entry.doneTask ? (
                             <div className="pb-done-reopen-row">
@@ -932,7 +1115,11 @@ export function ProjectBoard({
                                 className="btn btn-sm"
                                 onClick={() => handleExpandQueueItem(entry)}
                               >
-                                {entry.kind === 'issue' ? 'Start Task →' : 'Start Review →'}
+                                {entry.kind === 'issue'
+                                  ? 'Start Task →'
+                                  : entry.kind === 'my-pr'
+                                    ? 'Manage PR →'
+                                    : 'Start Review →'}
                               </button>
                             </div>
                           )}
@@ -947,7 +1134,7 @@ export function ProjectBoard({
 
           {/* Column 2: Needs You */}
           <section
-            className={`pb-column pb-col-needs-you${needsYouTasks.length > 0 ? ' has-items' : ''}`}
+            className={`pb-column pb-col-needs-you${needsYouCount > 0 ? ' has-items' : ''}`}
             aria-label="Needs You"
           >
             <div className="pb-column-header">
@@ -955,19 +1142,87 @@ export function ProjectBoard({
                 <div className="pb-column-title-group">
                   <ShieldAlert size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
                   <h2 className="pb-column-title">Needs You</h2>
-                  <span className="pb-column-count">{needsYouTasks.length}</span>
+                  <span className="pb-column-count">{needsYouCount}</span>
                 </div>
               </div>
             </div>
 
             <div className="pb-column-body">
-              {needsYouTasks.length === 0 ? (
+              {needsYouCount === 0 ? (
                 <div className="pb-column-empty">
                   <CheckCircle2 size={18} strokeWidth={ICON_STROKE} />
                   <span>Nothing waiting on you right now.</span>
                 </div>
               ) : (
-                needsYouTasks.map((task) => {
+                <>
+                  {promotedMyPrs.map((pr) => {
+                    const promoKey = `promoted-my-pr-${pr.number}`;
+                    const isStarting = startingKey === promoKey;
+
+                    return (
+                      <div
+                        key={promoKey}
+                        className="pb-card pb-card-attention pb-card-promoted-pr"
+                      >
+                        <div className="pb-badges">
+                          <span className="pb-pill kind-my-pr">
+                            <GitPullRequest size={11} />
+                            My PR · No task room yet
+                          </span>
+                        </div>
+
+                        <div className="pb-card-top">
+                          <div className="pb-card-title-wrap">
+                            <div className="pb-card-title">
+                              <span className="pb-card-num">#{pr.number}</span>
+                              {pr.title}
+                            </div>
+                          </div>
+                          {isSafeHttpUrl(pr.url) && (
+                            <a
+                              href={pr.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="pb-ext-link"
+                              title="Open on GitHub"
+                              aria-label={`Open #${pr.number} on GitHub`}
+                            >
+                              <ExternalLink size={12} />
+                            </a>
+                          )}
+                        </div>
+
+                        <div className="pb-badges">
+                          {renderQueuePrCiBadge(pr)}
+                          {renderReviewDecisionBadge(pr.reviewDecision)}
+                          {pr.headRefName && (
+                            <span className="pb-label-pill pb-promoted-branch" title={pr.headRefName}>
+                              <GitBranch size={10} />
+                              {pr.headRefName}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="pb-promoted-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={Boolean(startingKey)}
+                            onClick={() => void handleFixPromotedPr(pr)}
+                          >
+                            {isStarting ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <Play size={12} />
+                            )}
+                            {isStarting ? 'Creating…' : 'Fix in Task Room →'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {needsYouTasks.map((task) => {
                   const pending = pendingApprovalsByTaskId.get(task.id) ?? 0;
                   const prStatus = prStatusByTaskId[task.id] ?? null;
                   const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
@@ -1077,7 +1332,8 @@ export function ProjectBoard({
                       )}
                     </div>
                   );
-                })
+                })}
+                </>
               )}
             </div>
           </section>

@@ -324,6 +324,10 @@ export interface GitHubPullRequest {
   author: string;
   reviewDecision: string | null;
   updatedAt: string;
+  ciSummary?: CiSummary;
+  failedCheckCount?: number;
+  pendingCheckCount?: number;
+  mergeable?: string | null;
 }
 
 export interface GitHubListResult<T> {
@@ -338,6 +342,7 @@ export interface GitHubQueueSnapshot {
   available: boolean;
   issues: GitHubIssue[];
   prs: GitHubPullRequest[];
+  myPrs?: GitHubPullRequest[];
   syncedAt: string | null;
   error: string | null;
   repo: string | null;
@@ -381,6 +386,8 @@ export interface PrStatusSnapshot {
   reviewDecision: string | null;
   headRefName: string;
   baseRefName: string;
+  author?: string;
+  isOwnPr?: boolean | null;
   ciSummary: CiSummary;
   checks: PrCheck[];
   failedChecks: PrCheck[];
@@ -658,10 +665,16 @@ export function markNotificationRead(id: string, read = true): Promise<AppNotifi
   });
 }
 
-export function markAllNotificationsRead(projectId?: string): Promise<{ updated: number }> {
+export function markAllNotificationsRead(
+  projectId?: string,
+  kinds?: NotificationKind[]
+): Promise<{ updated: number }> {
+  const body: { projectId?: string; kinds?: NotificationKind[] } = {};
+  if (projectId) body.projectId = projectId;
+  if (kinds && kinds.length > 0) body.kinds = kinds;
   return apiFetch<{ updated: number }>('/api/notifications/read-all', {
     method: 'POST',
-    body: JSON.stringify(projectId ? { projectId } : {}),
+    body: JSON.stringify(body),
   });
 }
 
@@ -675,10 +688,16 @@ export function dismissNotification(id: string): Promise<{ ok: boolean; id: stri
   );
 }
 
-export function clearNotifications(projectId?: string): Promise<{ cleared: number }> {
+export function clearNotifications(
+  projectId?: string,
+  kinds?: NotificationKind[]
+): Promise<{ cleared: number }> {
+  const body: { projectId?: string; kinds?: NotificationKind[] } = {};
+  if (projectId) body.projectId = projectId;
+  if (kinds && kinds.length > 0) body.kinds = kinds;
   return apiFetch<{ cleared: number }>('/api/notifications/clear', {
     method: 'POST',
-    body: JSON.stringify(projectId ? { projectId } : {}),
+    body: JSON.stringify(body),
   });
 }
 

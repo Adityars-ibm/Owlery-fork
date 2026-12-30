@@ -64,6 +64,7 @@ The Task Room header shows live status, **total task cost** against the configur
 - Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, ***PR Review*** [1-step read-only review for others' PRs], ***Address PR Comments*** [3-step triage → approval → builder fix → reviewer verify for your own PRs]) or custom workflows to a Task Room.
 - Step gates support **`auto`** (server advances deterministically while enforcing budgets), **`approval`** (pauses for you in **Needs You**), and **`orchestrator`** (wakes the built-in Task Orchestrator at the gate and optional **Final Orchestrator Review**).
 - User messages sent while a workflow is active — including while **`waiting_approval`** — wake the Orchestrator immediately on its own serial lane so you can steer, advance, send back, or pause mid-run.
+- While a workflow is **`waiting_approval`** or **`paused`**, the Orchestrator can also issue side-channel `delegate` actions for off-pipeline questions or investigations without altering workflow state (`complete` remains blocked during `waiting_approval`, and workflow transitions stay restricted to user triggers).
 - When a workflow completes with **Final Orchestrator Review** turned off, Owlery automatically wakes the Orchestrator once (`workflow_completed`) to post a concise summary in **User Chat**.
 
 ### Persistent Per-Task Bob Sessions & Live Activity

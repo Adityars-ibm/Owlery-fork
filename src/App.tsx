@@ -113,6 +113,7 @@ import {
   type Health,
   type Memory,
   type Message,
+  type NotificationKind,
   type PrStatusSnapshot,
   type Project,
   type PublicUserProfile,
@@ -140,6 +141,7 @@ import { TaskMemoryPanel } from './TaskMemoryPanel';
 import { useModalFocusTrap } from './useModalFocusTrap';
 import { WorkflowStepper } from './WorkflowStepper';
 import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
+import './task-header.css';
 
 const Agents = lazy(() => import('./Agents').then((m) => ({ default: m.Agents })));
 const GitHubImportModal = lazy(() =>
@@ -254,6 +256,16 @@ function truncateCleanly(text: string, maxLen: number): string {
   const lastSpace = sliced.search(/\s+\S*$/);
   const cut = lastSpace > maxLen * 0.6 ? sliced.slice(0, lastSpace) : sliced;
   return `${cut.trimEnd()}…`;
+}
+
+function cleanTaskDescription(raw: string): string {
+  return raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .split('\n')
+    .map((line) => line.replace(/^\s*#{1,6}\s+/, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -492,6 +504,7 @@ export function App() {
   const [draftBudgetUnlimited, setDraftBudgetUnlimited] = useState(false);
   const [savingBudget, setSavingBudget] = useState(false);
   const [showAttachWorkflowPanel, setShowAttachWorkflowPanel] = useState(false);
+  const [showHeaderDetails, setShowHeaderDetails] = useState(false);
   const [workflowHistory, setWorkflowHistory] = useState<TaskWorkflow[]>([]);
   const [prStatusByTaskId, setPrStatusByTaskId] = useState<Record<string, PrStatusSnapshot | null>>({});
   const [prStatusLoadingTaskId, setPrStatusLoadingTaskId] = useState<string | null>(null);
@@ -814,6 +827,7 @@ export function App() {
     setShowBudgetPopover(false);
     setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
+    setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setPrStatusByTaskId({});
     setPrStatusLoadingTaskId(null);
@@ -847,6 +861,7 @@ export function App() {
     setShowBudgetPopover(false);
     setSavingBudget(false);
     setShowAttachWorkflowPanel(false);
+    setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setTaskMemories([]);
   }, [activeTaskId]);
@@ -2681,13 +2696,16 @@ export function App() {
   );
 
   const handleMarkAllNotificationsRead = useCallback(
-    async (projectId?: string) => {
+    async (projectId?: string, kinds?: NotificationKind[]) => {
       try {
-        await markAllNotificationsRead(projectId);
+        await markAllNotificationsRead(projectId, kinds);
         const nowIso = new Date().toISOString();
+        const kindSet = kinds && kinds.length > 0 ? new Set(kinds) : null;
         setNotifications((prev) =>
           prev.map((n) =>
-            !n.read_at && (!projectId || n.project_id === projectId)
+            !n.read_at &&
+            (!projectId || n.project_id === projectId) &&
+            (!kindSet || kindSet.has(n.kind))
               ? { ...n, read_at: nowIso }
               : n
           )
@@ -2712,11 +2730,16 @@ export function App() {
   );
 
   const handleClearNotifications = useCallback(
-    async (projectId?: string) => {
+    async (projectId?: string, kinds?: NotificationKind[]) => {
       try {
-        await clearNotifications(projectId);
+        await clearNotifications(projectId, kinds);
+        const kindSet = kinds && kinds.length > 0 ? new Set(kinds) : null;
         setNotifications((prev) =>
-          projectId ? prev.filter((n) => n.project_id !== projectId) : []
+          prev.filter((n) => {
+            const matchesProject = !projectId || n.project_id === projectId;
+            const matchesKind = !kindSet || kindSet.has(n.kind);
+            return !(matchesProject && matchesKind);
+          })
         );
       } catch (err) {
         reportError(err);
@@ -2842,6 +2865,9 @@ export function App() {
         } else if (showGitChanges) {
           e.preventDefault();
           setShowGitChanges(false);
+        } else if (showHeaderDetails) {
+          e.preventDefault();
+          setShowHeaderDetails(false);
         } else if (mobileSidebarOpen) {
           e.preventDefault();
           setMobileSidebarOpen(false);
@@ -2864,6 +2890,7 @@ export function App() {
     savingScope,
     showSessionsPopover,
     showGitChanges,
+    showHeaderDetails,
     mobileSidebarOpen,
     openQuickSwitcher,
     closeQuickSwitcher,
@@ -3134,6 +3161,10 @@ export function App() {
     activeTask?.workflow && ACTIVE_WORKFLOW_STATUSES.has(activeTask.workflow.status)
   );
   const activeTaskSessions = activeTask?.sessions ?? [];
+  const cleanedTaskDescription = useMemo(
+    () => (activeTask?.description ? cleanTaskDescription(activeTask.description) : ''),
+    [activeTask?.description]
+  );
 
   const handleRefreshPrStatus = useCallback(async (taskId: string) => {
     setPrStatusLoadingTaskId(taskId);
@@ -4037,15 +4068,257 @@ export function App() {
                         </button>
                       </div>
                     )}
-                    <span
-                      className={`badge badge-status ${
-                        activeTask.status === 'done' ? 'badge-completed' : 'badge-info'
-                      }`}
+                    <button
+                      type="button"
+                      className={`task-header-details-btn${showHeaderDetails ? ' is-open' : ''}`}
+                      aria-expanded={showHeaderDetails}
+                      aria-controls="task-header-drawer"
+                      title={showHeaderDetails ? 'Hide task details' : 'Show task details'}
+                      onClick={() => setShowHeaderDetails((prev) => !prev)}
                     >
-                      <span className="dot" />
-                      {activeTask.status}
-                    </span>
+                      <span>Details</span>
+                      <ChevronDown
+                        size={13}
+                        strokeWidth={ICON_STROKE}
+                        className="task-header-details-chevron"
+                      />
+                    </button>
                   </div>
+                </div>
+
+                <div className="task-room-actions">
+                  {activeTask.status === 'open' ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleToggleOffboardPanel}
+                      disabled={completingTask || deletingTask}
+                    >
+                      <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                      Complete & Offboard
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleReopenActiveTask()}
+                      disabled={reopeningTask || deletingTask}
+                    >
+                      {reopeningTask ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <RotateCcw size={13} />
+                      )}
+                      {reopeningTask ? 'Reopening...' : 'Reopen'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-icon danger"
+                    title="Delete task"
+                    aria-label="Delete task"
+                    onClick={() => setPendingDeleteTask(activeTask)}
+                    disabled={deletingTask}
+                  >
+                    <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="task-header-summary-row">
+                <span
+                  className={`badge badge-status ${
+                    activeTask.status === 'done' ? 'badge-completed' : 'badge-info'
+                  }`}
+                >
+                  <span className="dot" />
+                  {activeTask.status}
+                </span>
+                {activeTaskPrUrl && (
+                  <PrStatusBar
+                    task={activeTask}
+                    status={prStatusByTaskId[activeTask.id] ?? null}
+                    loading={prStatusLoadingTaskId === activeTask.id}
+                    agents={agents}
+                    workflows={workflows}
+                    hasActiveWorkflow={activeTaskHasActiveWorkflow}
+                    onRefresh={() => void handleRefreshPrStatus(activeTask.id)}
+                    onWakeBuilder={handleWakeBuilderForPr}
+                    onStartPrReviewWorkflow={handleStartPrReviewWorkflow}
+                  />
+                )}
+                {(() => {
+                  const taskMaxCost =
+                    activeTask.max_cost_usd === undefined ? 20 : activeTask.max_cost_usd;
+                  const isUnlimited = taskMaxCost === null;
+                  const isAtLimit = !isUnlimited && activeTaskCostUsd >= taskMaxCost;
+                  return (
+                    <div className="git-changes-wrap" ref={budgetPopoverRef}>
+                      <button
+                        type="button"
+                        className={`task-pill cost task-budget-btn${showBudgetPopover ? ' active' : ''}${isUnlimited ? ' unlimited' : ''}${isAtLimit ? ' at-limit' : ''}`}
+                        aria-expanded={showBudgetPopover}
+                        title={
+                          isUnlimited
+                            ? 'Task budget is unlimited (click to configure ceiling)'
+                            : `Task spend $${activeTaskCostUsd.toFixed(2)} of $${taskMaxCost.toFixed(2)} ceiling (click to configure)`
+                        }
+                        onClick={handleToggleBudgetPopover}
+                      >
+                        ${activeTaskCostUsd.toFixed(2)} /{' '}
+                        {isUnlimited ? '∞' : `$${taskMaxCost.toFixed(2)}`}
+                      </button>
+                      {showBudgetPopover && (
+                        <div
+                          className="git-changes-popover budget-popover"
+                          role="dialog"
+                          aria-label="Task budget ceiling"
+                        >
+                          <div className="git-changes-header">
+                            <span className="git-changes-title">Task Budget Ceiling</span>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              title="Close"
+                              aria-label="Close task budget ceiling"
+                              disabled={savingBudget}
+                              onClick={() => setShowBudgetPopover(false)}
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                          <div className="git-changes-body budget-popover-body">
+                            <div className="budget-popover-stats">
+                              <span>
+                                Spent: <strong>${activeTaskCostUsd.toFixed(2)}</strong>
+                              </span>
+                              <span>
+                                Wakes:{' '}
+                                <strong>
+                                  {activeTask.consecutive_wakes ?? 0} /{' '}
+                                  {activeTask.max_consecutive_wakes ?? 12}
+                                </strong>
+                              </span>
+                            </div>
+                            {activeTask.status === 'done' ? (
+                              <div className="field-hint">
+                                Ceiling: {isUnlimited ? 'Unlimited' : `$${taskMaxCost.toFixed(2)}`}
+                              </div>
+                            ) : (
+                              <>
+                                <label className="checkbox-row budget-unlimited-toggle">
+                                  <input
+                                    type="checkbox"
+                                    checked={draftBudgetUnlimited}
+                                    disabled={savingBudget}
+                                    onChange={(e) => setDraftBudgetUnlimited(e.target.checked)}
+                                  />
+                                  <span>Unlimited budget</span>
+                                </label>
+                                {!draftBudgetUnlimited && (
+                                  <div className="field" style={{ gap: 4 }}>
+                                    <label
+                                      className="field-label"
+                                      htmlFor="task-budget-ceiling-input"
+                                    >
+                                      Max cost (USD)
+                                    </label>
+                                    <input
+                                      id="task-budget-ceiling-input"
+                                      type="number"
+                                      min="0.01"
+                                      step="1"
+                                      className="input input-mono"
+                                      value={draftBudgetMax}
+                                      disabled={savingBudget}
+                                      onChange={(e) => setDraftBudgetMax(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleSaveBudget();
+                                        }
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                                <div className="scope-popover-footer">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost"
+                                    disabled={savingBudget}
+                                    onClick={() => setShowBudgetPopover(false)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={savingBudget}
+                                    onClick={() => void handleSaveBudget()}
+                                  >
+                                    {savingBudget ? (
+                                      <Loader2
+                                        size={ICON_SIZE.xs}
+                                        strokeWidth={ICON_STROKE}
+                                        className="spin"
+                                      />
+                                    ) : (
+                                      <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                                    )}
+                                    {savingBudget ? 'Saving...' : 'Save'}
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+                {activeTask.workflow &&
+                  (() => {
+                    const wf = activeTask.workflow;
+                    const wfDot = workflowDotColor(wf.status);
+                    const totalSteps = wf.steps.length;
+                    const currentStepNum =
+                      wf.status === 'completed' || wf.status === 'cancelled'
+                        ? totalSteps
+                        : Math.min(wf.current_step_index + 1, totalSteps);
+                    const stepSuffix = totalSteps > 0 ? ` · ${currentStepNum}/${totalSteps}` : '';
+                    return (
+                      <button
+                        type="button"
+                        className={`task-pill task-header-wf-pill status-${wf.status}${showHeaderDetails ? ' active' : ''}`}
+                        aria-expanded={showHeaderDetails}
+                        aria-controls="task-header-drawer"
+                        title={`Workflow: ${wf.name} (${workflowStatusLabel(wf.status)}${stepSuffix}) — click to toggle details`}
+                        onClick={() => setShowHeaderDetails((prev) => !prev)}
+                      >
+                        {wf.status === 'running' ? (
+                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <WorkflowIcon size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        {wfDot && wf.status !== 'running' && (
+                          <span
+                            className="task-header-wf-dot"
+                            style={{ background: wfDot }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="task-header-wf-name">{wf.name}</span>
+                        <span className="task-header-wf-meta">
+                          {workflowStatusLabel(wf.status)}
+                          {stepSuffix}
+                        </span>
+                      </button>
+                    );
+                  })()}
+              </div>
+
+              {showHeaderDetails && (
+                <div id="task-header-drawer" className="task-header-drawer">
                   <div className="task-room-meta-row">
                     {activeTask.branch_name && (
                       <span className="task-pill" title={`Git branch: ${activeTask.branch_name}`}>
@@ -4163,7 +4436,8 @@ export function App() {
                         </div>
                       )}
                     </div>
-                    {(activeTaskSessions.length > 0 || Boolean(activeTask.orchestrator_session_id)) && (
+                    {(activeTaskSessions.length > 0 ||
+                      Boolean(activeTask.orchestrator_session_id)) && (
                       <div className="git-changes-wrap" ref={sessionsPopoverRef}>
                         <button
                           type="button"
@@ -4254,7 +4528,10 @@ export function App() {
                                         aria-label={`Reset session for @${agent?.name ?? session.agent_id}`}
                                         disabled={resetting}
                                         onClick={() =>
-                                          void handleResetTaskSession(activeTask.id, session.agent_id)
+                                          void handleResetTaskSession(
+                                            activeTask.id,
+                                            session.agent_id
+                                          )
                                         }
                                       >
                                         {resetting ? (
@@ -4401,193 +4678,34 @@ export function App() {
                         <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       </a>
                     )}
-                    {activeTaskPrUrl && (
-                      <PrStatusBar
-                        task={activeTask}
-                        status={prStatusByTaskId[activeTask.id] ?? null}
-                        loading={prStatusLoadingTaskId === activeTask.id}
-                        agents={agents}
-                        workflows={workflows}
-                        hasActiveWorkflow={activeTaskHasActiveWorkflow}
-                        onRefresh={() => void handleRefreshPrStatus(activeTask.id)}
-                        onWakeBuilder={handleWakeBuilderForPr}
-                        onStartPrReviewWorkflow={handleStartPrReviewWorkflow}
-                      />
-                    )}
-                    {(() => {
-                      const taskMaxCost =
-                        activeTask.max_cost_usd === undefined ? 20 : activeTask.max_cost_usd;
-                      const isUnlimited = taskMaxCost === null;
-                      const isAtLimit = !isUnlimited && activeTaskCostUsd >= taskMaxCost;
-                      return (
-                        <div className="git-changes-wrap" ref={budgetPopoverRef}>
-                          <button
-                            type="button"
-                            className={`task-pill cost task-budget-btn${showBudgetPopover ? ' active' : ''}${isUnlimited ? ' unlimited' : ''}${isAtLimit ? ' at-limit' : ''}`}
-                            aria-expanded={showBudgetPopover}
-                            title={
-                              isUnlimited
-                                ? 'Task budget is unlimited (click to configure ceiling)'
-                                : `Task spend $${activeTaskCostUsd.toFixed(2)} of $${taskMaxCost.toFixed(2)} ceiling (click to configure)`
-                            }
-                            onClick={handleToggleBudgetPopover}
-                          >
-                            ${activeTaskCostUsd.toFixed(2)} /{' '}
-                            {isUnlimited ? '∞' : `$${taskMaxCost.toFixed(2)}`}
-                          </button>
-                          {showBudgetPopover && (
-                            <div
-                              className="git-changes-popover budget-popover"
-                              role="dialog"
-                              aria-label="Task budget ceiling"
-                            >
-                              <div className="git-changes-header">
-                                <span className="git-changes-title">Task Budget Ceiling</span>
-                                <button
-                                  type="button"
-                                  className="btn-icon"
-                                  title="Close"
-                                  aria-label="Close task budget ceiling"
-                                  disabled={savingBudget}
-                                  onClick={() => setShowBudgetPopover(false)}
-                                >
-                                  <X size={13} />
-                                </button>
-                              </div>
-                              <div className="git-changes-body budget-popover-body">
-                                <div className="budget-popover-stats">
-                                  <span>
-                                    Spent: <strong>${activeTaskCostUsd.toFixed(2)}</strong>
-                                  </span>
-                                  <span>
-                                    Wakes:{' '}
-                                    <strong>
-                                      {activeTask.consecutive_wakes ?? 0} /{' '}
-                                      {activeTask.max_consecutive_wakes ?? 12}
-                                    </strong>
-                                  </span>
-                                </div>
-                                {activeTask.status === 'done' ? (
-                                  <div className="field-hint">
-                                    Ceiling:{' '}
-                                    {isUnlimited ? 'Unlimited' : `$${taskMaxCost.toFixed(2)}`}
-                                  </div>
-                                ) : (
-                                  <>
-                                    <label className="checkbox-row budget-unlimited-toggle">
-                                      <input
-                                        type="checkbox"
-                                        checked={draftBudgetUnlimited}
-                                        disabled={savingBudget}
-                                        onChange={(e) => setDraftBudgetUnlimited(e.target.checked)}
-                                      />
-                                      <span>Unlimited budget</span>
-                                    </label>
-                                    {!draftBudgetUnlimited && (
-                                      <div className="field" style={{ gap: 4 }}>
-                                        <label
-                                          className="field-label"
-                                          htmlFor="task-budget-ceiling-input"
-                                        >
-                                          Max cost (USD)
-                                        </label>
-                                        <input
-                                          id="task-budget-ceiling-input"
-                                          type="number"
-                                          min="0.01"
-                                          step="1"
-                                          className="input input-mono"
-                                          value={draftBudgetMax}
-                                          disabled={savingBudget}
-                                          onChange={(e) => setDraftBudgetMax(e.target.value)}
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter') {
-                                              e.preventDefault();
-                                              void handleSaveBudget();
-                                            }
-                                          }}
-                                        />
-                                      </div>
-                                    )}
-                                    <div className="scope-popover-footer">
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm btn-ghost"
-                                        disabled={savingBudget}
-                                        onClick={() => setShowBudgetPopover(false)}
-                                      >
-                                        Cancel
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm btn-primary"
-                                        disabled={savingBudget}
-                                        onClick={() => void handleSaveBudget()}
-                                      >
-                                        {savingBudget ? (
-                                          <Loader2
-                                            size={ICON_SIZE.xs}
-                                            strokeWidth={ICON_STROKE}
-                                            className="spin"
-                                          />
-                                        ) : (
-                                          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                                        )}
-                                        {savingBudget ? 'Saving...' : 'Save'}
-                                      </button>
-                                    </div>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
                   </div>
-                  {activeTask.description && (
-                    <p className="project-desc">{activeTask.description}</p>
+                  {cleanedTaskDescription && (
+                    <p className="project-desc task-header-description">{cleanedTaskDescription}</p>
                   )}
+                  <WorkflowStepper
+                    task={activeTask}
+                    agents={agents}
+                    workflows={workflows}
+                    workflowHistory={workflowHistory}
+                    showAttachPanel={showAttachWorkflowPanel}
+                    onOpenAttachPanel={() => {
+                      setShowHeaderDetails(true);
+                      setShowAttachWorkflowPanel(true);
+                    }}
+                    onCloseAttachPanel={() => setShowAttachWorkflowPanel(false)}
+                    onTaskUpdated={handleTaskUpdated}
+                    onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
+                    onRefresh={() => {
+                      void refreshTasks(activeProject.id);
+                      void refreshWorkflows(activeProject.id);
+                      void refreshApprovals(activeProject.id);
+                      void refreshRuns(activeProject.id);
+                      void refreshTaskWorkflowHistory(activeTask.id);
+                    }}
+                    onError={reportError}
+                  />
                 </div>
-
-                <div className="task-room-actions">
-                  {activeTask.status === 'open' ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={handleToggleOffboardPanel}
-                      disabled={completingTask || deletingTask}
-                    >
-                      <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      Complete & Offboard
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void handleReopenActiveTask()}
-                      disabled={reopeningTask || deletingTask}
-                    >
-                      {reopeningTask ? (
-                        <Loader2 size={13} className="spin" />
-                      ) : (
-                        <RotateCcw size={13} />
-                      )}
-                      {reopeningTask ? 'Reopening...' : 'Reopen'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-icon danger"
-                    title="Delete task"
-                    aria-label="Delete task"
-                    onClick={() => setPendingDeleteTask(activeTask)}
-                    disabled={deletingTask}
-                  >
-                    <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  </button>
-                </div>
-              </div>
+              )}
 
               {showOffboardPanel && activeTask.status === 'open' && (
                 <div className="offboard-panel header-offboard">
@@ -4667,26 +4785,6 @@ export function App() {
                   </div>
                 </div>
               )}
-
-              <WorkflowStepper
-                task={activeTask}
-                agents={agents}
-                workflows={workflows}
-                workflowHistory={workflowHistory}
-                showAttachPanel={showAttachWorkflowPanel}
-                onOpenAttachPanel={() => setShowAttachWorkflowPanel(true)}
-                onCloseAttachPanel={() => setShowAttachWorkflowPanel(false)}
-                onTaskUpdated={handleTaskUpdated}
-                onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
-                onRefresh={() => {
-                  void refreshTasks(activeProject.id);
-                  void refreshWorkflows(activeProject.id);
-                  void refreshApprovals(activeProject.id);
-                  void refreshRuns(activeProject.id);
-                  void refreshTaskWorkflowHistory(activeTask.id);
-                }}
-                onError={reportError}
-              />
 
               <div className="tabs-bar" role="tablist" aria-label="Task room sections">
                 <button
@@ -5802,9 +5900,9 @@ export function App() {
         onOpenTask={handleOpenNotificationTask}
         onCompleteTask={(notif) => void handleCompleteFromNotification(notif)}
         onMarkRead={(id, read) => void handleMarkNotificationRead(id, read)}
-        onMarkAllRead={(projectId) => void handleMarkAllNotificationsRead(projectId)}
+        onMarkAllRead={(projectId, kinds) => void handleMarkAllNotificationsRead(projectId, kinds)}
         onDismiss={(id) => void handleDismissNotification(id)}
-        onClearAll={(projectId) => void handleClearNotifications(projectId)}
+        onClearAll={(projectId, kinds) => void handleClearNotifications(projectId, kinds)}
         completingNotificationId={completingNotificationId}
       />
 

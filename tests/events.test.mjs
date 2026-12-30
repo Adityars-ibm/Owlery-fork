@@ -2701,4 +2701,388 @@ describe('server/events.ts', () => {
       assert.equal(orchTurn, 6)
     })
   })
+
+  it('allows side-channel delegate while workflow is waiting_approval without perturbing workflow or approval state', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'side-channel-wait', path: '/tmp/side-channel-wait' })
+      db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({ project_id: p.id, title: 'Waiting approval task' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Approval Pipeline',
+        status: 'waiting_approval',
+        current_step_index: 0,
+        steps: [
+          { agent: 'builder', gate: 'approval', status: 'waiting_approval', attempts: 1 },
+          { agent: 'reviewer', gate: 'auto', status: 'pending', attempts: 0 },
+        ],
+      })
+      const approval = db.createApproval({
+        project_id: p.id,
+        task_id: task.id,
+        agent_name: 'builder',
+        title: 'Step 1 approval',
+        brief: 'Awaiting user sign-off',
+        workflow_step_index: 0,
+      })
+
+      let orchTurn = 0
+      const workerWorkflowContexts = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async (input) => {
+            workerWorkflowContexts.push(input.workflowContext ?? null)
+            return {
+              status: 'completed',
+              output: 'Side-channel answer: no regressions found.',
+              error: null,
+              costUsd: 0.02,
+              sessionCostUsd: 0.02,
+              sessionId: 'side-reviewer-sess',
+            }
+          },
+          runOrchestrator: async () => {
+            orchTurn += 1
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [{ type: 'delegate', agent: 'reviewer', prompt: 'Quick off-pipeline check' }],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-side-wait',
+              }
+            }
+            if (orchTurn === 2) {
+              // Automated worker_finished wake must still reject workflow_advance
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [{ type: 'workflow_advance', note: 'illegal auto advance' }],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.02,
+                sessionId: 'orch-side-wait',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Side-channel check complete: no regressions found.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.03,
+              sessionId: 'orch-side-wait',
+            }
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'can reviewer quickly check something?' })
+      await bus.waitForIdle()
+
+      assert.equal(orchTurn, 3)
+      assert.deepEqual(workerWorkflowContexts, [null])
+      const mem = db.listTaskMemories(task.id).find((m) => m.key === 'worker:reviewer:latest')
+      assert.ok(mem)
+      assert.match(mem.content, /no regressions found/i)
+
+      const wfAfter = db.getTaskWorkflowById(wf.id)
+      assert.equal(wfAfter.status, 'waiting_approval')
+      assert.equal(wfAfter.current_step_index, 0)
+      assert.equal(wfAfter.steps[0].status, 'waiting_approval')
+      assert.equal(wfAfter.steps[1].status, 'pending')
+
+      const apAfter = db.getApproval(approval.id)
+      assert.equal(apAfter.status, 'pending')
+
+      const userMsgs = db.listMessages(p.id, 20, 'user', task.id)
+      assert.ok(userMsgs.some((m) => /Side-channel check complete/.test(m.body)))
+    })
+  })
+
+  it('allows side-channel delegate while workflow is paused and keeps workflow paused', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'side-channel-paused', path: '/tmp/side-channel-paused' })
+      db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      db.createAgent({ project_id: p.id, name: 'researcher', role_prompt: 'Research' })
+      const task = db.createTask({ project_id: p.id, title: 'Paused workflow task' })
+      const wf = db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Paused Pipeline',
+        status: 'paused',
+        current_step_index: 0,
+        steps: [
+          { agent: 'builder', gate: 'auto', status: 'failed', attempts: 1 },
+        ],
+      })
+
+      let orchTurn = 0
+      const workerWorkflowContexts = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async (input) => {
+            workerWorkflowContexts.push(input.workflowContext ?? null)
+            return {
+              status: 'completed',
+              output: 'Root cause is a missing env var.',
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'side-researcher-sess',
+            }
+          },
+          runOrchestrator: async () => {
+            orchTurn += 1
+            if (orchTurn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({
+                  actions: [{ type: 'delegate', agent: 'researcher', prompt: 'Investigate why it paused' }],
+                }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-side-paused',
+              }
+            }
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [{ type: 'reply_user', message: 'Root cause is a missing env var.' }],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.02,
+              sessionId: 'orch-side-paused',
+            }
+          },
+        }),
+      })
+
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'investigate while paused' })
+      await bus.waitForIdle()
+
+      assert.equal(orchTurn, 2)
+      assert.deepEqual(workerWorkflowContexts, [null])
+      const mem = db.listTaskMemories(task.id).find((m) => m.key === 'worker:researcher:latest')
+      assert.ok(mem)
+      assert.match(mem.content, /missing env var/i)
+
+      const wfAfter = db.getTaskWorkflowById(wf.id)
+      assert.equal(wfAfter.status, 'paused')
+      assert.equal(wfAfter.current_step_index, 0)
+      assert.equal(wfAfter.steps[0].status, 'failed')
+
+      const userMsgs = db.listMessages(p.id, 20, 'user', task.id)
+      assert.ok(userMsgs.some((m) => /missing env var/.test(m.body)))
+    })
+  })
+
+  it('hydrates fresh worker PR snapshot, persists last_pr_head_sha, emits unchanged 1-liner then delta, and keeps orchestrator cached-only', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'pr-hydration', path: '/tmp/pr-hydration' })
+      const reviewer = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review PRs' })
+      const task = db.createTask({
+        project_id: p.id,
+        title: 'Review PR #850',
+        pr_url: 'https://github.com/org/repo/pull/850',
+      })
+
+      const sha1 = '3d14d58f901234567890abcdef1234567890abcd'
+      const sha2 = '9a77c12b401234567890abcdef1234567890ef01'
+      const baseSnapshot = {
+        taskId: task.id,
+        prUrl: task.pr_url,
+        owner: 'org',
+        repo: 'repo',
+        number: 850,
+        title: 'Fix PR hydration',
+        state: 'OPEN',
+        isDraft: false,
+        mergeable: 'MERGEABLE',
+        headRefName: 'feat/pr-hydration',
+        baseRefName: 'main',
+        headRefOid: sha1,
+        reviewDecision: 'CHANGES_REQUESTED',
+        ciSummary: 'failing',
+        failedChecks: [{ name: 'unit-tests', state: 'FAILURE', link: null }],
+        pendingChecks: [],
+        totalChecks: 3,
+        passingChecks: 2,
+        comments: [
+          {
+            id: 'c1',
+            author: 'alice',
+            body: 'SECRET_COMMENT_BODY_SHOULD_NOT_BE_IN_ORCHESTRATOR',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            url: null,
+            kind: 'inline',
+            path: 'server/events.ts',
+            line: 42,
+          },
+        ],
+        reviews: [],
+        unaddressedComments: [
+          {
+            id: 'c1',
+            author: 'alice',
+            body: 'SECRET_COMMENT_BODY_SHOULD_NOT_BE_IN_ORCHESTRATOR',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            url: null,
+            kind: 'inline',
+            path: 'server/events.ts',
+            line: 42,
+          },
+        ],
+        unaddressedCommentCount: 1,
+        fetchedAt: '2026-01-01T00:01:00.000Z',
+        error: null,
+      }
+
+      let currentSnapshot = baseSnapshot
+      const providerCalls = []
+      const workerPrompts = []
+      const orchestratorPrompts = []
+      let runCount = 0
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        getPrStatus: async (taskId, opts) => {
+          providerCalls.push({ taskId, opts })
+          return currentSnapshot
+        },
+        runner: makeRunner({
+          run: async (input) => {
+            runCount += 1
+            workerPrompts.push(input.prompt)
+            if (runCount === 4) {
+              return {
+                status: 'failed',
+                output: '',
+                error: 'transient failure',
+                costUsd: 0.01,
+                sessionCostUsd: 0.04,
+                sessionId: 'rev-sess-1',
+              }
+            }
+            if (runCount === 5) {
+              return {
+                status: 'completed',
+                output: 'fresh fallback done',
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'rev-sess-fallback',
+                usedFreshFallback: true,
+              }
+            }
+            return {
+              status: 'completed',
+              output: 'Review pass complete.',
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01 * runCount,
+              sessionId: 'rev-sess-1',
+            }
+          },
+          runOrchestrator: async (input) => {
+            orchestratorPrompts.push(input.prompt)
+            return {
+              status: 'completed',
+              output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Noted.' }] }),
+              error: null,
+              costUsd: 0.005,
+              sessionCostUsd: 0.005,
+              sessionId: 'orch-pr-1',
+            }
+          },
+        }),
+      })
+
+      // (a) Fresh worker run receives ## PR Snapshot and persists last_pr_head_sha
+      bus.wakeAgent(reviewer.id, 'Please review PR #850', task.id)
+      await bus.waitForIdle()
+
+      assert.equal(providerCalls[0].taskId, task.id)
+      assert.deepEqual(providerCalls[0].opts, { fresh: true, maxAgeMs: 30_000 })
+      assert.match(workerPrompts[0], /## PR Snapshot/)
+      assert.match(workerPrompts[0], new RegExp(`Head SHA: ${sha1}`))
+      assert.match(workerPrompts[0], /SECRET_COMMENT_BODY_SHOULD_NOT_BE_IN_ORCHESTRATOR/)
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.last_pr_head_sha, sha1)
+
+      // (b) Second (resumed) worker run receives unchanged 1-liner when headRefOid & comments didn't change
+      bus.wakeAgent(reviewer.id, 'Re-check PR #850', task.id)
+      await bus.waitForIdle()
+
+      assert.match(workerPrompts[1], /## PR Status/)
+      assert.match(workerPrompts[1], /unchanged since your last run/)
+      assert.doesNotMatch(workerPrompts[1], /## PR Snapshot/)
+      assert.doesNotMatch(workerPrompts[1], /## PR Updates Since Your Last Run/)
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.last_pr_head_sha, sha1)
+
+      // (c) Resumed worker run receives ## PR Updates Since Your Last Run when headRefOid moves
+      currentSnapshot = { ...baseSnapshot, headRefOid: sha2, ciSummary: 'passing', failedChecks: [] }
+      bus.wakeAgent(reviewer.id, 'Check new commits on PR #850', task.id)
+      await bus.waitForIdle()
+
+      assert.match(workerPrompts[2], /## PR Updates Since Your Last Run/)
+      assert.match(workerPrompts[2], new RegExp(`${sha1.slice(0, 9)} -> ${sha2.slice(0, 9)}`))
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.last_pr_head_sha, sha2)
+
+      // (d) Failed run does NOT advance last_pr_head_sha; fresh fallback with null prStatus clears stale cursor
+      const sha3 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      currentSnapshot = { ...baseSnapshot, headRefOid: sha3 }
+      bus.wakeAgent(reviewer.id, 'Try again', task.id)
+      await bus.waitForIdle()
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.last_pr_head_sha, sha2)
+
+      currentSnapshot = null
+      bus.wakeAgent(reviewer.id, 'Fresh fallback run', task.id)
+      await bus.waitForIdle()
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.bob_session_id, 'rev-sess-fallback')
+      assert.equal(db.getTaskSession(task.id, reviewer.id)?.last_pr_head_sha, null)
+
+      // (e) Orchestrator receives compact 1-line PR status summary and requests fresh: false (cached-only)
+      currentSnapshot = baseSnapshot
+      const callsBeforeOrch = providerCalls.length
+      const orchPromptsBefore = orchestratorPrompts.length
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'what is the PR status?' })
+      await bus.waitForIdle()
+
+      const orchCalls = providerCalls.slice(callsBeforeOrch)
+      assert.equal(orchCalls.length, 1)
+      assert.deepEqual(orchCalls[0].opts, { fresh: false })
+      const orchPrompt = orchestratorPrompts[orchPromptsBefore]
+      assert.ok(orchPrompt)
+      assert.match(
+        orchPrompt,
+        new RegExp(`PR #850 Status: OPEN \\| decision=CHANGES_REQUESTED \\| CI=failing \\(1 failed\\) \\| unaddressed_comments=1 \\| head=${sha1.slice(0, 9)}`),
+      )
+      assert.doesNotMatch(orchPrompt, /SECRET_COMMENT_BODY_SHOULD_NOT_BE_IN_ORCHESTRATOR/)
+      assert.doesNotMatch(orchPrompt, /## PR Snapshot/)
+      // Verify every single orchestrator PR status lookup in (a)-(e) was cached-only
+      const totalWorkerRuns = 5
+      assert.equal(providerCalls.length, totalWorkerRuns + orchestratorPrompts.length)
+      for (const call of providerCalls) {
+        if (call.opts?.fresh === true) {
+          assert.deepEqual(call.opts, { fresh: true, maxAgeMs: 30_000 })
+        } else {
+          assert.deepEqual(call.opts, { fresh: false })
+        }
+      }
+    })
+  })
 })

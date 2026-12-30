@@ -31,6 +31,20 @@ export interface CreateWorktreeResult {
   setupError?: string | null
 }
 
+export interface SyncPrWorktreeOptions {
+  prUrl?: string | null
+  readOnlyPr?: boolean
+  targetHeadSha?: string | null
+  fetchRemote?: boolean
+}
+
+export interface SyncPrWorktreeResult {
+  synced: boolean
+  localHeadSha: string | null
+  dirty: boolean
+  error?: string
+}
+
 export function isGitRepo(repoPath: string): boolean {
   try {
     execFileSync('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree'], {
@@ -485,6 +499,125 @@ function resolveWorktreeTarget(
   return { worktreePath, fallbackBranch, trimmedExisting }
 }
 
+async function readHeadShaAsync(worktreePath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      ...GIT_EXEC_OPTIONS,
+    })
+    return String(stdout ?? '').trim() || null
+  } catch {
+    return null
+  }
+}
+
+async function isWorktreeDirtyAsync(worktreePath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'status', '--porcelain'], {
+      encoding: 'utf8',
+      ...GIT_EXEC_OPTIONS,
+    })
+    return String(stdout ?? '').trim().length > 0
+  } catch {
+    return false
+  }
+}
+
+function formatGitError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const e = err as { stderr?: unknown; message?: unknown }
+    const readText = (val: unknown): string => {
+      if (typeof val === 'string') return val.trim()
+      if (Buffer.isBuffer(val)) return val.toString('utf8').trim()
+      return ''
+    }
+    return readText(e.stderr) || readText(e.message) || 'Git command failed'
+  }
+  return String(err ?? '').trim() || 'Git command failed'
+}
+
+export async function syncTaskWorktreeForPrAsync(
+  worktreePath: string,
+  opts: SyncPrWorktreeOptions,
+): Promise<SyncPrWorktreeResult> {
+  try {
+    if (!worktreePath || !fs.existsSync(worktreePath) || !(await isGitRepoAsync(worktreePath))) {
+      return { synced: false, localHeadSha: null, dirty: false }
+    }
+
+    const [localHeadSha, dirty] = await Promise.all([
+      readHeadShaAsync(worktreePath),
+      isWorktreeDirtyAsync(worktreePath),
+    ])
+
+    const targetHeadSha = opts.targetHeadSha?.trim() || null
+
+    if (opts.readOnlyPr) {
+      if (targetHeadSha && localHeadSha && localHeadSha === targetHeadSha) {
+        return { synced: false, localHeadSha, dirty }
+      }
+      if (dirty) {
+        return { synced: false, localHeadSha, dirty }
+      }
+      if (opts.fetchRemote !== false && (await hasOriginRemoteAsync(worktreePath))) {
+        const prNum = parsePrNumber(opts.prUrl)
+        if (prNum) {
+          try {
+            await execFileAsync(
+              'git',
+              ['-C', worktreePath, 'fetch', '--quiet', 'origin', `pull/${prNum}/head`],
+              { ...GIT_FETCH_OPTIONS },
+            )
+            await execFileAsync(
+              'git',
+              ['-C', worktreePath, 'checkout', '--detach', '--quiet', 'FETCH_HEAD'],
+              { ...GIT_EXEC_OPTIONS },
+            )
+            const newHeadSha = await readHeadShaAsync(worktreePath)
+            return {
+              synced: Boolean(newHeadSha && newHeadSha !== localHeadSha),
+              localHeadSha: newHeadSha ?? localHeadSha,
+              dirty: false,
+            }
+          } catch (err) {
+            return {
+              synced: false,
+              localHeadSha,
+              dirty,
+              error: formatGitError(err),
+            }
+          }
+        }
+      }
+      return { synced: false, localHeadSha, dirty }
+    }
+
+    if (opts.fetchRemote !== false && (await hasOriginRemoteAsync(worktreePath))) {
+      try {
+        await execFileAsync('git', ['-C', worktreePath, 'fetch', '--quiet', 'origin'], {
+          ...GIT_FETCH_OPTIONS,
+        })
+      } catch (err) {
+        return {
+          synced: false,
+          localHeadSha,
+          dirty,
+          error: formatGitError(err),
+        }
+      }
+    }
+
+    return { synced: false, localHeadSha, dirty }
+  } catch (err) {
+    return {
+      synced: false,
+      localHeadSha: null,
+      dirty: false,
+      error: formatGitError(err),
+    }
+  }
+}
+
 export function createTaskWorktree(
   repoPath: string,
   taskId: string,
@@ -539,13 +672,13 @@ export function createTaskWorktree(
   const localExists = refExists(repoPath, localRef)
   let fetchedPullHead = false
 
-  if (!localExists && originExists && shouldFetch) {
+  if (originExists && shouldFetch) {
     if (opts?.readOnlyPr && prNum) {
       fetchedPullHead = fetchOriginRef(repoPath, `pull/${prNum}/head`)
-      if (!fetchedPullHead) {
+      if (!fetchedPullHead && !localExists) {
         fetchOriginRef(repoPath, trimmedExisting)
       }
-    } else {
+    } else if (!localExists) {
       const fetchedBranch = fetchOriginRef(repoPath, trimmedExisting)
       if (!fetchedBranch && prNum) {
         fetchedPullHead = fetchOriginRef(repoPath, `pull/${prNum}/head`)
@@ -693,13 +826,13 @@ export async function createTaskWorktreeAsync(
   const localExists = await refExistsAsync(repoPath, localRef)
   let fetchedPullHead = false
 
-  if (!localExists && originExists && shouldFetch) {
+  if (originExists && shouldFetch) {
     if (opts?.readOnlyPr && prNum) {
       fetchedPullHead = await fetchOriginRefAsync(repoPath, `pull/${prNum}/head`)
-      if (!fetchedPullHead) {
+      if (!fetchedPullHead && !localExists) {
         await fetchOriginRefAsync(repoPath, trimmedExisting)
       }
-    } else {
+    } else if (!localExists) {
       const fetchedBranch = await fetchOriginRefAsync(repoPath, trimmedExisting)
       if (!fetchedBranch && prNum) {
         fetchedPullHead = await fetchOriginRefAsync(repoPath, `pull/${prNum}/head`)

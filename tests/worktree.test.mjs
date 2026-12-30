@@ -14,6 +14,7 @@ import {
   removeTaskWorktreeAsync,
   runWorktreeSetupCommandAsync,
   slugifyTaskTitle,
+  syncTaskWorktreeForPrAsync,
 } from '../server/worktree.ts'
 
 function initGitRepo(repoDir, withCommit = true) {
@@ -722,6 +723,281 @@ describe('server/worktree.ts', () => {
       const longRes = await runWorktreeSetupCommandAsync(repoDir, repoDir, longCmd)
       assert.equal(longRes.ok, false)
       assert.ok(longRes.error && longRes.error.length <= 1000)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('syncTaskWorktreeForPrAsync advances clean read-only PR worktrees and skips already-current targets', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-pr-sync-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# main\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+
+      // Push initial PR #77 commit to refs/pull/77/head
+      execFileSync('git', ['checkout', '-b', 'pr/77', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'pr.txt'), 'v1\n')
+      execFileSync('git', ['add', 'pr.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'pr v1'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/77/head'], { cwd: seedDir, stdio: 'ignore' })
+      const v1Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      const prUrl = 'https://github.com/org/repo/pull/77'
+      const roWt = await createTaskWorktreeAsync(localDir, 'syncro11-1111', 'Sync PR 77', wtRoot, 'pr/77', {
+        readOnlyPr: true,
+        prUrl,
+      })
+      assert.ok(roWt.worktreePath)
+      assert.equal(
+        execFileSync('git', ['-C', roWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v1Sha,
+      )
+
+      // (d) Already at targetHeadSha is a fast no-op (even with a nonexistent/broken PR URL)
+      const noopRes = await syncTaskWorktreeForPrAsync(roWt.worktreePath, {
+        readOnlyPr: true,
+        prUrl: 'https://github.com/org/repo/pull/99999',
+        targetHeadSha: v1Sha,
+      })
+      assert.deepEqual(noopRes, {
+        synced: false,
+        localHeadSha: v1Sha,
+        dirty: false,
+      })
+
+      // Advance refs/pull/77/head to v2 on origin
+      fs.writeFileSync(path.join(seedDir, 'pr.txt'), 'v2\n')
+      execFileSync('git', ['add', 'pr.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'pr v2'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/77/head'], { cwd: seedDir, stdio: 'ignore' })
+      const v2Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // (a) Clean read-only worktree advances to v2
+      const syncRes = await syncTaskWorktreeForPrAsync(roWt.worktreePath, {
+        readOnlyPr: true,
+        prUrl,
+        targetHeadSha: v2Sha,
+      })
+      assert.deepEqual(syncRes, {
+        synced: true,
+        localHeadSha: v2Sha,
+        dirty: false,
+      })
+      assert.equal(
+        execFileSync('git', ['-C', roWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v2Sha,
+      )
+      assert.equal(fs.readFileSync(path.join(roWt.worktreePath, 'pr.txt'), 'utf8'), 'v2\n')
+
+      // (b) Dirty read-only worktree is NOT clobbered when remote advances to v3
+      fs.writeFileSync(path.join(seedDir, 'pr.txt'), 'v3\n')
+      execFileSync('git', ['add', 'pr.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'pr v3'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/77/head'], { cwd: seedDir, stdio: 'ignore' })
+
+      fs.writeFileSync(path.join(roWt.worktreePath, 'pr.txt'), 'local-dirty-edit\n')
+      const dirtyRes = await syncTaskWorktreeForPrAsync(roWt.worktreePath, {
+        readOnlyPr: true,
+        prUrl,
+      })
+      assert.deepEqual(dirtyRes, {
+        synced: false,
+        localHeadSha: v2Sha,
+        dirty: true,
+      })
+      assert.equal(
+        execFileSync('git', ['-C', roWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v2Sha,
+      )
+      assert.equal(fs.readFileSync(path.join(roWt.worktreePath, 'pr.txt'), 'utf8'), 'local-dirty-edit\n')
+
+      // Non-existent path returns safely without throwing
+      assert.deepEqual(
+        await syncTaskWorktreeForPrAsync(path.join(tmpDir, 'missing-dir'), { readOnlyPr: true, prUrl }),
+        { synced: false, localHeadSha: null, dirty: false },
+      )
+
+      await removeTaskWorktreeAsync(localDir, roWt.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('syncTaskWorktreeForPrAsync fetches writable worktrees without resetting commits or dirty edits', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-pr-write-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# init\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+
+      execFileSync('git', ['checkout', '-b', 'feat/write-pr'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'shared.txt'), 'base\n')
+      execFileSync('git', ['add', 'shared.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'base'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'feat/write-pr'], { cwd: seedDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+
+      const wt = await createTaskWorktreeAsync(localDir, 'writepr1-1111', 'Writable PR', wtRoot, 'feat/write-pr')
+      assert.ok(wt.worktreePath)
+
+      // Make a local commit and a dirty file inside writable worktree
+      fs.writeFileSync(path.join(wt.worktreePath, 'local.txt'), 'my commit\n')
+      execFileSync('git', ['add', 'local.txt'], { cwd: wt.worktreePath, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'local work'], { cwd: wt.worktreePath, stdio: 'ignore' })
+      const localHeadSha = execFileSync('git', ['-C', wt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+      fs.writeFileSync(path.join(wt.worktreePath, 'dirty.txt'), 'uncommitted\n')
+
+      // Push a newer commit on origin/feat/write-pr
+      fs.writeFileSync(path.join(seedDir, 'remote.txt'), 'from remote\n')
+      execFileSync('git', ['add', 'remote.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'remote update'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'feat/write-pr'], { cwd: seedDir, stdio: 'ignore' })
+      const remoteHeadSha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      const res = await syncTaskWorktreeForPrAsync(wt.worktreePath, {
+        readOnlyPr: false,
+        prUrl: 'https://github.com/org/repo/pull/88',
+        targetHeadSha: remoteHeadSha,
+      })
+      assert.deepEqual(res, {
+        synced: false,
+        localHeadSha,
+        dirty: true,
+      })
+
+      // Local HEAD and dirty edit are untouched, while origin/feat/write-pr was fetched
+      assert.equal(
+        execFileSync('git', ['-C', wt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        localHeadSha,
+      )
+      assert.equal(fs.readFileSync(path.join(wt.worktreePath, 'dirty.txt'), 'utf8'), 'uncommitted\n')
+      assert.equal(
+        execFileSync('git', ['-C', wt.worktreePath, 'rev-parse', 'refs/remotes/origin/feat/write-pr'], {
+          encoding: 'utf8',
+        }).trim(),
+        remoteHeadSha,
+      )
+
+      await removeTaskWorktreeAsync(localDir, wt.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('readOnlyPr createTaskWorktree and createTaskWorktreeAsync always fetch fresh pull/N/head even when a stale local branch exists', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-pr-stale-local-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# init\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+
+      // Create PR #55 branch at v1
+      execFileSync('git', ['checkout', '-b', 'pr/stale-55'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'pr.txt'), 'v1\n')
+      execFileSync('git', ['add', 'pr.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'v1'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'pr/stale-55'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/55/head'], { cwd: seedDir, stdio: 'ignore' })
+      const v1Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Clone local repo and create a local branch at v1 (making localExists === true)
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['branch', 'pr/stale-55', 'origin/pr/stale-55'], { cwd: localDir, stdio: 'ignore' })
+      assert.equal(
+        execFileSync('git', ['-C', localDir, 'rev-parse', 'refs/heads/pr/stale-55'], { encoding: 'utf8' }).trim(),
+        v1Sha,
+      )
+
+      // Advance refs/pull/55/head to v2 on origin (stale local branch & origin/pr/stale-55 stay at v1)
+      fs.writeFileSync(path.join(seedDir, 'pr.txt'), 'v2\n')
+      execFileSync('git', ['add', 'pr.txt'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'v2'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/55/head'], { cwd: seedDir, stdio: 'ignore' })
+      const v2Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      const prUrl = 'https://github.com/org/repo/pull/55'
+
+      // Sync createTaskWorktree must still fetch fresh pull/55/head even though local branch exists
+      const syncWt = createTaskWorktree(localDir, 'stalesyn-1111', 'Stale Sync PR 55', wtRoot, 'pr/stale-55', {
+        readOnlyPr: true,
+        prUrl,
+      })
+      assert.ok(syncWt.worktreePath)
+      assert.equal(
+        execFileSync('git', ['-C', syncWt.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        '',
+      )
+      assert.equal(
+        execFileSync('git', ['-C', syncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v2Sha,
+      )
+      removeTaskWorktree(localDir, syncWt.worktreePath)
+
+      // Async createTaskWorktreeAsync must also fetch fresh pull/55/head even though local branch exists
+      const asyncWt = await createTaskWorktreeAsync(
+        localDir,
+        'staleasy-2222',
+        'Stale Async PR 55',
+        wtRoot,
+        'pr/stale-55',
+        { readOnlyPr: true, prUrl },
+      )
+      assert.ok(asyncWt.worktreePath)
+      assert.equal(
+        execFileSync('git', ['-C', asyncWt.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        '',
+      )
+      assert.equal(
+        execFileSync('git', ['-C', asyncWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        v2Sha,
+      )
+      await removeTaskWorktreeAsync(localDir, asyncWt.worktreePath)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

@@ -43,6 +43,7 @@ import {
 import { Markdown } from './Markdown';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
 import './ux-enhancements.css';
+import './orchestrator-chat.css';
 
 interface BoardProps {
   projectId: string;
@@ -719,54 +720,11 @@ export function Board({
                 const matchedFailedRun = failedRunByMsgId.get(msg.id);
                 const isCopied = copiedMsgId === msg.id;
                 const isRetrying = matchedFailedRun ? retryingRunId === matchedFailedRun.id : false;
+                const isOrchestratorMsg =
+                  msg.author_type === 'agent' && msg.author_name.toLowerCase() === 'orchestrator';
 
-                return (
-                  <article key={msg.id} className={`message-card author-${msg.author_type}`}>
-                    <div className="message-meta">
-                      <span className={`message-author ${msg.author_type}`}>
-                        {msg.author_type === 'user' && (
-                          <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                        )}
-                        {msg.author_type === 'agent' && (
-                          <AgentIcon name={msg.author_name} size={ICON_SIZE.sm} />
-                        )}
-                        {msg.author_type === 'system' && (
-                          <Cpu size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                        )}
-                        {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
-                      </span>
-
-                      {msg.event_type && (
-                        <span className="badge-event" title="Event type">
-                          <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          {msg.event_type}
-                        </span>
-                      )}
-
-                      {msg.hop_count > 0 && (
-                        <span className="hop-badge" title="Agent handoff hop count">
-                          hop {msg.hop_count}
-                        </span>
-                      )}
-
-                      <span className="message-time">{formatTimestamp(msg.created_at)}</span>
-
-                      <button
-                        type="button"
-                        className={`msg-copy-btn${isCopied ? ' copied' : ''}`}
-                        onClick={() => void handleCopyMessage(msg)}
-                        title={isCopied ? 'Copied' : 'Copy message'}
-                        aria-label={isCopied ? 'Copied message' : 'Copy message'}
-                      >
-                        {isCopied ? (
-                          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        ) : (
-                          <Copy size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        )}
-                        <span>{isCopied ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-
+                const messageContents = (
+                  <>
                     <div className="message-body">
                       <Markdown
                         content={msg.body}
@@ -828,6 +786,66 @@ export function Board({
                           {isRetrying ? 'Retrying...' : 'Retry'}
                         </button>
                       </div>
+                    )}
+                  </>
+                );
+
+                return (
+                  <article
+                    key={msg.id}
+                    className={`message-card author-${msg.author_type}${
+                      isOrchestratorMsg ? ' author-orchestrator' : ''
+                    }`}
+                  >
+                    <div className="message-meta">
+                      <span className={`message-author ${msg.author_type}`}>
+                        {msg.author_type === 'user' && (
+                          <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        {msg.author_type === 'agent' && (
+                          <AgentIcon name={msg.author_name} size={ICON_SIZE.sm} />
+                        )}
+                        {msg.author_type === 'system' && (
+                          <Cpu size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        {msg.author_type === 'agent' ? `@${msg.author_name}` : msg.author_name}
+                      </span>
+
+                      {msg.event_type && (
+                        <span className="badge-event" title="Event type">
+                          <Tag size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                          {msg.event_type}
+                        </span>
+                      )}
+
+                      {msg.hop_count > 0 && (
+                        <span className="hop-badge" title="Agent handoff hop count">
+                          hop {msg.hop_count}
+                        </span>
+                      )}
+
+                      <span className="message-time">{formatTimestamp(msg.created_at)}</span>
+
+                      <button
+                        type="button"
+                        className={`msg-copy-btn${isCopied ? ' copied' : ''}`}
+                        onClick={() => void handleCopyMessage(msg)}
+                        title={isCopied ? 'Copied' : 'Copy message'}
+                        aria-label={isCopied ? 'Copied message' : 'Copy message'}
+                      >
+                        {isCopied ? (
+                          <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        ) : (
+                          <Copy size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                        )}
+                        <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+
+                    {isOrchestratorMsg ? (
+                      <div className="message-orchestrator-body">{messageContents}</div>
+                    ) : (
+                      messageContents
                     )}
                   </article>
                 );

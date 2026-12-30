@@ -2456,21 +2456,66 @@ describe('server/bob.ts', () => {
     const baseCtx = { availableAgents: ['builder', 'reviewer'], activeWorkerAgents: [] }
     const waitApprovalLocked = { ...baseCtx, workflowStatus: 'waiting_approval' }
     const waitApprovalSteer = { ...baseCtx, workflowStatus: 'waiting_approval', allowWaitingApprovalActions: true }
+    const pausedCtx = { ...baseCtx, workflowStatus: 'paused' }
+    const runningCtx = { ...baseCtx, workflowStatus: 'running' }
+    const waitOrchCtx = { ...baseCtx, workflowStatus: 'waiting_orchestrator' }
 
-    const delErr = parseOrchestratorActions(
-      JSON.stringify({ actions: [{ type: 'delegate', agent: 'builder', prompt: 'x' }] }),
-      waitApprovalLocked,
-    )
-    assert.equal(delErr.ok, false)
-    assert.match(delErr.error, /workflow_advance/)
-    assert.match(delErr.error, /reply_user/)
+    // Side-channel delegate is allowed in waiting_approval (with or without allowWaitingApprovalActions) and paused
+    for (const [label, ctx] of [
+      ['waiting_approval locked', waitApprovalLocked],
+      ['waiting_approval steer', waitApprovalSteer],
+      ['paused', pausedCtx],
+    ]) {
+      const delOk = parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'delegate', agent: 'builder', prompt: 'off-pipeline check' }] }),
+        ctx,
+      )
+      assert.equal(delOk.ok, true, `expected delegate allowed in ${label}`)
+    }
 
-    const compErr = parseOrchestratorActions(
-      JSON.stringify({ actions: [{ type: 'complete', summary: 'x' }] }),
-      waitApprovalLocked,
-    )
-    assert.equal(compErr.ok, false)
-    assert.match(compErr.error, /workflow_complete/)
+    // Freeform delegate stays blocked in running and waiting_orchestrator
+    for (const [label, ctx] of [
+      ['running', runningCtx],
+      ['waiting_orchestrator', waitOrchCtx],
+    ]) {
+      const delErr = parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'delegate', agent: 'builder', prompt: 'x' }] }),
+        ctx,
+      )
+      assert.equal(delErr.ok, false, `expected delegate blocked in ${label}`)
+      assert.match(delErr.error, /Cannot use freeform "delegate"/)
+    }
+
+    // Combining delegate with terminal/blocking actions stays forbidden even when delegate is allowed
+    for (const blockingAction of [
+      { type: 'workflow_advance', note: 'go' },
+      { type: 'workflow_pause', reason: 'hold' },
+      { type: 'ask_user', title: 'Question', brief: 'Need input' },
+      { type: 'complete', summary: 'done' },
+    ]) {
+      const comboCtx = blockingAction.type === 'complete' ? pausedCtx : waitApprovalSteer
+      const comboErr = parseOrchestratorActions(
+        JSON.stringify({
+          actions: [{ type: 'delegate', agent: 'builder', prompt: 'check' }, blockingAction],
+        }),
+        comboCtx,
+      )
+      assert.equal(comboErr.ok, false, `expected delegate + ${blockingAction.type} to fail`)
+    }
+
+    // complete remains blocked in waiting_approval, running, and waiting_orchestrator
+    for (const [label, ctx] of [
+      ['waiting_approval', waitApprovalLocked],
+      ['running', runningCtx],
+      ['waiting_orchestrator', waitOrchCtx],
+    ]) {
+      const compErr = parseOrchestratorActions(
+        JSON.stringify({ actions: [{ type: 'complete', summary: 'x' }] }),
+        ctx,
+      )
+      assert.equal(compErr.ok, false, `expected complete blocked in ${label}`)
+      assert.match(compErr.error, /workflow_complete/)
+    }
 
     assert.equal(
       parseOrchestratorActions(JSON.stringify({ actions: [{ type: 'reply_user', message: 'Still waiting' }] }), waitApprovalLocked).ok,
@@ -2515,6 +2560,9 @@ describe('server/bob.ts', () => {
     assert.match(orchPrompt, /git push origin HEAD:<pr-head-branch>/)
     assert.match(orchPrompt, /gh pr edit --body-file/)
     assert.match(orchPrompt, /max_cost_usd.*single-worker/i)
+    assert.match(orchPrompt, /running.*waiting_orchestrator.*do NOT use.*complete.*delegate/i)
+    assert.match(orchPrompt, /waiting_approval.*paused.*side-channel.*delegate.*allowed/i)
+    assert.match(orchPrompt, /complete.*remains forbidden during.*waiting_approval/i)
 
     const builderTemplate = AGENT_TEMPLATES.find((t) => t.id === 'builder')
     assert.ok(builderTemplate)
@@ -2768,5 +2816,262 @@ describe('server/bob.ts', () => {
         `expected workflow_resume blocked when status is ${status}`,
       )
     }
+  })
+
+  it('buildOrchestratorPrompt includes user-facing reply formatting guidance', () => {
+    const prompt = buildOrchestratorPrompt({
+      project: { id: 'p1', name: 'Owlery', path: '/tmp/owlery', description: '', created_at: '' },
+      task: {
+        id: 't1',
+        project_id: 'p1',
+        title: 'Improve readability',
+        description: '',
+        status: 'open',
+        branch_name: null,
+        worktree_path: null,
+        pr_url: null,
+        scope: null,
+        max_cost_usd: 10,
+        consecutive_wakes: 0,
+        max_consecutive_wakes: 6,
+        created_at: '',
+        updated_at: '',
+      },
+      availableAgents: [],
+      activeWorkers: [],
+      taskMemories: [],
+      recentMessages: [],
+      pendingNotices: [],
+    })
+
+    assert.match(prompt, /User-facing reply formatting:/)
+    assert.match(prompt, /> \*\*Verdict:\*\*/)
+    assert.match(prompt, /> \*\*Status:\*\*/)
+    assert.match(prompt, /###` Markdown headings/)
+    assert.match(prompt, /Markdown tables/)
+    assert.match(prompt, /<details><summary>N non-blocking suggestions<\/summary>/)
+    assert.match(prompt, /> \*\*Needs your input:\*\*/)
+    assert.match(prompt, /avoid repeating header metadata/i)
+    assert.match(prompt, /External \/ read-only PR reviews/)
+    assert.match(prompt, /do NOT delegate `builder`/)
+  })
+
+  describe('PR status hydration', () => {
+    const project = { id: 'p1', name: 'Owlery', path: '/tmp/owlery', description: '', created_at: '' }
+    const task = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Fix PR',
+      description: '',
+      status: 'open',
+      branch_name: 'feat/x',
+      worktree_path: '/tmp/wt',
+      pr_url: 'https://github.com/o/r/pull/850',
+      scope: null,
+      max_cost_usd: 10,
+      consecutive_wakes: 0,
+      max_consecutive_wakes: 6,
+      created_at: '',
+      updated_at: '',
+    }
+    const agent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'builder',
+      role_prompt: 'Build',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      created_at: '',
+    }
+    const HEAD = '3d14d58f9aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const OLD_HEAD = '1111111110bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const mkComment = (id, createdAt, body, extra = {}) => ({
+      id,
+      author: 'alice',
+      body,
+      createdAt,
+      url: null,
+      kind: 'comment',
+      ...extra,
+    })
+    const mkPr = (over = {}) => ({
+      url: 'https://github.com/o/r/pull/850',
+      number: 850,
+      title: 'Add thing',
+      state: 'OPEN',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      reviewDecision: 'CHANGES_REQUESTED',
+      headRefName: 'feat/x',
+      baseRefName: 'main',
+      headRefOid: HEAD,
+      ciSummary: 'failing',
+      checks: [],
+      failedChecks: [
+        { name: 'unit-tests', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+        { name: 'lint', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null },
+      ],
+      pendingChecks: [{ name: 'e2e', status: 'IN_PROGRESS', conclusion: null, detailsUrl: null }],
+      reviews: [],
+      comments: [],
+      unaddressedCommentCount: 0,
+      unaddressedComments: [],
+      latestUnaddressedComment: null,
+      latestFeedback: null,
+      fetchedAt: '2026-01-02T00:00:00Z',
+      ...over,
+    })
+
+    it('orchestrator prompts emit one compact PR line without comment bodies', () => {
+      const secretBody = 'SECRET-COMMENT-BODY please rename foo'
+      const prStatus = mkPr({
+        unaddressedCommentCount: 3,
+        unaddressedComments: [mkComment('c1', '2026-01-02T00:00:00Z', secretBody)],
+        comments: [mkComment('c1', '2026-01-02T00:00:00Z', secretBody)],
+      })
+      const input = {
+        project,
+        task,
+        availableAgents: [],
+        activeWorkers: [],
+        taskMemories: [],
+        recentMessages: [],
+        pendingNotices: [],
+        prStatus,
+      }
+      const expected =
+        'PR #850 Status: OPEN | decision=CHANGES_REQUESTED | CI=failing (2 failed) (1 pending) | unaddressed_comments=3 | head=3d14d58f9'
+      for (const prompt of [buildOrchestratorPrompt(input), buildOrchestratorContinuationPrompt(input)]) {
+        assert.equal(prompt.split('\n').filter((l) => l.startsWith('PR #850 Status:')).length, 1)
+        assert.ok(prompt.includes(expected), prompt)
+        assert.doesNotMatch(prompt, /SECRET-COMMENT-BODY/)
+      }
+      const draft = buildOrchestratorPrompt({
+        ...input,
+        prStatus: mkPr({ isDraft: true, mergeable: 'CONFLICTING', failedChecks: [], pendingChecks: [], ciSummary: 'passing', reviewDecision: null, headRefOid: null }),
+      })
+      assert.match(draft, /PR #850 Status: OPEN \| draft \| mergeable=CONFLICTING \| decision=none \| CI=passing \| unaddressed_comments=0$/m)
+      assert.doesNotMatch(buildOrchestratorPrompt({ ...input, prStatus: undefined }), /PR #850 Status/)
+    })
+
+    it('buildPrompt adds ## PR Snapshot with metadata, checks, worktree, wrapped and capped comments', () => {
+      const comments = Array.from({ length: 10 }, (_, i) =>
+        mkComment(`c${i}`, `2026-01-02T00:00:0${i}Z`, `body-${i} ${'z'.repeat(600)}`),
+      )
+      comments[0] = mkComment('c0', '2026-01-02T00:00:00Z', 'inline note', {
+        kind: 'inline',
+        path: 'server/x.ts',
+        line: 42,
+      })
+      const prompt = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        task,
+        prStatus: mkPr({ isDraft: true, unaddressedCommentCount: 10, unaddressedComments: comments }),
+        prWorktreeStatus: { synced: false, localHeadSha: OLD_HEAD, dirty: true },
+      })
+      const snap = prompt.slice(prompt.indexOf('## PR Snapshot'))
+      assert.match(snap, /PR: #850 Add thing/)
+      assert.match(snap, /State: OPEN \(draft\)/)
+      assert.match(snap, /Branch: feat\/x -> main/)
+      assert.ok(snap.includes(`Head SHA: ${HEAD}`))
+      assert.match(snap, /Mergeable: MERGEABLE/)
+      assert.match(snap, /Review Decision: CHANGES_REQUESTED/)
+      assert.match(snap, /CI: failing \[failed: unit-tests, lint; pending: e2e\]/)
+      assert.match(snap, /Worktree HEAD: 111111111 \(differs from PR head 3d14d58f9\) \(dirty\)/)
+      assert.match(snap, /<untrusted_data source="github-pr">\n- \[inline\] @alice \(server\/x\.ts:42\): inline note/)
+      assert.match(snap, /\.\.\. \(\d+ more omitted\)\n<\/untrusted_data>/)
+      assert.match(snap, /Snapshot fetched by Owlery at 2026-01-02T00:00:00Z; inspect diffs\/files locally/)
+      const block = snap.slice(snap.indexOf('<untrusted_data'), snap.indexOf('</untrusted_data>'))
+      assert.ok(block.length < 3600, `comment block too large: ${block.length}`)
+      assert.doesNotMatch(block, /body-9/)
+
+      const synced = buildPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        prStatus: mkPr({ comments: [mkComment('c1', '2026-01-02T00:00:00Z', 'fallback recent')] }),
+        prWorktreeStatus: { synced: true, localHeadSha: HEAD, dirty: false },
+      })
+      assert.match(synced, /Worktree HEAD: 3d14d58f9 \(synced to PR head\)/)
+      assert.match(synced, /fallback recent/)
+      assert.doesNotMatch(buildPrompt({ project, agent, projectMemories: [], agentMemories: [], recentMessages: [] }), /## PR Snapshot/)
+    })
+
+    it('buildContinuationPrompt emits unchanged 1-liner when head, comments, and worktree match', () => {
+      const prompt = buildContinuationPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        task,
+        promptOverride: 'Continue',
+        lastRunCutoff: '2026-01-02T00:00:00Z',
+        lastPrHeadSha: HEAD,
+        prStatus: mkPr({
+          comments: [mkComment('c1', '2026-01-01T00:00:00Z', 'OLD-COMMENT-BODY')],
+        }),
+        prWorktreeStatus: { synced: true, localHeadSha: HEAD, dirty: false },
+      })
+      assert.match(
+        prompt,
+        /## PR Status\nPR #850 unchanged since your last run \(head: 3d14d58f9, CI: failing, decision: CHANGES_REQUESTED\)\./,
+      )
+      assert.doesNotMatch(prompt, /PR Updates Since Your Last Run/)
+      assert.doesNotMatch(prompt, /OLD-COMMENT-BODY/)
+    })
+
+    it('buildContinuationPrompt emits ## PR Updates when head moved, new comments arrived, and worktree diverged', () => {
+      const cutoff = '2026-01-02T00:00:00Z'
+      const prompt = buildContinuationPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        task,
+        promptOverride: 'Continue',
+        lastRunCutoff: cutoff,
+        lastPrHeadSha: OLD_HEAD,
+        prStatus: mkPr({
+          comments: [
+            mkComment('c-old', '2026-01-01T00:00:00Z', 'OLD-COMMENT-BODY'),
+            mkComment('c-new', '2026-01-03T00:00:00Z', 'NEW-COMMENT-BODY'),
+          ],
+        }),
+        prWorktreeStatus: { synced: false, localHeadSha: OLD_HEAD, dirty: false },
+      })
+      assert.match(prompt, /## PR Updates Since Your Last Run/)
+      assert.doesNotMatch(prompt, /unchanged since your last run/)
+      assert.match(prompt, /Head moved: 111111111 -> 3d14d58f9 \(run `git diff 111111111\.\.3d14d58f9` to see only new changes\)\./)
+      assert.match(prompt, /Worktree: remains at 111111111 \(differs from PR head 3d14d58f9\)\./)
+      assert.match(prompt, /CI: failing \[failed: unit-tests, lint; pending: e2e\]/)
+      assert.match(prompt, /Review Decision: CHANGES_REQUESTED/)
+      assert.match(prompt, /Mergeable: MERGEABLE/)
+      assert.match(prompt, /<untrusted_data source="github-pr">\n- \[comment\] @alice: NEW-COMMENT-BODY\n<\/untrusted_data>/)
+      assert.doesNotMatch(prompt, /OLD-COMMENT-BODY/)
+
+      // Synced worktree + head move, no new comments
+      const synced = buildContinuationPrompt({
+        project,
+        agent,
+        projectMemories: [],
+        agentMemories: [],
+        recentMessages: [],
+        promptOverride: 'Continue',
+        lastPrHeadSha: OLD_HEAD,
+        prStatus: mkPr(),
+        prWorktreeStatus: { synced: true, localHeadSha: HEAD, dirty: false },
+      })
+      assert.match(synced, /Worktree: synced to 3d14d58f9\./)
+    })
   })
 })

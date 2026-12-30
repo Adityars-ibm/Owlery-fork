@@ -76,6 +76,7 @@ export interface ListNotificationsOptions {
   projectId?: string
   unreadOnly?: boolean
   includeDismissed?: boolean
+  kinds?: NotificationKind[]
   limit?: number
 }
 
@@ -273,6 +274,7 @@ export interface TaskSession {
   agent_id: string
   bob_session_id: string
   cumulative_cost_usd: number
+  last_pr_head_sha: string | null
   updated_at: string
 }
 
@@ -782,7 +784,7 @@ const VALID_APPROVAL_KINDS = new Set<ApprovalKind>([
   'guardrail_budget',
   'guardrail_wakes',
 ])
-const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
+export const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
   'pr_merged',
   'pr_closed',
   'pr_ci_failed',
@@ -1102,6 +1104,10 @@ function toTaskSession(row: Record<string, unknown>): TaskSession {
     agent_id: String(row.agent_id),
     bob_session_id: String(row.bob_session_id),
     cumulative_cost_usd: Number(row.cumulative_cost_usd ?? 0),
+    last_pr_head_sha:
+      typeof row.last_pr_head_sha === 'string' && row.last_pr_head_sha.trim()
+        ? row.last_pr_head_sha.trim()
+        : null,
     updated_at: String(row.updated_at),
   }
 }
@@ -1303,6 +1309,7 @@ export function createDb(dbPath?: string) {
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
       bob_session_id TEXT NOT NULL,
       cumulative_cost_usd REAL NOT NULL DEFAULT 0,
+      last_pr_head_sha TEXT,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (task_id, agent_id)
     );
@@ -1500,6 +1507,9 @@ export function createDb(dbPath?: string) {
   }
   if (!hasColumn('task_sessions', 'cumulative_cost_usd')) {
     sqlite.exec('ALTER TABLE task_sessions ADD COLUMN cumulative_cost_usd REAL NOT NULL DEFAULT 0;')
+  }
+  if (!hasColumn('task_sessions', 'last_pr_head_sha')) {
+    sqlite.exec('ALTER TABLE task_sessions ADD COLUMN last_pr_head_sha TEXT;')
   }
   if (!hasColumn('approvals', 'workflow_step_index')) {
     sqlite.exec('ALTER TABLE approvals ADD COLUMN workflow_step_index INTEGER;')
@@ -2358,6 +2368,7 @@ export function createDb(dbPath?: string) {
     agentId: string,
     bobSessionId: string,
     cumulativeCostUsd?: number,
+    lastPrHeadSha?: string | null,
   ): TaskSession {
     const existing = getTaskSession(taskId, agentId)
     const nextCost =
@@ -2366,18 +2377,28 @@ export function createDb(dbPath?: string) {
         : existing && existing.bob_session_id === bobSessionId
           ? existing.cumulative_cost_usd
           : 0
+    const nextLastPrHeadSha =
+      lastPrHeadSha !== undefined
+        ? typeof lastPrHeadSha === 'string' && lastPrHeadSha.trim()
+          ? lastPrHeadSha.trim()
+          : null
+        : existing && existing.bob_session_id === bobSessionId
+          ? existing.last_pr_head_sha
+          : null
     const updated_at = new Date().toISOString()
     runSql(
-      `INSERT INTO task_sessions (task_id, agent_id, bob_session_id, cumulative_cost_usd, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO task_sessions (task_id, agent_id, bob_session_id, cumulative_cost_usd, last_pr_head_sha, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(task_id, agent_id) DO UPDATE SET
          bob_session_id = excluded.bob_session_id,
          cumulative_cost_usd = excluded.cumulative_cost_usd,
+         last_pr_head_sha = excluded.last_pr_head_sha,
          updated_at = excluded.updated_at`,
       taskId,
       agentId,
       bobSessionId,
       nextCost,
+      nextLastPrHeadSha,
       updated_at,
     )
     return {
@@ -2385,6 +2406,7 @@ export function createDb(dbPath?: string) {
       agent_id: agentId,
       bob_session_id: bobSessionId,
       cumulative_cost_usd: nextCost,
+      last_pr_head_sha: nextLastPrHeadSha,
       updated_at,
     }
   }
@@ -2416,6 +2438,7 @@ export function createDb(dbPath?: string) {
       agent_id: agentId,
       bob_session_id: bobSessionId,
       cumulative_cost_usd: safeCost,
+      last_pr_head_sha: existing.last_pr_head_sha,
       updated_at,
     }
   }
@@ -3653,6 +3676,11 @@ export function createDb(dbPath?: string) {
     if (opts.unreadOnly) {
       conditions.push('read_at IS NULL')
     }
+    if (opts.kinds && opts.kinds.length > 0) {
+      const placeholders = opts.kinds.map(() => '?').join(', ')
+      conditions.push(`kind IN (${placeholders})`)
+      params.push(...opts.kinds)
+    }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
     const rawLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 100
     const limit = Math.max(1, Math.min(200, Math.floor(rawLimit)))
@@ -3686,19 +3714,22 @@ export function createDb(dbPath?: string) {
     return getNotification(id)
   }
 
-  function markAllNotificationsRead(projectId?: string): number {
+  function markAllNotificationsRead(projectId?: string, kinds?: NotificationKind[]): number {
     const now = new Date().toISOString()
+    const conditions = ['dismissed_at IS NULL', 'read_at IS NULL']
+    const params: SQLInputValue[] = [now]
     if (projectId) {
-      const info = runSql(
-        'UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL AND project_id = ?',
-        now,
-        projectId,
-      )
-      return Number(info.changes)
+      conditions.push('project_id = ?')
+      params.push(projectId)
+    }
+    if (kinds && kinds.length > 0) {
+      const placeholders = kinds.map(() => '?').join(', ')
+      conditions.push(`kind IN (${placeholders})`)
+      params.push(...kinds)
     }
     const info = runSql(
-      'UPDATE notifications SET read_at = ? WHERE dismissed_at IS NULL AND read_at IS NULL',
-      now,
+      `UPDATE notifications SET read_at = ? WHERE ${conditions.join(' AND ')}`,
+      ...params,
     )
     return Number(info.changes)
   }
@@ -3736,21 +3767,22 @@ export function createDb(dbPath?: string) {
     return getNotification(id)
   }
 
-  function clearNotifications(projectId?: string): number {
+  function clearNotifications(projectId?: string, kinds?: NotificationKind[]): number {
     const now = new Date().toISOString()
+    const conditions = ['dismissed_at IS NULL']
+    const params: SQLInputValue[] = [now, now]
     if (projectId) {
-      const info = runSql(
-        'UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE dismissed_at IS NULL AND project_id = ?',
-        now,
-        now,
-        projectId,
-      )
-      return Number(info.changes)
+      conditions.push('project_id = ?')
+      params.push(projectId)
+    }
+    if (kinds && kinds.length > 0) {
+      const placeholders = kinds.map(() => '?').join(', ')
+      conditions.push(`kind IN (${placeholders})`)
+      params.push(...kinds)
     }
     const info = runSql(
-      'UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE dismissed_at IS NULL',
-      now,
-      now,
+      `UPDATE notifications SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE ${conditions.join(' AND ')}`,
+      ...params,
     )
     return Number(info.changes)
   }

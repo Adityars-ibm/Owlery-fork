@@ -1548,4 +1548,212 @@ describe('server/db.ts', () => {
       assert.equal(db.listNotifications().length, 0)
     })
   })
+
+  it('supports kinds filtering in listNotifications, markAllNotificationsRead, and clearNotifications', () => {
+    withTempDb((db) => {
+      const p1 = db.createProject({ name: 'KindsP1', path: '/tmp/kinds-p1' })
+      const p2 = db.createProject({ name: 'KindsP2', path: '/tmp/kinds-p2' })
+
+      const p1PrMerged = db.createNotification({
+        project_id: p1.id,
+        kind: 'pr_merged',
+        title: 'PR merged in P1',
+        body: 'Merged',
+      })
+      const p1Approval = db.createNotification({
+        project_id: p1.id,
+        kind: 'approval_requested',
+        title: 'Approval in P1',
+        body: 'Approve',
+      })
+      const p1RunDone = db.createNotification({
+        project_id: p1.id,
+        kind: 'run_completed',
+        title: 'Run done in P1',
+        body: 'Done',
+      })
+      const p2PrMerged = db.createNotification({
+        project_id: p2.id,
+        kind: 'pr_merged',
+        title: 'PR merged in P2',
+        body: 'Merged',
+      })
+      const p2RunFailed = db.createNotification({
+        project_id: p2.id,
+        kind: 'run_failed',
+        title: 'Run failed in P2',
+        body: 'Failed',
+      })
+
+      // listNotifications with kinds filter
+      assert.deepEqual(
+        db.listNotifications({ kinds: ['pr_merged'] }).map((n) => n.id).sort(),
+        [p1PrMerged.id, p2PrMerged.id].sort(),
+      )
+      assert.deepEqual(
+        db.listNotifications({ projectId: p1.id, kinds: ['run_completed', 'run_failed'] }).map((n) => n.id),
+        [p1RunDone.id],
+      )
+      // Empty kinds array behaves like omitted
+      assert.equal(db.listNotifications({ kinds: [] }).length, 5)
+
+      // markAllNotificationsRead with projectId + kinds only touches matching project and kinds
+      assert.equal(db.markAllNotificationsRead(p1.id, ['pr_merged', 'pr_closed']), 1)
+      assert.ok(db.getNotification(p1PrMerged.id)?.read_at)
+      assert.equal(db.getNotification(p1Approval.id)?.read_at, null)
+      assert.equal(db.getNotification(p1RunDone.id)?.read_at, null)
+      assert.equal(db.getNotification(p2PrMerged.id)?.read_at, null)
+      assert.equal(db.getNotification(p2RunFailed.id)?.read_at, null)
+
+      // markAllNotificationsRead without projectId + kinds touches all projects for those kinds
+      assert.equal(db.markAllNotificationsRead(undefined, ['run_completed', 'run_failed']), 2)
+      assert.ok(db.getNotification(p1RunDone.id)?.read_at)
+      assert.ok(db.getNotification(p2RunFailed.id)?.read_at)
+      assert.equal(db.getNotification(p1Approval.id)?.read_at, null)
+      assert.equal(db.getNotification(p2PrMerged.id)?.read_at, null)
+
+      // clearNotifications with projectId + kinds only dismisses matching project and kinds
+      assert.equal(db.clearNotifications(p1.id, ['approval_requested']), 1)
+      assert.ok(db.getNotification(p1Approval.id)?.dismissed_at)
+      assert.ok(db.getNotification(p1Approval.id)?.read_at)
+      assert.equal(db.getNotification(p1PrMerged.id)?.dismissed_at, null)
+      assert.equal(db.getNotification(p1RunDone.id)?.dismissed_at, null)
+      assert.equal(db.getNotification(p2PrMerged.id)?.dismissed_at, null)
+      assert.equal(db.getNotification(p2RunFailed.id)?.dismissed_at, null)
+
+      // clearNotifications without projectId + kinds dismisses matching kinds across all projects
+      assert.equal(db.clearNotifications(undefined, ['pr_merged']), 2)
+      assert.ok(db.getNotification(p1PrMerged.id)?.dismissed_at)
+      assert.ok(db.getNotification(p2PrMerged.id)?.dismissed_at)
+      assert.ok(db.getNotification(p2PrMerged.id)?.read_at)
+      assert.equal(db.getNotification(p1RunDone.id)?.dismissed_at, null)
+      assert.equal(db.getNotification(p2RunFailed.id)?.dismissed_at, null)
+
+      // Empty kinds array clears all remaining
+      assert.equal(db.clearNotifications(undefined, []), 2)
+      assert.equal(db.listNotifications().length, 0)
+    })
+  })
+
+  it('persists, preserves, resets, and migrates task_sessions.last_pr_head_sha', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'SessSha', path: '/tmp/sesssha' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const t = db.createTask({ project_id: p.id, title: 'Track PR SHA' })
+
+      const s1 = db.upsertTaskSession(t.id, a.id, 'bob-s1')
+      assert.equal(s1.last_pr_head_sha, null)
+
+      const s2 = db.upsertTaskSession(t.id, a.id, 'bob-s1', 1.25, '  deadbeef01  ')
+      assert.equal(s2.last_pr_head_sha, 'deadbeef01')
+      assert.equal(db.getTaskSession(t.id, a.id)?.last_pr_head_sha, 'deadbeef01')
+
+      // Omitting lastPrHeadSha for same session preserves existing value
+      const s3 = db.upsertTaskSession(t.id, a.id, 'bob-s1')
+      assert.equal(s3.last_pr_head_sha, 'deadbeef01')
+      assert.equal(s3.cumulative_cost_usd, 1.25)
+
+      // updateTaskSessionCost preserves last_pr_head_sha
+      const s4 = db.updateTaskSessionCost(t.id, a.id, 'bob-s1', 2.5)
+      assert.equal(s4?.last_pr_head_sha, 'deadbeef01')
+      assert.equal(db.getTaskSession(t.id, a.id)?.last_pr_head_sha, 'deadbeef01')
+
+      // Blank string explicitly clears last_pr_head_sha to null
+      const s5 = db.upsertTaskSession(t.id, a.id, 'bob-s1', undefined, '   ')
+      assert.equal(s5.last_pr_head_sha, null)
+
+      // Set again, then verify replacing bob_session_id resets last_pr_head_sha to null
+      db.upsertTaskSession(t.id, a.id, 'bob-s1', undefined, 'cafebabe02')
+      const s6 = db.upsertTaskSession(t.id, a.id, 'bob-s2')
+      assert.equal(s6.bob_session_id, 'bob-s2')
+      assert.equal(s6.last_pr_head_sha, null)
+      assert.equal(db.getTaskSession(t.id, a.id)?.last_pr_head_sha, null)
+
+      // Explicit lastPrHeadSha on a new session is written
+      const s7 = db.upsertTaskSession(t.id, a.id, 'bob-s3', 0.5, 'newsha03')
+      assert.equal(s7.last_pr_head_sha, 'newsha03')
+    })
+
+    // Migration: legacy task_sessions table without last_pr_head_sha column
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-db-sha-mig-test-'))
+    const legacyDbPath = path.join(dir, 'legacy-sha.sqlite')
+    try {
+      const legacy = new DatabaseSync(legacyDbPath)
+      const now = new Date().toISOString()
+      legacy.exec(`
+        CREATE TABLE projects (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          path TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE agents (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          role_prompt TEXT NOT NULL,
+          subscriptions TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'idle',
+          max_turns INTEGER,
+          max_cost_usd REAL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open',
+          created_at TEXT NOT NULL,
+          closed_at TEXT
+        );
+        CREATE TABLE task_sessions (
+          task_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          bob_session_id TEXT NOT NULL,
+          cumulative_cost_usd REAL NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (task_id, agent_id)
+        );
+      `)
+      legacy.prepare('INSERT INTO projects (id, name, path, created_at) VALUES (?, ?, ?, ?)').run(
+        'p-1',
+        'Legacy',
+        '/tmp/legacy',
+        now,
+      )
+      legacy
+        .prepare('INSERT INTO agents (id, project_id, name, role_prompt, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run('a-1', 'p-1', 'builder', 'Build', now)
+      legacy.prepare('INSERT INTO tasks (id, project_id, title, created_at) VALUES (?, ?, ?, ?)').run(
+        't-1',
+        'p-1',
+        'Old Task',
+        now,
+      )
+      legacy
+        .prepare(
+          'INSERT INTO task_sessions (task_id, agent_id, bob_session_id, cumulative_cost_usd, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('t-1', 'a-1', 'old-sess', 1.5, now)
+      legacy.close()
+
+      const migrated = createDb(legacyDbPath)
+      try {
+        const sess = migrated.getTaskSession('t-1', 'a-1')
+        assert.ok(sess)
+        assert.equal(sess.cumulative_cost_usd, 1.5)
+        assert.equal(sess.last_pr_head_sha, null)
+        const updated = migrated.upsertTaskSession('t-1', 'a-1', 'old-sess', undefined, 'migratedsha')
+        assert.equal(updated.last_pr_head_sha, 'migratedsha')
+        assert.equal(migrated.getTaskSession('t-1', 'a-1')?.last_pr_head_sha, 'migratedsha')
+      } finally {
+        migrated.close()
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

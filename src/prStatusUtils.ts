@@ -1,5 +1,19 @@
 import type { PrStatusSnapshot, Task } from './api';
 
+export function isApprovalRequiredCheck(check: { status?: string | null }): boolean {
+  return (check.status ?? '').trim().toUpperCase() === 'ACTION_REQUIRED';
+}
+
+export function getPendingCiLabel(
+  prStatus: Pick<PrStatusSnapshot, 'pendingChecks'> | null
+): string {
+  const pending = prStatus?.pendingChecks ?? [];
+  if (pending.length > 0 && pending.every(isApprovalRequiredCheck)) {
+    return 'CI Needs Approval';
+  }
+  return 'CI Pending';
+}
+
 export function hasUnaddressedChangesRequested(
   task: Pick<Task, 'created_at' | 'pr_comments_seen_at'>,
   prStatus: PrStatusSnapshot | null

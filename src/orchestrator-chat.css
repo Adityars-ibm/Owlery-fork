@@ -1,0 +1,126 @@
+/* C+D2 (Tinted Header + Open Rail Body) styles for @orchestrator messages */
+
+.message-card.author-orchestrator {
+  align-self: flex-start;
+  width: 100%;
+  max-width: min(94%, 78ch);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  border-radius: 0;
+}
+
+.message-card.author-orchestrator > .message-meta {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border);
+  border-left: 3px solid rgba(56, 189, 248, 0.55);
+  border-radius: 8px 8px 8px 2px;
+  padding: 8px 14px;
+  margin-bottom: 0;
+}
+
+.message-card.author-orchestrator > .message-meta .message-time {
+  color: var(--text-secondary);
+}
+
+.message-card.author-orchestrator > .message-meta .msg-copy-btn {
+  opacity: 0.78;
+}
+
+.message-card.author-orchestrator:hover > .message-meta .msg-copy-btn,
+.message-card.author-orchestrator:focus-within > .message-meta .msg-copy-btn,
+.message-card.author-orchestrator > .message-meta .msg-copy-btn:hover,
+.message-card.author-orchestrator > .message-meta .msg-copy-btn:focus-visible,
+.message-card.author-orchestrator > .message-meta .msg-copy-btn.copied {
+  opacity: 1;
+}
+
+.message-card.author-orchestrator > .message-orchestrator-body {
+  margin-left: 1px;
+  border-left: 2px solid rgba(56, 189, 248, 0.38);
+  padding: 14px 4px 2px 18px;
+}
+
+/* Balanced typography inside @orchestrator messages */
+.message-card.author-orchestrator .md-content {
+  gap: 10px;
+}
+
+.message-card.author-orchestrator .md-list {
+  gap: 7px;
+}
+
+.message-card.author-orchestrator .md-h2,
+.message-card.author-orchestrator .md-h3 {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.message-card.author-orchestrator .md-h3 {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.message-card.author-orchestrator .md-content > .md-h2:first-child,
+.message-card.author-orchestrator .md-content > .md-h3:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+/* Soft borderless inline code for orchestrator and agent messages */
+.message-card.author-orchestrator .md-inline-code,
+.message-card.author-agent .md-inline-code {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: transparent;
+  padding: 1px 4px;
+}
+
+.message-card.author-orchestrator .md-file-btn .md-inline-code,
+.message-card.author-agent .md-file-btn .md-inline-code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+/* Run metadata footer inside @orchestrator messages */
+.message-card.author-orchestrator .message-run-footer {
+  border-top: 1px dashed var(--border);
+  color: var(--text-secondary);
+  margin-top: 12px;
+  padding-top: 8px;
+}
+
+/* Light theme contrast overrides */
+:root[data-theme='light'] .message-card.author-orchestrator > .message-meta {
+  border-left-color: rgba(2, 132, 199, 0.65);
+}
+
+:root[data-theme='light'] .message-card.author-orchestrator > .message-orchestrator-body {
+  border-left-color: rgba(2, 132, 199, 0.42);
+}
+
+:root[data-theme='light'] .message-card.author-orchestrator .md-inline-code,
+:root[data-theme='light'] .message-card.author-agent .md-inline-code {
+  background: rgba(100, 116, 139, 0.13);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .message-card.author-orchestrator > .message-meta {
+    border-left-color: rgba(2, 132, 199, 0.65);
+  }
+
+  :root:not([data-theme='dark']) .message-card.author-orchestrator > .message-orchestrator-body {
+    border-left-color: rgba(2, 132, 199, 0.42);
+  }
+
+  :root:not([data-theme='dark']) .message-card.author-orchestrator .md-inline-code,
+  :root:not([data-theme='dark']) .message-card.author-agent .md-inline-code {
+    background: rgba(100, 116, 139, 0.13);
+  }
+}

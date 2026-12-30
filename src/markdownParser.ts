@@ -30,8 +30,50 @@ export type BlockNode =
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; children: InlineNode[] }
   | { type: 'table'; headers: InlineNode[][]; aligns: TableAlign[]; rows: InlineNode[][][] }
   | { type: 'blockquote'; children: BlockNode[] }
+  | { type: 'details'; summary: InlineNode[]; children: BlockNode[] }
   | { type: 'list'; ordered: boolean; items: ListItemNode[]; hasTasks: boolean; allTasks: boolean }
   | { type: 'paragraph'; lines: InlineNode[][] };
+
+export type BlockquoteCalloutKind = 'tldr-success' | 'tldr-info' | 'attention' | null;
+
+function extractInlineText(nodes: InlineNode[]): string {
+  return nodes
+    .map((node) => {
+      if (node.type === 'text' || node.type === 'code') return node.value;
+      if (node.type === 'mention') return node.raw;
+      if ('children' in node) return extractInlineText(node.children);
+      return '';
+    })
+    .join('');
+}
+
+export function classifyBlockquoteCallout(blocks: BlockNode[]): BlockquoteCalloutKind {
+  const first = blocks[0];
+  if (!first || first.type !== 'paragraph' || first.lines.length === 0) {
+    return null;
+  }
+  const text = first.lines.map(extractInlineText).join(' ').trim();
+  if (!text) {
+    return null;
+  }
+
+  const tldrMatch = /^(?:verdict|tl;?dr|status)\s*:\s*/i.exec(text);
+  if (tldrMatch) {
+    const body = text.slice(tldrMatch[0].length);
+    const hasNegative =
+      /\b(?:not\s+(?:approved|verified|green|ready|clean)|changes[\s-]+requested|fail(?:ed|ing|ure)?|blocked|rejected|error(?:s)?|broken)\b/i.test(
+        body
+      );
+    const hasSuccess = /\b(?:approved|verified|green|ready|clean)\b/i.test(body);
+    return hasSuccess && !hasNegative ? 'tldr-success' : 'tldr-info';
+  }
+
+  if (/^(?:needs\s+your\s+input|next\s+steps|action\s+needed)\b/i.test(text)) {
+    return 'attention';
+  }
+
+  return null;
+}
 
 export function isSafeHttpUrl(raw: string): boolean {
   try {
@@ -466,6 +508,96 @@ function matchListItem(line: string): { ordered: boolean; indent: number; text: 
   return null;
 }
 
+const DETAILS_OPEN_LINE_RE = /^\s*<details(?:\s[^>]*)?>/i;
+const DETAILS_TAG_RE = /<\/?details(?:\s[^>]*)?>/gi;
+const SUMMARY_BLOCK_RE = /^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>/i;
+
+function parseDetailsBlock(
+  lines: string[],
+  startIndex: number
+): { block: BlockNode; nextIndex: number; trailing: string } | null {
+  const firstLine = lines[startIndex];
+  const openMatch = DETAILS_OPEN_LINE_RE.exec(firstLine);
+  if (!openMatch) {
+    return null;
+  }
+
+  const innerLines: string[] = [];
+  let depth = 1;
+  let inFence = false;
+  let foundClose = false;
+  let nextIndex = startIndex + 1;
+  let trailing = '';
+
+  const scanLineForTags = (segment: string, isFirstSegment: boolean): boolean => {
+    DETAILS_TAG_RE.lastIndex = 0;
+    let tagMatch: RegExpExecArray | null;
+    while ((tagMatch = DETAILS_TAG_RE.exec(segment)) !== null) {
+      const isClose = tagMatch[0].startsWith('</');
+      depth += isClose ? -1 : 1;
+      if (depth === 0) {
+        const beforeClose = segment.slice(0, tagMatch.index);
+        if (beforeClose || !isFirstSegment) {
+          innerLines.push(beforeClose);
+        }
+        trailing = segment.slice(tagMatch.index + tagMatch[0].length);
+        foundClose = true;
+        return true;
+      }
+    }
+    if (segment || !isFirstSegment) {
+      innerLines.push(segment);
+    }
+    return false;
+  };
+
+  const firstRest = firstLine.slice(openMatch[0].length);
+  if (!scanLineForTags(firstRest, true)) {
+    for (let j = startIndex + 1; j < lines.length; j += 1) {
+      const current = lines[j];
+      if (!inFence && /^```[^\s`]*\s*$/.test(current)) {
+        inFence = true;
+        innerLines.push(current);
+        continue;
+      }
+      if (inFence && /^```\s*$/.test(current)) {
+        inFence = false;
+        innerLines.push(current);
+        continue;
+      }
+      if (inFence) {
+        innerLines.push(current);
+        continue;
+      }
+      if (scanLineForTags(current, false)) {
+        nextIndex = j + 1;
+        break;
+      }
+    }
+  }
+
+  if (!foundClose) {
+    return null;
+  }
+
+  const innerRaw = innerLines.join('\n');
+  const summaryMatch = SUMMARY_BLOCK_RE.exec(innerRaw);
+  const summaryText = summaryMatch
+    ? summaryMatch[1].replace(/\n+/g, ' ').trim()
+    : 'Details';
+  const bodyRaw = summaryMatch ? innerRaw.slice(summaryMatch[0].length) : innerRaw;
+
+  return {
+    block: {
+      type: 'details',
+      summary: parseInline(summaryText || 'Details'),
+      children: parseMarkdownBlocks(bodyRaw),
+    },
+    nextIndex,
+    trailing,
+  };
+}
+
 function isBlockStart(line: string): boolean {
   return (
     /^```/.test(line) ||
@@ -640,6 +772,19 @@ export function parseMarkdownBlocks(raw: string): BlockNode[] {
       continue;
     }
 
+    // Collapsible <details> block
+    if (DETAILS_OPEN_LINE_RE.test(line)) {
+      const parsedDetails = parseDetailsBlock(lines, i);
+      if (parsedDetails) {
+        blocks.push(parsedDetails.block);
+        i = parsedDetails.nextIndex;
+        if (parsedDetails.trailing.trim()) {
+          blocks.push(...parseMarkdownBlocks(parsedDetails.trailing));
+        }
+        continue;
+      }
+    }
+
     // Blockquote
     if (/^>\s?/.test(line)) {
       const quoteLines: string[] = [];
@@ -671,6 +816,13 @@ export function parseMarkdownBlocks(raw: string): BlockNode[] {
       !isBlockStart(lines[i]) &&
       !isTableStart(lines, i)
     ) {
+      if (
+        paraLines.length > 0 &&
+        DETAILS_OPEN_LINE_RE.test(lines[i]) &&
+        parseDetailsBlock(lines, i) !== null
+      ) {
+        break;
+      }
       paraLines.push(lines[i]);
       i += 1;
     }

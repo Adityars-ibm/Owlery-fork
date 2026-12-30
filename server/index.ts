@@ -9,13 +9,14 @@ import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { checkBobAvailableAsync, createBobRunner } from './bob.ts'
 import type { SpawnFn } from './bob.ts'
-import { createDb, normalizeWorktreeSetupCommand } from './db.ts'
+import { createDb, normalizeWorktreeSetupCommand, VALID_NOTIFICATION_KINDS } from './db.ts'
 import type {
   AgentStatus,
   Approval,
   ApprovalStatus,
   MessageAuthorType,
   MessageChannel,
+  NotificationKind,
   Run,
   Task,
   TaskSession,
@@ -285,6 +286,30 @@ function parseSubscriptions(value: unknown): string[] | undefined {
   throw err
 }
 
+function parseOptionalNotificationKinds(value: unknown): NotificationKind[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) {
+    const err = new Error('kinds must be an array of notification kinds') as HttpError
+    err.statusCode = 400
+    throw err
+  }
+  const seen = new Set<NotificationKind>()
+  const result: NotificationKind[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !VALID_NOTIFICATION_KINDS.has(item as NotificationKind)) {
+      const err = new Error(`Invalid notification kind: ${String(item)}`) as HttpError
+      err.statusCode = 400
+      throw err
+    }
+    const kind = item as NotificationKind
+    if (!seen.has(kind)) {
+      seen.add(kind)
+      result.push(kind)
+    }
+  }
+  return result.length > 0 ? result : undefined
+}
+
 function matchPath(pathname: string, pattern: string): Record<string, string> | null {
   const actualParts = pathname.split('/').filter(Boolean)
   const patternParts = pattern.split('/').filter(Boolean)
@@ -487,6 +512,13 @@ export function createApp(options: CreateAppOptions = {}) {
       : options.enablePrWatcher !== false &&
         !process.env.NODE_TEST_CONTEXT &&
         checkGhAvailable(options.ghBin)
+
+  bus.setPrStatusProvider((taskId, opts) => {
+    if (shouldStartPrWatcher && opts?.fresh) {
+      return prWatcher.getFreshStatus(taskId, opts.maxAgeMs)
+    }
+    return Promise.resolve(prWatcher.getCachedStatus(taskId))
+  })
 
   if (shouldStartPrWatcher) {
     prWatcher.start()
@@ -2605,11 +2637,12 @@ export function createApp(options: CreateAppOptions = {}) {
         typeof body.projectId === 'string' && body.projectId.trim()
           ? body.projectId.trim()
           : undefined
-      const updated = db.markAllNotificationsRead(projectId)
+      const kinds = parseOptionalNotificationKinds(body.kinds)
+      const updated = db.markAllNotificationsRead(projectId, kinds)
       emit({
         type: 'notification.bulk_updated',
         projectId: projectId ?? null,
-        payload: { action: 'read_all', projectId: projectId ?? null, updated },
+        payload: { action: 'read_all', projectId: projectId ?? null, kinds: kinds ?? null, updated },
       })
       sendJson(res, 200, { updated })
       return
@@ -2621,11 +2654,12 @@ export function createApp(options: CreateAppOptions = {}) {
         typeof body.projectId === 'string' && body.projectId.trim()
           ? body.projectId.trim()
           : undefined
-      const cleared = db.clearNotifications(projectId)
+      const kinds = parseOptionalNotificationKinds(body.kinds)
+      const cleared = db.clearNotifications(projectId, kinds)
       emit({
         type: 'notification.bulk_updated',
         projectId: projectId ?? null,
-        payload: { action: 'clear', projectId: projectId ?? null, cleared },
+        payload: { action: 'clear', projectId: projectId ?? null, kinds: kinds ?? null, cleared },
       })
       sendJson(res, 200, { cleared })
       return
@@ -2747,6 +2781,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const close = (): Promise<void> => {
     if (closePromise) return closePromise
     closePromise = (async () => {
+      bus.setPrStatusProvider(null)
       await bus.shutdown()
       prWatcher.stop()
       githubQueueWatcher.stop()

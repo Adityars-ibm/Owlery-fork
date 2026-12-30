@@ -5,6 +5,7 @@ import ts from 'typescript';
 import { createProject, decideApproval, getLinkedPrForIssue, updateProject } from '../src/api.ts';
 import {
   buildVscodeUrl,
+  classifyBlockquoteCallout,
   isSafeHttpUrl,
   parseFileTarget,
   parseInline,
@@ -13,7 +14,11 @@ import {
   splitTableRow,
 } from '../src/markdownParser.ts';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/guardrailUtils.ts';
-import { hasUnaddressedChangesRequested } from '../src/prStatusUtils.ts';
+import {
+  getPendingCiLabel,
+  hasUnaddressedChangesRequested,
+  isApprovalRequiredCheck,
+} from '../src/prStatusUtils.ts';
 
 function extractDefaultWorkflowForPr(relPath) {
   const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -221,6 +226,77 @@ test('markdownParser: parses GFM tables with alignment and escaped pipes', () =>
   assert.equal(inlineText(table.rows[0][0]), 'builder');
   assert.equal(table.rows[0][1][0].type, 'strong');
   assert.equal(table.rows[1][1][0].type, 'em');
+});
+
+test('markdownParser: parses <details> with inline/multi-line summary, body, nesting, and unclosed fallback', () => {
+  const inlineMd =
+    '<details><summary>2 **non-blocking** suggestions</summary>\n\n- Tighten `foo`\n- Add test\n</details>';
+  const inlineBlocks = parseMarkdownBlocks(inlineMd);
+  assert.equal(inlineBlocks.length, 1);
+  assert.equal(inlineBlocks[0].type, 'details');
+  assert.equal(inlineText(inlineBlocks[0].summary), '2 non-blocking suggestions');
+  assert.equal(inlineBlocks[0].summary.some((n) => n.type === 'strong'), true);
+  assert.equal(inlineBlocks[0].children.length, 1);
+  assert.equal(inlineBlocks[0].children[0].type, 'list');
+  assert.equal(inlineBlocks[0].children[0].items.length, 2);
+
+  const multiSummaryMd = [
+    '<details open>',
+    '<summary>',
+    'Detailed',
+    'check matrix',
+    '</summary>',
+    '',
+    '### Checks',
+    'All green.',
+    '',
+    '<details><summary>Nested note</summary>Inner body</details>',
+    '</details>',
+    'After details',
+  ].join('\n');
+  const multiBlocks = parseMarkdownBlocks(multiSummaryMd);
+  assert.equal(multiBlocks.length, 2);
+  assert.equal(multiBlocks[0].type, 'details');
+  assert.equal(inlineText(multiBlocks[0].summary), 'Detailed check matrix');
+  assert.equal(multiBlocks[0].children[0].type, 'heading');
+  assert.equal(multiBlocks[0].children[2].type, 'details');
+  assert.equal(inlineText(multiBlocks[0].children[2].summary), 'Nested note');
+  assert.equal(multiBlocks[1].type, 'paragraph');
+
+  // Unclosed <details> must fall back to paragraph without eating outer text
+  const unclosedMd = ['<details>', '<summary>Open only</summary>', 'Keep this text', '', 'Next paragraph'].join('\n');
+  const unclosedBlocks = parseMarkdownBlocks(unclosedMd);
+  assert.equal(unclosedBlocks.length, 2);
+  assert.equal(unclosedBlocks[0].type, 'paragraph');
+  assert.equal(unclosedBlocks[1].type, 'paragraph');
+  assert.equal(inlineText(unclosedBlocks[1].lines[0]), 'Next paragraph');
+
+  // Attributes with potential XSS are ignored and body/summary stay plain text nodes
+  const xssMd = '<details onclick="alert(1)"><summary onclick="alert(2)"><script>alert(3)</script></summary>safe</details>';
+  const xssBlocks = parseMarkdownBlocks(xssMd);
+  assert.equal(xssBlocks.length, 1);
+  assert.equal(xssBlocks[0].type, 'details');
+  assert.deepEqual(xssBlocks[0].summary, [{ type: 'text', value: '<script>alert(3)</script>' }]);
+});
+
+test('markdownParser: classifies semantic blockquote callouts', () => {
+  const classify = (md) => {
+    const blocks = parseMarkdownBlocks(md);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].type, 'blockquote');
+    return classifyBlockquoteCallout(blocks[0].children);
+  };
+
+  assert.equal(classify('> **Verdict:** Approved — all checks passed.'), 'tldr-success');
+  assert.equal(classify('> Status: Verified and ready to merge'), 'tldr-success');
+  assert.equal(classify('> **TL;DR:** Clean refactor across 3 files.'), 'tldr-success');
+  assert.equal(classify('> **Verdict:** Not ready yet — waiting on CI.'), 'tldr-info');
+  assert.equal(classify('> Status: Changes requested in auth handler.'), 'tldr-info');
+  assert.equal(classify('> TL;DR: Root cause isolated to stale cache.'), 'tldr-info');
+  assert.equal(classify('> **Needs your input:** Should we keep legacy fallback?'), 'attention');
+  assert.equal(classify('> Next steps\n> - Merge PR #42'), 'attention');
+  assert.equal(classify('> **Action needed:** Rotate token after deploy.'), 'attention');
+  assert.equal(classify('> Just a regular quoted sentence.'), null);
 });
 
 test('guardrailUtils: parses spend/limit and computes valid default ceiling', () => {
@@ -461,6 +537,37 @@ test('hasUnaddressedChangesRequested: compares latest CHANGES_REQUESTED review a
   assert.match(boardSrc, /hasUnaddressedChangesRequested\(task,\s*prStatus\)/);
 });
 
+test('isApprovalRequiredCheck and getPendingCiLabel distinguish approval-gated CI', () => {
+  assert.equal(isApprovalRequiredCheck({ status: 'ACTION_REQUIRED' }), true);
+  assert.equal(isApprovalRequiredCheck({ status: 'action_required' }), true);
+  assert.equal(isApprovalRequiredCheck({ status: 'IN_PROGRESS' }), false);
+  assert.equal(isApprovalRequiredCheck({ status: null }), false);
+
+  assert.equal(
+    getPendingCiLabel({
+      pendingChecks: [{ name: 'CI Pipeline', status: 'ACTION_REQUIRED', conclusion: null, detailsUrl: null }],
+    }),
+    'CI Needs Approval'
+  );
+  assert.equal(
+    getPendingCiLabel({
+      pendingChecks: [
+        { name: 'CI Pipeline', status: 'ACTION_REQUIRED', conclusion: null, detailsUrl: null },
+        { name: 'build', status: 'IN_PROGRESS', conclusion: null, detailsUrl: null },
+      ],
+    }),
+    'CI Pending'
+  );
+  assert.equal(
+    getPendingCiLabel({
+      pendingChecks: [{ name: 'build', status: 'QUEUED', conclusion: null, detailsUrl: null }],
+    }),
+    'CI Pending'
+  );
+  assert.equal(getPendingCiLabel({ pendingChecks: [] }), 'CI Pending');
+  assert.equal(getPendingCiLabel(null), 'CI Pending');
+});
+
 test('api: createProject and updateProject forward worktree_setup_command', async () => {
   const calls = [];
   const origFetch = globalThis.fetch;
@@ -511,4 +618,70 @@ test('ProjectSettings: Worktree & Environment section, validation, and payload w
   assert.match(settingsSrc, /worktree_setup_command:\s*trimmedWorktreeSetupCommand \|\| null/);
   assert.match(settingsSrc, /worktreeSetupCommand\.trim\(\) !== \(project\.worktree_setup_command \?\? ''\)/);
   assert.match(settingsSrc, /project\.worktree_setup_command,/);
+});
+
+test('ProjectBoard: myPrs promotion, queue filters, deduplication, badges, and workflow defaults', () => {
+  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  const apiSrc = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
+
+  // API contract extensions
+  assert.match(apiSrc, /ciSummary\?:\s*CiSummary;/);
+  assert.match(apiSrc, /failedCheckCount\?:\s*number;/);
+  assert.match(apiSrc, /pendingCheckCount\?:\s*number;/);
+  assert.match(apiSrc, /mergeable\?:\s*string \| null;/);
+  assert.match(apiSrc, /myPrs\?:\s*GitHubPullRequest\[\];/);
+
+  // Extract and execute shouldPromoteMyPr from ProjectBoard.tsx
+  const sf = ts.createSourceFile(
+    'ProjectBoard.tsx',
+    boardSrc,
+    ts.ScriptTarget.ES2022,
+    true,
+    ts.ScriptKind.TSX
+  );
+  let fnText = null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'shouldPromoteMyPr') {
+      fnText = stmt.getText(sf).replace(/^export\s+/, '');
+      break;
+    }
+  }
+  assert.ok(fnText, 'shouldPromoteMyPr not found in ProjectBoard.tsx');
+  const js = ts.transpileModule(fnText, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+  const shouldPromoteMyPr = new Function(`${js}; return shouldPromoteMyPr;`)();
+
+  assert.equal(shouldPromoteMyPr({ ciSummary: 'failing', reviewDecision: null }), true);
+  assert.equal(shouldPromoteMyPr({ ciSummary: 'passing', reviewDecision: 'CHANGES_REQUESTED' }), true);
+  assert.equal(shouldPromoteMyPr({ ciSummary: 'none', reviewDecision: 'changes_requested' }), true);
+  assert.equal(shouldPromoteMyPr({ ciSummary: 'passing', reviewDecision: 'APPROVED' }), false);
+  assert.equal(shouldPromoteMyPr({ ciSummary: 'pending', reviewDecision: 'REVIEW_REQUIRED' }), false);
+  assert.equal(shouldPromoteMyPr({}), false);
+
+  // Queue filter pills & union type
+  assert.match(boardSrc, /type QueueFilter = 'all' \| 'my-prs' \| 'reviews' \| 'issues';/);
+  assert.match(boardSrc, /My PRs \(\{queueMyPrCount\}\)/);
+  assert.match(boardSrc, /Reviews \(\{queueReviewPrCount\}\)/);
+  assert.match(boardSrc, /Issues \(\{queueIssueCount\}\)/);
+
+  // Deduplication of prs against myPrs URLs & promotion exclusion
+  assert.match(boardSrc, /for \(const pr of queue\.myPrs \?\? \[\]\)/);
+  assert.match(boardSrc, /if \(!doneTask && shouldPromoteMyPr\(pr\)\)/);
+  assert.match(boardSrc, /if \(norm && \(openTaskUrls\.has\(norm\) \|\| myPrUrls\.has\(norm\)\)\) continue;/);
+
+  // Promoted My PR card in Needs You & count aggregation
+  assert.match(boardSrc, /const needsYouCount = needsYouTasks\.length \+ promotedMyPrs\.length;/);
+  assert.match(boardSrc, /My PR · No task room yet/);
+  assert.match(boardSrc, /Fix in Task Room →/);
+  assert.match(boardSrc, /defaultWorkflowForPr\(workflows,\s*true\)/);
+
+  // Queue card labels, badges, and workflow defaults
+  assert.match(boardSrc, /defaultWorkflowForPr\(workflows,\s*entry\.kind === 'my-pr'\)/);
+  assert.match(boardSrc, /entry\.kind === 'my-pr' \? 'My PR' : 'Review'/);
+  assert.match(boardSrc, /'Manage PR →'/);
+  assert.match(boardSrc, /'Start Review →'/);
+  assert.match(boardSrc, /Changes Requested/);
+  assert.match(boardSrc, /Review Required/);
+  assert.match(boardSrc, /Approved/);
 });

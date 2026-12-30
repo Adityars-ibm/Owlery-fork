@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -18,20 +18,39 @@ import {
 } from 'lucide-react';
 import type { AppNotification, NotificationKind, Project, Task } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 export type NotificationTargetTab = 'chat' | 'inbox' | 'runs';
 
-type FilterKey = 'all' | 'unread' | 'prs' | 'approvals' | 'runs';
+type CategoryKey = 'all' | 'approvals' | 'github' | 'runs';
 
-const PR_KINDS = new Set<NotificationKind>([
+const APPROVAL_KINDS: NotificationKind[] = ['approval_requested'];
+
+const GITHUB_KINDS: NotificationKind[] = [
   'pr_merged',
   'pr_closed',
   'pr_ci_failed',
   'pr_changes_requested',
   'pr_comment',
-]);
+];
 
-const RUN_KINDS = new Set<NotificationKind>(['run_completed', 'run_failed']);
+const RUN_KINDS: NotificationKind[] = ['run_completed', 'run_failed'];
+
+const GITHUB_KIND_SET = new Set<NotificationKind>(GITHUB_KINDS);
+const RUN_KIND_SET = new Set<NotificationKind>(RUN_KINDS);
+
+interface CategoryTabDef {
+  key: CategoryKey;
+  label: string;
+  kinds?: NotificationKind[];
+}
+
+const CATEGORIES: readonly CategoryTabDef[] = [
+  { key: 'all', label: 'All' },
+  { key: 'approvals', label: 'Needs You', kinds: APPROVAL_KINDS },
+  { key: 'github', label: 'GitHub', kinds: GITHUB_KINDS },
+  { key: 'runs', label: 'Agent Runs', kinds: RUN_KINDS },
+];
 
 interface NotificationCenterProps {
   open: boolean;
@@ -44,10 +63,32 @@ interface NotificationCenterProps {
   onOpenTask: (notification: AppNotification, tab: NotificationTargetTab) => void;
   onCompleteTask: (notification: AppNotification) => void;
   onMarkRead: (id: string, read: boolean) => void;
-  onMarkAllRead: (projectId?: string) => void;
+  onMarkAllRead: (projectId?: string, kinds?: NotificationKind[]) => void;
   onDismiss: (id: string) => void;
-  onClearAll: (projectId?: string) => void;
+  onClearAll: (projectId?: string, kinds?: NotificationKind[]) => void;
   completingNotificationId: string | null;
+}
+
+function getEmptyStateSubtitle(category: CategoryKey, unreadOnly: boolean): string {
+  switch (category) {
+    case 'approvals':
+      return unreadOnly
+        ? 'No unread approvals waiting on you.'
+        : 'Approval requests that need your decision will appear here.';
+    case 'github':
+      return unreadOnly
+        ? 'No unread GitHub notifications right now.'
+        : 'PR merges, closures, CI failures, review requests, and comments will appear here.';
+    case 'runs':
+      return unreadOnly
+        ? 'No unread agent run notifications right now.'
+        : 'Completed and failed agent runs will appear here.';
+    case 'all':
+    default:
+      return unreadOnly
+        ? 'No unread notifications right now.'
+        : 'PR events, approvals, and finished runs will appear here.';
+  }
 }
 
 function parseMetadata(raw: string | null): Record<string, unknown> | null {
@@ -114,8 +155,15 @@ export function NotificationCenter({
   onClearAll,
   completingNotificationId,
 }: NotificationCenterProps) {
-  const [filter, setFilter] = useState<FilterKey>('all');
+  const [category, setCategory] = useState<CategoryKey>('all');
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const [currentProjectOnly, setCurrentProjectOnly] = useState(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const drawerRef = useModalFocusTrap<HTMLElement>({
+    active: open,
+    onClose,
+  });
 
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -132,44 +180,83 @@ export function NotificationCenter({
     return notifications.filter((n) => n.project_id === scopedProjectId);
   }, [notifications, scopedProjectId]);
 
-  const scopedUnreadCount = useMemo(
-    () => scopedNotifications.filter((n) => !n.read_at && !n.dismissed_at).length,
-    [scopedNotifications]
-  );
-
-  const filtered = useMemo(() => {
-    return scopedNotifications.filter((n) => {
-      if (filter === 'unread') return !n.read_at;
-      if (filter === 'prs') return PR_KINDS.has(n.kind);
-      if (filter === 'approvals') return n.kind === 'approval_requested';
-      if (filter === 'runs') return RUN_KINDS.has(n.kind);
-      return true;
-    });
-  }, [scopedNotifications, filter]);
-
-  const filterCounts = useMemo(() => {
-    let unread = 0;
-    let prs = 0;
+  const categoryUnreadCounts = useMemo(() => {
+    let all = 0;
     let approvals = 0;
+    let github = 0;
     let runs = 0;
     for (const n of scopedNotifications) {
-      if (!n.read_at) unread += 1;
-      if (PR_KINDS.has(n.kind)) prs += 1;
+      if (n.read_at || n.dismissed_at) continue;
+      all += 1;
       if (n.kind === 'approval_requested') approvals += 1;
-      if (RUN_KINDS.has(n.kind)) runs += 1;
+      else if (GITHUB_KIND_SET.has(n.kind)) github += 1;
+      else if (RUN_KIND_SET.has(n.kind)) runs += 1;
     }
     return {
-      all: scopedNotifications.length,
-      unread,
-      prs,
+      all,
       approvals,
+      github,
       runs,
     };
   }, [scopedNotifications]);
 
+  const categoryNotifications = useMemo(() => {
+    if (category === 'all') return scopedNotifications;
+    if (category === 'approvals') {
+      return scopedNotifications.filter((n) => n.kind === 'approval_requested');
+    }
+    if (category === 'github') {
+      return scopedNotifications.filter((n) => GITHUB_KIND_SET.has(n.kind));
+    }
+    return scopedNotifications.filter((n) => RUN_KIND_SET.has(n.kind));
+  }, [scopedNotifications, category]);
+
+  const filtered = useMemo(() => {
+    if (!unreadOnly) return categoryNotifications;
+    return categoryNotifications.filter((n) => !n.read_at);
+  }, [categoryNotifications, unreadOnly]);
+
+  const activeCategory = CATEGORIES.find((c) => c.key === category) ?? CATEGORIES[0];
+  const activeKinds = activeCategory.kinds;
+  const activeCategoryUnreadCount = categoryUnreadCounts[category];
+  const activeCategoryItemCount = categoryNotifications.length;
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (e.key === 'ArrowRight') {
+      nextIndex = (index + 1) % CATEGORIES.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + CATEGORIES.length) % CATEGORIES.length;
+    } else if (e.key === 'Home') {
+      nextIndex = 0;
+    } else if (e.key === 'End') {
+      nextIndex = CATEGORIES.length - 1;
+    }
+    if (nextIndex !== null) {
+      e.preventDefault();
+      const nextCat = CATEGORIES[nextIndex];
+      setCategory(nextCat.key);
+      tabRefs.current[nextIndex]?.focus();
+    }
+  };
+
   if (!open) return null;
 
-  const displayUnread = scopedProjectId ? scopedUnreadCount : unreadCount;
+  const displayUnread = scopedProjectId ? categoryUnreadCounts.all : unreadCount;
+  const scopeLabel = scopedProjectId ? ' in current project' : '';
+  const markAllReadLabel =
+    category === 'all'
+      ? `Mark all notifications${scopeLabel} as read`
+      : `Mark all ${activeCategory.label} notifications${scopeLabel} as read`;
+  const clearAllLabel =
+    category === 'all'
+      ? `Clear all notifications${scopeLabel}`
+      : `Clear all ${activeCategory.label} notifications${scopeLabel}`;
+  const statusSummary = `Showing ${filtered.length} ${unreadOnly ? 'unread ' : ''}${
+    filtered.length === 1 ? 'notification' : 'notifications'
+  }${category === 'all' ? '' : ` in ${activeCategory.label}`}${
+    scopedProjectId ? ' for current project' : ''
+  }.`;
 
   return (
     <div
@@ -180,6 +267,7 @@ export function NotificationCenter({
       }}
     >
       <aside
+        ref={drawerRef}
         className="notif-drawer"
         role="dialog"
         aria-modal="true"
@@ -199,9 +287,10 @@ export function NotificationCenter({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={displayUnread === 0}
-              onClick={() => onMarkAllRead(scopedProjectId)}
-              title="Mark all visible notifications as read"
+              disabled={activeCategoryUnreadCount === 0}
+              onClick={() => onMarkAllRead(scopedProjectId, activeKinds)}
+              title={markAllReadLabel}
+              aria-label={markAllReadLabel}
             >
               <CheckCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
               Mark all read
@@ -209,9 +298,10 @@ export function NotificationCenter({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={scopedNotifications.length === 0}
-              onClick={() => onClearAll(scopedProjectId)}
-              title="Clear notifications"
+              disabled={activeCategoryItemCount === 0}
+              onClick={() => onClearAll(scopedProjectId, activeKinds)}
+              title={clearAllLabel}
+              aria-label={clearAllLabel}
             >
               <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
               Clear
@@ -228,59 +318,87 @@ export function NotificationCenter({
         </div>
 
         <div className="notif-drawer-controls">
-          <div className="notif-filter-tabs" role="tablist" aria-label="Filter notifications">
-            {(
-              [
-                ['all', 'All', filterCounts.all],
-                ['unread', 'Unread', filterCounts.unread],
-                ['prs', 'PRs', filterCounts.prs],
-                ['approvals', 'Needs You', filterCounts.approvals],
-                ['runs', 'Runs', filterCounts.runs],
-              ] as const
-            ).map(([key, label, count]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={filter === key}
-                className={`notif-filter-chip${filter === key ? ' active' : ''}`}
-                onClick={() => setFilter(key)}
-              >
-                <span>{label}</span>
-                {count > 0 && <span className="notif-filter-count">{count}</span>}
-              </button>
-            ))}
+          <div className="notif-filter-tabs" role="tablist" aria-label="Notification categories">
+            {CATEGORIES.map((cat, index) => {
+              const count = categoryUnreadCounts[cat.key];
+              const isSelected = category === cat.key;
+              return (
+                <button
+                  key={cat.key}
+                  ref={(el) => {
+                    tabRefs.current[index] = el;
+                  }}
+                  id={`notif-tab-${cat.key}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls="notif-tabpanel"
+                  tabIndex={isSelected ? 0 : -1}
+                  className={`notif-filter-chip${isSelected ? ' active' : ''}`}
+                  onClick={() => setCategory(cat.key)}
+                  onKeyDown={(e) => handleTabKeyDown(e, index)}
+                >
+                  <span>{cat.label}</span>
+                  {count > 0 && (
+                    <span className="notif-filter-count" aria-label={`${count} unread`}>
+                      {count > 99 ? '99+' : count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
-          {activeProjectId && (
-            <div className="notif-scope-toggle">
-              <button
-                type="button"
-                className={`notif-scope-btn${!currentProjectOnly ? ' active' : ''}`}
-                onClick={() => setCurrentProjectOnly(false)}
-              >
-                All projects
-              </button>
-              <button
-                type="button"
-                className={`notif-scope-btn${currentProjectOnly ? ' active' : ''}`}
-                onClick={() => setCurrentProjectOnly(true)}
-              >
-                Current project
-              </button>
-            </div>
-          )}
+          <div className="notif-controls-row">
+            <button
+              type="button"
+              className={`notif-unread-toggle${unreadOnly ? ' active' : ''}`}
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly((prev) => !prev)}
+            >
+              <span className="notif-unread-toggle-dot" aria-hidden="true" />
+              Unread only
+            </button>
+
+            {activeProjectId && (
+              <div className="notif-scope-toggle" role="group" aria-label="Project scope">
+                <button
+                  type="button"
+                  className={`notif-scope-btn${!currentProjectOnly ? ' active' : ''}`}
+                  aria-pressed={!currentProjectOnly}
+                  onClick={() => setCurrentProjectOnly(false)}
+                >
+                  All projects
+                </button>
+                <button
+                  type="button"
+                  className={`notif-scope-btn${currentProjectOnly ? ' active' : ''}`}
+                  aria-pressed={currentProjectOnly}
+                  onClick={() => setCurrentProjectOnly(true)}
+                >
+                  Current project
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="notif-drawer-list">
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {statusSummary}
+        </div>
+
+        <div
+          id="notif-tabpanel"
+          className="notif-drawer-list"
+          role="tabpanel"
+          aria-labelledby={`notif-tab-${category}`}
+        >
           {filtered.length === 0 ? (
             <div className="notif-empty">
               <Bell size={24} strokeWidth={ICON_STROKE} />
               <div className="notif-empty-title">You&apos;re all caught up</div>
               <div className="notif-empty-subtitle">
-                {filter === 'unread'
-                  ? 'No unread notifications right now.'
-                  : 'PR events, approvals, and finished runs will appear here.'}
+                {getEmptyStateSubtitle(category, unreadOnly)}
               </div>
             </div>
           ) : (
@@ -385,7 +503,7 @@ export function NotificationCenter({
                           </button>
                         )}
 
-                        {RUN_KINDS.has(notif.kind) && (
+                        {RUN_KIND_SET.has(notif.kind) && (
                           <button
                             type="button"
                             className="btn btn-sm"

@@ -501,6 +501,38 @@
   border-color: var(--accent-border);
 }
 
+.pb-pill.kind-my-pr {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.pb-pill.kind-review {
+  color: var(--info);
+  background: var(--info-soft);
+  border-color: var(--info-border);
+}
+
+/* Promoted untracked My PR card in Needs You */
+.pb-card-promoted-pr {
+  border-style: dashed;
+  border-color: var(--accent-border);
+}
+
+.pb-promoted-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+}
+
+.pb-promoted-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
 /* Live Agent Activity Pill */
 .pb-activity-pill {
   display: flex;

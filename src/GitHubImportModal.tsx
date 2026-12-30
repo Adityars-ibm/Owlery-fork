@@ -284,9 +284,17 @@ export function GitHubImportModal({
         const pr = selectedPr!;
         const title = `PR #${pr.number}: ${pr.title}`;
         const description = summarizeBody(pr.body);
+        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
+        const shouldAddress =
+          prFilter === 'mine' ||
+          Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
         const scopeLines = [
           `GitHub PR: ${pr.url}`,
           `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
+          pr.author ? `Author: @${pr.author}` : '',
+          !shouldAddress
+            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or delegate builder to modify this PR.'
+            : '',
           pr.body.trim() ? `\n${pr.body.trim()}` : '',
         ].filter(Boolean);
         created = await createTask(projectId, {
@@ -298,13 +306,9 @@ export function GitHubImportModal({
           branch_name: pr.headRefName,
           createWorktree: false,
         });
-        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
-        const shouldAddress =
-          prFilter === 'mine' ||
-          Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
         kickoffPrompt = shouldAddress
           ? `Address review comments and CI status on GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`
-          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
+          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName})${pr.author ? ` by @${pr.author}` : ''}: ${pr.title}\n${pr.url}\nThis is someone else's PR — perform a read-only review for the user. Do NOT edit files, commit, push, or modify the PR.`;
       }
 
       let attachedWf: TaskWorkflow | null = null;

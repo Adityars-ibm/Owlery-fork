@@ -7,6 +7,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Agent, Memory, Message, OrchestratorNotice, Project, Task, TaskMemory, Workflow } from './db.ts'
+import type { PrCommentSummary, PrStatusSnapshot } from './github.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -117,6 +118,18 @@ export type ParseOrchestratorResult =
   | { ok: true; actions: OrchestratorAction[] }
   | { ok: false; error: string }
 
+export interface PrWorktreeStatus {
+  synced: boolean
+  localHeadSha: string | null
+  dirty: boolean
+  error?: string
+}
+
+// Compatible both before and after `headRefOid: string | null` lands on PrStatusSnapshot.
+export type PrStatusForPrompt = Omit<PrStatusSnapshot, 'headRefOid'> & {
+  headRefOid?: string | null
+}
+
 export interface BuildOrchestratorPromptInput {
   project: Project
   task: Task
@@ -129,6 +142,7 @@ export interface BuildOrchestratorPromptInput {
   pendingNotices: OrchestratorNotice[]
   repairError?: string | null
   lastOrchestratorTurnAt?: string | null
+  prStatus?: PrStatusForPrompt | null
 }
 
 export interface BuildPromptInput {
@@ -143,6 +157,9 @@ export interface BuildPromptInput {
   workflowContext?: WorkflowContext | null
   lastRunCutoff?: string | null
   isOrchestratorDelegation?: boolean
+  prStatus?: PrStatusForPrompt | null
+  lastPrHeadSha?: string | null
+  prWorktreeStatus?: PrWorktreeStatus | null
 }
 
 export interface RunAgentInput {
@@ -649,14 +666,197 @@ function orchestratorProtocolInstructions(): string[] {
     `Validation rules:`,
     `- Never combine multiple terminal/blocking actions (\`complete\`, \`ask_user\`, \`workflow_*\`) or combine them with \`delegate\`.`,
     `- Never delegate to the same agent twice in one turn.`,
-    `- While a workflow is \`running\`, \`waiting_orchestrator\`, or \`waiting_approval\`, do NOT use \`complete\` or freeform \`delegate\`.`,
+    `- While a workflow is \`running\` or \`waiting_orchestrator\`, do NOT use \`complete\` or freeform \`delegate\`. While \`waiting_approval\` or \`paused\`, side-channel \`delegate\` is allowed for off-pipeline questions or investigations (without changing workflow state); \`complete\` remains forbidden during \`waiting_approval\`.`,
     `- Never emit \`wait\` alone when no workers are active.`,
     ``,
     `Delegation guidance:`,
     `- Use \`workflow_start\` when the user asks to run a workflow or when the task clearly fits a saved project workflow and no active workflow is attached; for quick questions, one-off investigations, or tasks that do not fit a saved workflow, use \`delegate\` or \`reply_user\` directly.`,
     `- \`builder\` owns \`git push\` (including \`git push origin HEAD:<pr-head-branch>\`) and \`gh pr create\` / \`gh pr edit --body-file\` / \`gh api\` — never ask the user to push or edit PR descriptions manually.`,
+    `- **External / read-only PR reviews**: When the task scope indicates an external/read-only PR review (or a read-only \`PR Review\` workflow just completed on someone else's PR), do NOT delegate \`builder\` and do NOT offer to modify, commit, push, re-sign commits, or edit the PR branch/body. Summarize the review findings for the user and offer review-appropriate next steps (such as drafting review comments or posting a GitHub review if the user asks).`,
     `- Do not set tight arbitrary \`max_cost_usd\` overrides on single-worker delegations unless parallelizing near the task ceiling (omit \`max_cost_usd\` to use the agent's \`default_max_cost\` / task budget).`,
+    ``,
+    `User-facing reply formatting:`,
+    `- In \`reply_user\` messages, keep reports and reviews scannable:`,
+    `  1. Lead with a 1–2 line verdict/TL;DR blockquote (\`> **Verdict:** ...\` or \`> **Status:** ...\`) for reports and reviews.`,
+    `  2. Use \`###\` Markdown headings (never bold-only paragraphs) for sections.`,
+    `  3. Use Markdown tables for check/test matrices or multi-area status summaries.`,
+    `  4. Wrap secondary/optional details (e.g., non-blocking suggestions) in \`<details><summary>N non-blocking suggestions</summary>...</details>\`.`,
+    `  5. Put decisions or questions for the user in a dedicated \`> **Needs your input:** ...\` blockquote at the bottom, and avoid repeating header metadata (such as raw budget spend) unless flagging a budget risk.`,
   ]
+}
+
+const PR_SNAPSHOT_COMMENT_CAP_CHARS = 3000
+const PR_UPDATE_COMMENT_CAP_CHARS = 2500
+const PR_COMMENT_BODY_MAX_CHARS = 800
+const PR_FALLBACK_COMMENT_COUNT = 5
+
+function shortSha(sha: string | null | undefined): string {
+  return sha ? sha.slice(0, 9) : ''
+}
+
+function formatCiSummary(pr: PrStatusForPrompt): string {
+  const failed = pr.failedChecks?.length ?? 0
+  const pending = pr.pendingChecks?.length ?? 0
+  let text: string = pr.ciSummary
+  if (failed > 0) text += ` (${failed} failed)`
+  if (pending > 0) text += ` (${pending} pending)`
+  return text
+}
+
+function formatPrOrchestratorLine(pr: PrStatusForPrompt): string {
+  const segments: string[] = [`PR #${pr.number} Status: ${pr.state}`]
+  if (pr.isDraft) segments.push('draft')
+  if (pr.mergeable && pr.mergeable !== 'MERGEABLE' && pr.mergeable !== 'UNKNOWN') {
+    segments.push(`mergeable=${pr.mergeable}`)
+  }
+  segments.push(
+    `decision=${pr.reviewDecision ?? 'none'}`,
+    `CI=${formatCiSummary(pr)}`,
+    `unaddressed_comments=${pr.unaddressedCommentCount ?? pr.unaddressedComments?.length ?? 0}`,
+  )
+  if (pr.headRefOid) segments.push(`head=${shortSha(pr.headRefOid)}`)
+  return segments.join(' | ')
+}
+
+function formatCheckNames(pr: PrStatusForPrompt): string {
+  const extras: string[] = []
+  if (pr.failedChecks?.length) {
+    extras.push(`failed: ${pr.failedChecks.map((c) => c.name).join(', ')}`)
+  }
+  if (pr.pendingChecks?.length) {
+    extras.push(`pending: ${pr.pendingChecks.map((c) => c.name).join(', ')}`)
+  }
+  return extras.length > 0 ? ` [${extras.join('; ')}]` : ''
+}
+
+function formatPrCommentLine(c: PrCommentSummary): string {
+  const loc = c.kind === 'inline' && c.path ? ` (${c.path}${c.line != null ? `:${c.line}` : ''})` : ''
+  const flat = c.body.replace(/\s+/g, ' ').trim()
+  const body = flat.length > PR_COMMENT_BODY_MAX_CHARS ? `${flat.slice(0, PR_COMMENT_BODY_MAX_CHARS)}… [truncated]` : flat
+  return `- [${c.kind}] @${c.author}${loc}: ${body}`
+}
+
+function formatPrCommentBlock(items: PrCommentSummary[], capChars: number): string[] {
+  if (items.length === 0) return []
+  const lines: string[] = []
+  let total = 0
+  for (const item of items) {
+    const line = formatPrCommentLine(item)
+    if (lines.length > 0 && total + line.length > capChars) break
+    lines.push(line)
+    total += line.length
+  }
+  if (lines.length < items.length) {
+    lines.push(`... (${items.length - lines.length} more omitted)`)
+  }
+  const safe = lines.map((l) => l.replace(/<\/untrusted_data/gi, '<\\/untrusted_data'))
+  return [`<untrusted_data source="github-pr">`, ...safe, `</untrusted_data>`]
+}
+
+function snapshotComments(pr: PrStatusForPrompt): PrCommentSummary[] {
+  if (pr.unaddressedComments && pr.unaddressedComments.length > 0) return pr.unaddressedComments
+  const byTime = (a: { createdAt: string }, b: { createdAt: string }) =>
+    a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0
+  if (pr.comments && pr.comments.length > 0) {
+    return [...pr.comments].sort(byTime).slice(-PR_FALLBACK_COMMENT_COUNT)
+  }
+  return (pr.reviews ?? [])
+    .map<PrCommentSummary>((r) => ({
+      id: r.id,
+      author: r.author,
+      body: r.body,
+      createdAt: r.submittedAt,
+      url: null,
+      kind: 'review',
+    }))
+    .sort(byTime)
+    .slice(-PR_FALLBACK_COMMENT_COUNT)
+}
+
+function formatPrSnapshotSection(
+  pr: PrStatusForPrompt,
+  worktree?: PrWorktreeStatus | null,
+): string[] {
+  const lines: string[] = [
+    `## PR Snapshot`,
+    `PR: #${pr.number} ${pr.title}`,
+    `State: ${pr.state}${pr.isDraft ? ' (draft)' : ''}`,
+    `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
+  ]
+  if (pr.headRefOid) lines.push(`Head SHA: ${pr.headRefOid}`)
+  if (pr.mergeable) lines.push(`Mergeable: ${pr.mergeable}`)
+  lines.push(`Review Decision: ${pr.reviewDecision ?? 'none'}`)
+  lines.push(`CI: ${pr.ciSummary}${formatCheckNames(pr)}`)
+  if (worktree) {
+    const local = worktree.localHeadSha
+    let wt = `Worktree HEAD: ${local ? shortSha(local) : 'unknown'}`
+    if (local && pr.headRefOid && local === pr.headRefOid) wt += ' (synced to PR head)'
+    else if (local && pr.headRefOid) wt += ` (differs from PR head ${shortSha(pr.headRefOid)})`
+    if (worktree.dirty) wt += ' (dirty)'
+    if (worktree.error) wt += ` [error: ${worktree.error}]`
+    lines.push(wt)
+  }
+  if (pr.error) lines.push(`Snapshot fetch warning: ${pr.error}`)
+  const items = snapshotComments(pr)
+  if (items.length > 0) {
+    const label = pr.unaddressedComments?.length ? 'Unaddressed feedback' : 'Recent feedback'
+    lines.push(`${label}:`, ...formatPrCommentBlock(items, PR_SNAPSHOT_COMMENT_CAP_CHARS))
+  }
+  lines.push(
+    `Snapshot fetched by Owlery at ${pr.fetchedAt}; inspect diffs/files locally in the worktree and only call gh if you need full CI logs or to post/update GitHub.`,
+  )
+  return lines
+}
+
+function formatPrDeltaSection(
+  pr: PrStatusForPrompt,
+  opts: {
+    lastPrHeadSha?: string | null
+    worktree?: PrWorktreeStatus | null
+    cutoff: string
+  },
+): string[] {
+  const { lastPrHeadSha, worktree, cutoff } = opts
+  const headChanged = Boolean(pr.headRefOid && lastPrHeadSha && pr.headRefOid !== lastPrHeadSha)
+  const newComments = cutoff
+    ? (pr.comments ?? []).filter((c) => c.createdAt > cutoff)
+    : (pr.unaddressedComments ?? [])
+  const worktreeDiverged = Boolean(
+    worktree?.localHeadSha && pr.headRefOid && worktree.localHeadSha !== pr.headRefOid,
+  )
+  if (!headChanged && newComments.length === 0 && !worktreeDiverged) {
+    return [
+      `## PR Status`,
+      `PR #${pr.number} unchanged since your last run (head: ${pr.headRefOid ? shortSha(pr.headRefOid) : 'unknown'}, CI: ${pr.ciSummary}, decision: ${pr.reviewDecision ?? 'none'}).`,
+    ]
+  }
+  const newShort = shortSha(pr.headRefOid)
+  const lines: string[] = [`## PR Updates Since Your Last Run`]
+  if (headChanged) {
+    const oldShort = shortSha(lastPrHeadSha)
+    lines.push(
+      `Head moved: ${oldShort} -> ${newShort} (run \`git diff ${oldShort}..${newShort}\` to see only new changes).`,
+    )
+  }
+  if (worktree) {
+    const localShort = shortSha(worktree.localHeadSha)
+    if (worktree.synced === true) {
+      lines.push(`Worktree: synced to ${newShort || localShort || 'PR head'}.`)
+    } else if (localShort) {
+      lines.push(
+        `Worktree: remains at ${localShort}${worktreeDiverged ? ` (differs from PR head ${newShort})` : ''}.`,
+      )
+    }
+    if (worktree.dirty) lines.push(`Worktree is dirty (uncommitted local changes).`)
+    if (worktree.error) lines.push(`Worktree note: ${worktree.error}`)
+  }
+  lines.push(`CI: ${pr.ciSummary}${formatCheckNames(pr)}`)
+  lines.push(`Review Decision: ${pr.reviewDecision ?? 'none'}`)
+  if (pr.mergeable) lines.push(`Mergeable: ${pr.mergeable}`)
+  if (newComments.length > 0) {
+    lines.push(`New feedback:`, ...formatPrCommentBlock(newComments, PR_UPDATE_COMMENT_CAP_CHARS))
+  }
+  return lines
 }
 
 export function buildOrchestratorPrompt(input: BuildOrchestratorPromptInput): string {
@@ -676,6 +876,9 @@ export function buildOrchestratorPrompt(input: BuildOrchestratorPromptInput): st
   }
   if (input.task.pr_url) {
     parts.push(`PR URL: ${input.task.pr_url}`)
+  }
+  if (input.prStatus) {
+    parts.push(formatPrOrchestratorLine(input.prStatus))
   }
   parts.push(
     `Budget: ${input.task.max_cost_usd === null ? 'unlimited' : `$${input.task.max_cost_usd.toFixed(2)}`} | Consecutive Wakes: ${input.task.consecutive_wakes}/${input.task.max_consecutive_wakes}`,
@@ -738,6 +941,7 @@ export function buildOrchestratorContinuationPrompt(input: BuildOrchestratorProm
   const parts: string[] = [
     `# Task Orchestrator Update`,
     `Task: ${input.task.title} | Budget: ${input.task.max_cost_usd === null ? 'unlimited' : `$${input.task.max_cost_usd.toFixed(2)}`} | Wakes: ${input.task.consecutive_wakes}/${input.task.max_consecutive_wakes}`,
+    ...(input.prStatus ? [formatPrOrchestratorLine(input.prStatus)] : []),
     ``,
     `## Available Agents`,
     formatAvailableAgents(input.availableAgents),
@@ -819,6 +1023,8 @@ export function parseOrchestratorActions(
   const availableSet = new Map(ctx.availableAgents.map((n) => [n.toLowerCase(), n]))
   const activeWorkerSet = new Set(ctx.activeWorkerAgents.map((n) => n.toLowerCase()))
   const wfStatus = ctx.workflowStatus ?? null
+  const blocksFreeformDelegate =
+    wfStatus === 'running' || wfStatus === 'waiting_orchestrator'
   const isWorkflowActive =
     wfStatus === 'running' ||
     wfStatus === 'waiting_orchestrator' ||
@@ -854,13 +1060,10 @@ export function parseOrchestratorActions(
       }
       actions.push({ type: 'update_task_memory', key, content })
     } else if (type === 'delegate') {
-      if (isWorkflowActive) {
+      if (blocksFreeformDelegate) {
         return {
           ok: false,
-          error:
-            wfStatus === 'waiting_approval'
-              ? `Cannot use freeform "delegate" while workflow is waiting_approval; use workflow_advance, workflow_send_back, workflow_pause, or workflow_complete when steering on a user message, or reply_user / ask_user while waiting for the user`
-              : `Cannot use freeform "delegate" while workflow is ${wfStatus}`,
+          error: `Cannot use freeform "delegate" while workflow is ${wfStatus}`,
         }
       }
       const rawAgent = typeof item.agent === 'string' ? item.agent.replace(/^@+/, '').trim() : ''
@@ -1134,6 +1337,9 @@ export function buildPrompt(input: BuildPromptInput): string {
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
   }
+  if (input.prStatus) {
+    parts.push(``, ...formatPrSnapshotSection(input.prStatus, input.prWorktreeStatus))
+  }
 
   const workflowLines = formatWorkflowContext(workflowContext)
   if (workflowLines.length > 0) {
@@ -1199,6 +1405,16 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
   const taskLines = formatActiveTask(task, project, { includeScope: false })
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
+  }
+  if (input.prStatus) {
+    parts.push(
+      ``,
+      ...formatPrDeltaSection(input.prStatus, {
+        lastPrHeadSha: input.lastPrHeadSha,
+        worktree: input.prWorktreeStatus,
+        cutoff,
+      }),
+    )
   }
   const workflowLines = formatWorkflowContext(workflowContext)
   if (workflowLines.length > 0) {

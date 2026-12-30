@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { Agent, PrStatusSnapshot, Task, Workflow } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
+import { getPendingCiLabel, isApprovalRequiredCheck } from './prStatusUtils';
 
 interface PrStatusBarProps {
   task: Task;
@@ -71,7 +72,7 @@ function ciBadgeMeta(status: PrStatusSnapshot | null): {
         kind: 'failing',
       };
     case 'pending':
-      return { label: 'CI Pending', cls: 'ci-pending', kind: 'pending' };
+      return { label: getPendingCiLabel(status), cls: 'ci-pending', kind: 'pending' };
     default:
       return null;
   }
@@ -137,6 +138,8 @@ export function PrStatusBar({
     workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
   const hasAddressPrCommentsTemplate = Boolean(prCommentsWorkflow);
   const isOpenTask = task.status === 'open';
+  const isExternalPr =
+    status?.isOwnPr === false || /Review Mode:\s*External PR review/i.test(task.scope ?? '');
 
   const buildFixPrompt = (): string => {
     const parts: string[] = [`Please fix the issues on ${task.pr_url}.`];
@@ -322,7 +325,21 @@ export function PrStatusBar({
                   {status.pendingChecks.slice(0, 6).map((check, idx) => (
                     <li key={`${check.name}-${idx}`} className="pr-check-row pending">
                       <Clock size={12} />
-                      <span className="pr-check-name">{check.name}</span>
+                      <span className="pr-check-name">
+                        {isApprovalRequiredCheck(check)
+                          ? `${check.name} (needs approval)`
+                          : check.name}
+                      </span>
+                      {isSafeHttpUrl(check.detailsUrl) && (
+                        <a
+                          href={check.detailsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="pr-check-link"
+                        >
+                          View <ExternalLink size={10} />
+                        </a>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -348,7 +365,15 @@ export function PrStatusBar({
                 </div>
               )}
 
-            {isOpenTask && (hasBuilder || (!hasActiveWorkflow && hasAddressPrCommentsTemplate)) && (
+            {isExternalPr && (
+              <div className="git-changes-empty">
+                {`External PR${status?.author ? ` by @${status.author}` : ''} — read-only review`}
+              </div>
+            )}
+
+            {isOpenTask &&
+              !isExternalPr &&
+              (hasBuilder || (!hasActiveWorkflow && hasAddressPrCommentsTemplate)) && (
               <div className="pr-popover-actions">
                 {hasBuilder && (
                   <button
