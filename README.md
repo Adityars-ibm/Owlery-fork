@@ -2,7 +2,7 @@
 
 A simple, local-first workspace for running persistent AI coding agents across isolated **Task Rooms** — powered by the local `bob` CLI, SQLite, and React, with zero auth walls or bloat.
 
-![Owlery Task Room](docs/chat-room.png)
+![Owlery Project Board](docs/project-board.png)
 
 ## Prerequisites
 
@@ -14,7 +14,7 @@ A simple, local-first workspace for running persistent AI coding agents across i
 ## Quick Start
 
 ```bash
-git clone https://github.com/Adityars-ibm/Owlery.git
+git clone https://github.com/Owlery-harness/Owlery.git
 cd Owlery
 npm install
 npm start
@@ -28,13 +28,24 @@ This starts both services on localhost (no `.env` file required):
 1. Open `http://127.0.0.1:5173` and click **+ Add** under **Projects**.
 2. Pick a local repo using the native macOS **Finder** button or the inline **Browse** folder finder (with `.git` repo badges and search).
 3. Leave **Include starter team** checked to automatically create the 4 specialist agents: **Researcher**, **Architect**, **Builder**, and **Reviewer** (every Task Room already has a built-in zero-tool **Task Orchestrator**).
-4. Click **+ New Task** in the sidebar to open a dedicated Task Room.
+4. Selecting a project opens the **Project Board** — click **+ New Task** or pick an item straight from **GitHub Queue** to open a dedicated Task Room.
 5. Pick one of the starter chips (**Review a PR**, **Research & Spec**, **Fix a bug**) or just describe what you want — **no `@mention` needed** — and press **Enter** to send (`Shift+Enter` for a new line).
 
 ## How Owlery Works
 
+### Project Board & GitHub Queue
+Each project opens to a 4-column Kanban **Project Board** so you can triage incoming work alongside active Task Rooms:
+- **GitHub Queue** — auto-syncs your assigned open issues (`assignee: @me`) and review-requested PRs with **All / Issues / PRs** filter pills, automatic **linked-PR detection** when starting an issue, and a **"Done in Owlery"** reopen banner. Configure the **GitHub Queue Limit** (`10–200`, default `50`) in **Project Settings**.
+- **Needs You** — surfaces open tasks with pending approvals, unaddressed PR comments, failing CI, or `CHANGES_REQUESTED`, sorted by urgency.
+- **In Progress** — shows open tasks (actively running first) with live agent activity pills, workflow progress, PR/CI pills, and spend vs. cost ceiling.
+- **Done** — completed tasks sorted by recency with PR/CI pills and total spend.
+
+**PR & Inline Comment Tracking:** Owlery merges conversation comments, reviews, and inline diff review comments while filtering out your own GitHub username. Unaddressed comments appear on the board with **Address** / **Dismiss** actions (opening a Task Room auto-marks them seen), and CI-failure alerts are deferred while checks are still pending or a task worker is actively running.
+
 ### Task-First Chat Rooms
 Every piece of work lives in its own **Task Room** in the left sidebar — strictly isolated by `(project_id, task_id)` so unrelated tasks and projects never mix:
+
+![Owlery Task Room](docs/chat-room.png)
 - **Chat** — user-readable conversation with the built-in **Task Orchestrator** (your messages aligned right, Orchestrator replies and completion summaries aligned left, system/approval notices centered, formatted Markdown).
 - **Agent Chat** — internal delegations and specialist worker outputs (kept out of **User Chat** so it stays concise).
 - **Task Memory** — structured task-scoped working memory (curated Orchestrator keys and `worker:<agent>:latest` reports), with inline create/edit/delete controls.
@@ -50,9 +61,10 @@ The Task Room header shows live status, **total task cost** against the configur
 - Guardrails pause automated dispatch and open a deduplicated **Needs You** card when a task hits its **budget ceiling** (`guardrail_budget`: raise ceiling or switch to **Unlimited**) or the default **12 consecutive automated wakes** without user input (`guardrail_wakes`: approve to reset to `0`). Rejecting a guardrail keeps dispatch paused.
 
 ### Saved Workflows & Orchestrator Gates
-- Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, *PR Review & Fix*) or custom workflows to a Task Room.
+- Attach reusable pipelines (e.g., *Feature End-to-End*, *Bug Fix Pipeline*, ***PR Review*** [1-step read-only review for others' PRs], ***Address PR Comments*** [3-step triage → approval → builder fix → reviewer verify for your own PRs]) or custom workflows to a Task Room.
 - Step gates support **`auto`** (server advances deterministically while enforcing budgets), **`approval`** (pauses for you in **Needs You**), and **`orchestrator`** (wakes the built-in Task Orchestrator at the gate and optional **Final Orchestrator Review**).
-- User messages sent while a workflow is active wake the Orchestrator immediately on its own serial lane so you can steer or pause mid-run.
+- User messages sent while a workflow is active — including while **`waiting_approval`** — wake the Orchestrator immediately on its own serial lane so you can steer, advance, send back, or pause mid-run.
+- When a workflow completes with **Final Orchestrator Review** turned off, Owlery automatically wakes the Orchestrator once (`workflow_completed`) to post a concise summary in **User Chat**.
 
 ### Persistent Per-Task Bob Sessions & Live Activity
 - Each `(task, agent)` pair keeps its own **`bob_session_id`** in `task_sessions`, so agents resume the right conversation (`bob run --resume <task-id>`) and can run **different tasks in parallel** without context pollution.
@@ -62,19 +74,28 @@ The Task Room header shows live status, **total task cost** against the configur
 - Strict result validation catches `--max-cost` early stops, echoed prompts, and raw tool-output dumps so they never leak into chat.
 
 ### Lazy Per-Task Git Worktrees & Draft PRs
-- Read-only agents (`researcher`, `architect`, `reviewer`) run directly inside your project folder.
-- When **`builder`** runs on a task without a worktree, Owlery **lazily creates** an isolated branch (`owlery/<slug>-<id>`) and worktree under `~/.owlery/worktrees/<repo>/<slug>-<id>`.
-- `builder` has Bob subagents enabled for parallelizable subtasks and is instructed to commit, push, and open a **draft PR** (`gh pr create --draft`). Any GitHub PR URL in its reply is auto-captured onto the Task Room header.
+- All specialist workers lazily receive an isolated per-task worktree under `~/.owlery/worktrees/<repo>/<slug>-<id>` when they run on a task without one.
+- For PR tasks with no `builder` step (e.g., read-only **`PR Review`**), Owlery checks out a detached read-only PR worktree (`origin/<branch>` or `refs/pull/<num>/head`). If a target branch is already checked out elsewhere, Owlery falls back to an `owlery/<slug>-<id>` branch.
+- `builder` has Bob subagents enabled for parallelizable subtasks and is instructed to commit, push, and open a **draft PR** (`gh pr create --draft`). Any GitHub PR URL or `PR #N` reference in its reply is auto-captured onto the Task Room header.
+- Offboarding a task warns you before removing the local worktree if it has uncommitted changes or unpushed commits.
 
 ### Needs You Approval Inbox
 The Task Orchestrator and specialist workers can pause for your input by submitting a brief to **Needs You** (via `ask_user` or `owlery ask`), and guardrails automatically create deduplicated approval cards:
 
 ![Owlery Needs You Inbox](docs/needs-you.png)
 
-- **Standard approvals** — in Task Rooms, approving or rejecting with feedback routes back to the Task Orchestrator (`approval_decided`). In Project Rooms, **Approve & Continue** wakes `--next <agent>`.
+- **Standard approvals** — in Task Rooms, approving or sending back feedback routes to the Task Orchestrator (`approval_decided`). In Project Rooms, **Approve & Continue** wakes `--next <agent>`.
+- **Workflow step approvals** — support **Approve & Continue**, **Skip Step**, **Send Back to Revise** (requires a feedback note), and **Dismiss** (pauses the workflow without re-running the worker). Manual workflow transitions auto-resolve stale pending workflow approvals.
+- **Batch approval** — **Approve All (N)** approves multiple pending approvals at once while automatically excluding `guardrail_budget` cards.
 - **Budget guardrail (`guardrail_budget`)** — raise the task cost ceiling above current spend or toggle **Unlimited** to resume.
 - **Wake guardrail (`guardrail_wakes`)** — **Approve & Continue** resets `consecutive_wakes` to `0` and resumes draining pending notices.
-- **Reject / Request Changes** — on guardrails, keeps dispatch paused without waking the Orchestrator; on standard approvals with a note, sends your feedback back for revision.
+- **Reject / Dismiss** — on guardrails, **Reject** keeps dispatch paused without waking the Orchestrator; on standard approvals, **Dismiss** closes quietly without waking the Orchestrator.
+
+### User Profile & Relay Registration
+- Click **Profile** in the sidebar footer to open the **User Profile** modal (`@handle` is shown when connected, or **Set up** when unregistered).
+- **Create Profile** registers a handle and display name with a central relay server (`POST /v1/register`), while **Use Existing Token** verifies an existing bearer token (`GET /v1/me`).
+- Connected profiles support inline **Display Name** edits, **Test Connection**, and **Disconnect Relay** (with inline confirmation).
+- Relay credentials are stored atomically in `~/.owlery/profile.json` (`0600` file, `0700` dir) — never in `owlery.sqlite` and never echoed back to the frontend. Your local `bob` CLI authentication stays strictly local (no Bob API key required).
 
 ### Project, Agent & Task Memory
 Memories are stored in SQLite across three distinct scopes:
@@ -82,8 +103,8 @@ Memories are stored in SQLite across three distinct scopes:
 - **Project Memory (Shared)** — injected into every agent on that project (architecture decisions, repo touchpoints, conventions).
 - **Agent Memory (Private)** — scoped to a single agent on that project (role-specific patterns and gotchas).
 
-### Desktop Alerts & Smart Wakeups
-- Click **Alerts** in the sidebar footer to enable native browser/OS notifications when the tab is in the background (for **Needs You** approvals and completed/failed runs).
+### Desktop Alerts, Theme & Profile
+- Use the sidebar footer to check **Profile** status, reconnect **SSE Stream**, inspect **Bob CLI** availability, enable native **Alerts** (for **Needs You** approvals and completed/failed runs when the tab is in the background), and cycle **Theme** (**System / Dark / Light**).
 - In **Task Rooms**, all user messages in **User Chat** route directly to the built-in Task Orchestrator (no `@mention` tagging needed), while **Agent Chat** displays internal specialist delegations and reports. In **Project Rooms** (no task attached), `@mentions` ignore code blocks, inline backticks, and email addresses.
 
 ## Starter Team Profiles
@@ -140,4 +161,7 @@ owlery workflow status
 | `PORT` / `OWLERY_PORT` | `8787` | Port for the API server |
 | `OWLERY_MAX_HOPS` | `5` | Maximum automated message handoff hops before the loop guard stops dispatch |
 | `OWLERY_BOB_BIN` | `bob` | Path or binary name for the `bob` CLI |
-| `OWLERY_WORKTREE_ROOT` | `~/.owlery/worktrees` | Root directory for per-task `builder` git worktrees |
+| `OWLERY_WORKTREE_ROOT` | `~/.owlery/worktrees` | Root directory for per-task git worktrees |
+| `OWLERY_PROFILE_PATH` | `~/.owlery/profile.json` | Path to the private (`0600`) user profile and relay credential file |
+| `OWLERY_RELAY_URL` | *(unset)* | Optional env-locked relay server URL override |
+| `OWLERY_RELAY_TOKEN` | *(unset)* | Optional env-locked relay bearer token override |
