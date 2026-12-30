@@ -37,8 +37,8 @@ export const ZERO_TOOL_GROUPS = [
   'review',
 ] as const
 
-export const TASK_MEMORY_MAX_ENTRY_CHARS = 4096
-export const TASK_MEMORY_MAX_TOTAL_CHARS = 16384
+export const TASK_MEMORY_MAX_ENTRY_CHARS = 12000
+export const TASK_MEMORY_MAX_TOTAL_CHARS = 28000
 const ORCHESTRATOR_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/
 
 export interface ParsedBobResult {
@@ -99,6 +99,7 @@ export interface OrchestratorValidationContext {
   workflowStatus?: string | null
   workflowStepCount?: number
   workflowStepAgents?: string[]
+  allowWaitingApprovalActions?: boolean
 }
 
 export type ParseOrchestratorResult =
@@ -115,6 +116,7 @@ export interface BuildOrchestratorPromptInput {
   recentMessages: Message[]
   pendingNotices: OrchestratorNotice[]
   repairError?: string | null
+  lastOrchestratorTurnAt?: string | null
 }
 
 export interface BuildPromptInput {
@@ -127,6 +129,8 @@ export interface BuildPromptInput {
   triggerMessage?: Message | null
   promptOverride?: string | null
   workflowContext?: WorkflowContext | null
+  lastRunCutoff?: string | null
+  isOrchestratorDelegation?: boolean
 }
 
 export interface RunAgentInput {
@@ -344,10 +348,11 @@ interface FormatMessagesOptions {
   maxPerMessageChars: number
   maxTotalChars: number
   excludeMessageId?: string
+  authorMaxChars?: Record<string, number>
 }
 
 function formatMessages(messages: Message[], options: FormatMessagesOptions): string {
-  const { maxCount, maxPerMessageChars, maxTotalChars, excludeMessageId } = options
+  const { maxCount, maxPerMessageChars, maxTotalChars, excludeMessageId, authorMaxChars } = options
   const filtered = excludeMessageId
     ? messages.filter((m) => m.id !== excludeMessageId)
     : messages
@@ -361,9 +366,15 @@ function formatMessages(messages: Message[], options: FormatMessagesOptions): st
     const boardLabel = m.channel === 'agents' ? '[agent-board]' : '[user-board]'
     const eventSuffix = m.event_type ? ` [event:${m.event_type}]` : ''
     const hopSuffix = m.hop_count > 0 ? ` (hop ${m.hop_count})` : ''
+    const perMsgLimit =
+      m.author_type === 'agent'
+        ? (authorMaxChars?.[m.author_name] ??
+            authorMaxChars?.[m.author_name.toLowerCase()] ??
+            maxPerMessageChars)
+        : maxPerMessageChars
     const body =
-      m.body.length > maxPerMessageChars
-        ? `${m.body.slice(0, maxPerMessageChars)}… [truncated]`
+      m.body.length > perMsgLimit
+        ? `${m.body.slice(0, perMsgLimit)}… [truncated]`
         : m.body
     const line = `[${m.created_at}] ${boardLabel} ${m.author_type}:${m.author_name}${eventSuffix}${hopSuffix}: ${body}`
     const addedLen = selected.length === 0 ? line.length : line.length + 1
@@ -392,8 +403,13 @@ function formatTrigger(triggerMessage?: Message | null, promptOverride?: string 
   return [`Manual wake requested for @${agentName ?? 'agent'}. Review the project board and continue your responsibilities.`]
 }
 
-function formatActiveTask(task: Task | null | undefined, project: Project): string[] {
+function formatActiveTask(
+  task: Task | null | undefined,
+  project: Project,
+  opts?: { includeScope?: boolean },
+): string[] {
   if (!task) return []
+  const includeScope = opts?.includeScope ?? true
   const lines: string[] = [`## Active Task`, `Title: ${task.title}`]
   if (task.description) {
     lines.push(`Description: ${task.description}`)
@@ -406,7 +422,7 @@ function formatActiveTask(task: Task | null | undefined, project: Project): stri
     lines.push(`PR URL: ${task.pr_url}`)
   }
   lines.push(`Messages posted via \`owlery post\` automatically stay scoped to this task.`)
-  if (task.scope && task.scope.trim()) {
+  if (includeScope && task.scope && task.scope.trim()) {
     lines.push(``, `## Task Scope`, task.scope.trim())
   }
   return lines
@@ -469,11 +485,24 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}… [truncated]`
 }
 
-function formatTaskMemoriesForOrchestrator(memories: TaskMemory[]): string {
+function formatTaskMemoriesForOrchestrator(
+  memories: TaskMemory[],
+  lastOrchestratorTurnAt?: string | null,
+): string {
   if (memories.length === 0) return '(none)'
+  const cutoff = lastOrchestratorTurnAt?.trim() || ''
+  const toInline: TaskMemory[] = []
+  const unchangedKeys: string[] = []
+  for (const m of memories) {
+    if (cutoff && !(m.updated_at > cutoff)) {
+      unchangedKeys.push(m.key)
+    } else {
+      toInline.push(m)
+    }
+  }
   const lines: string[] = []
   let totalChars = 0
-  for (const m of memories) {
+  for (const m of toInline) {
     const content = truncateText(m.content, TASK_MEMORY_MAX_ENTRY_CHARS)
     const isWorker = m.key.startsWith('worker:')
     const body = isWorker
@@ -481,11 +510,14 @@ function formatTaskMemoriesForOrchestrator(memories: TaskMemory[]): string {
       : content
     const line = `- ${m.key} (${m.source_type}:${m.source_name}): ${body}`
     if (lines.length > 0 && totalChars + line.length > TASK_MEMORY_MAX_TOTAL_CHARS) {
-      lines.push(`- ... (${memories.length - lines.length} older entries omitted due to prompt cap)`)
+      lines.push(`- ... (${toInline.length - lines.length} older entries omitted due to prompt cap)`)
       break
     }
     lines.push(line)
     totalChars += line.length
+  }
+  if (unchangedKeys.length > 0) {
+    lines.push(`- Unchanged keys in session history: ${unchangedKeys.join(', ')}`)
   }
   return lines.join('\n')
 }
@@ -498,7 +530,8 @@ function formatAvailableAgents(agents: Array<Agent & { hasTaskSession?: boolean 
       const capability = a.role_prompt.split(/\r?\n/)[0]?.trim() || 'specialist agent'
       const worktreeNote = a.name.toLowerCase() === 'builder' ? 'git-worktree/write' : 'repo-workspace'
       const sessionNote = a.hasTaskSession ? 'resumable-session' : 'fresh-session'
-      return `- ${a.name} [status=${a.status}, ${worktreeNote}, ${sessionNote}, default_max_turns=${a.max_turns ?? 'default'}]: ${truncateText(capability, 180)}`
+      const maxCostLabel = a.max_cost_usd != null ? `$${a.max_cost_usd}` : 'task-budget'
+      return `- ${a.name} [status=${a.status}, ${worktreeNote}, ${sessionNote}, default_max_turns=${a.max_turns ?? 'default'}, default_max_cost=${maxCostLabel}]: ${truncateText(capability, 180)}`
     })
     .join('\n')
 }
@@ -518,11 +551,23 @@ function formatPendingNotices(notices: OrchestratorNotice[]): string {
   return notices
     .map((n, idx) => {
       const summary = JSON.stringify(n.payload)
-      const isUntrusted = n.kind === 'worker_finished' || n.kind === 'user_message'
+      const isUntrusted =
+        n.kind === 'worker_finished' ||
+        n.kind === 'user_message' ||
+        n.kind === 'workflow_completed'
       const body = isUntrusted
         ? `<untrusted_data kind="${n.kind}">\n${truncateText(summary, 3000)}\n</untrusted_data>`
         : truncateText(summary, 2000)
       const lines = [`${idx + 1}. [${n.created_at}] ${n.kind}: ${body}`]
+      if (n.kind === 'workflow_completed') {
+        const wfName =
+          typeof n.payload.workflowName === 'string' && n.payload.workflowName.trim()
+            ? n.payload.workflowName.trim()
+            : 'workflow'
+        lines.push(
+          `   Workflow "${wfName}" has completed. Synthesize the worker reports (worker:<agent>:latest in Task Memory and step summaries) into a clear, concise, structured reply_user summary in User Chat without re-delegating unless the user asks.`,
+        )
+      }
       const deferred = n.payload.deferred_delegations
       if (n.kind === 'approval_decided' && Array.isArray(deferred) && deferred.length > 0) {
         lines.push(`   Deferred delegations previously blocked by budget guardrail (re-issue if still appropriate):`)
@@ -553,16 +598,20 @@ function orchestratorProtocolInstructions(): string[] {
     `- \`{ "type": "reply_user", "message": "<concise user-facing reply>" }\``,
     `- \`{ "type": "ask_user", "title": "<short title>", "brief": "<markdown options + recommendation>" }\``,
     `- \`{ "type": "complete", "summary": "<final summary for user>" }\` (freeform tasks only)`,
-    `- \`{ "type": "workflow_advance", "note": "<optional>" }\` (only when workflow status is waiting_orchestrator)`,
-    `- \`{ "type": "workflow_send_back", "target": <stepIndexOrAgentName>, "feedback": "<required>" }\` (when workflow is waiting_orchestrator, running, or paused)`,
-    `- \`{ "type": "workflow_complete", "summary": "<optional>" }\` (only when workflow status is waiting_orchestrator)`,
-    `- \`{ "type": "workflow_pause", "reason": "<optional>" }\` (when workflow is waiting_orchestrator or running)`,
+    `- \`{ "type": "workflow_advance", "note": "<optional>" }\` (when workflow status is waiting_orchestrator, or waiting_approval when steering on a user message)`,
+    `- \`{ "type": "workflow_send_back", "target": <stepIndexOrAgentName>, "feedback": "<required>" }\` (when workflow is waiting_orchestrator, running, paused, or waiting_approval when steering on a user message)`,
+    `- \`{ "type": "workflow_complete", "summary": "<optional>" }\` (when workflow status is waiting_orchestrator, or waiting_approval when steering on a user message)`,
+    `- \`{ "type": "workflow_pause", "reason": "<optional>" }\` (when workflow is waiting_orchestrator, running, or waiting_approval when steering on a user message)`,
     ``,
     `Validation rules:`,
     `- Never combine multiple terminal/blocking actions (\`complete\`, \`ask_user\`, \`workflow_*\`) or combine them with \`delegate\`.`,
     `- Never delegate to the same agent twice in one turn.`,
-    `- While a workflow is \`running\` or \`waiting_orchestrator\`, do NOT use \`complete\` or freeform \`delegate\`.`,
+    `- While a workflow is \`running\`, \`waiting_orchestrator\`, or \`waiting_approval\`, do NOT use \`complete\` or freeform \`delegate\`.`,
     `- Never emit \`wait\` alone when no workers are active.`,
+    ``,
+    `Delegation guidance:`,
+    `- \`builder\` owns \`git push\` (including \`git push origin HEAD:<pr-head-branch>\`) and \`gh pr create\` / \`gh pr edit --body-file\` / \`gh api\` — never ask the user to push or edit PR descriptions manually.`,
+    `- Do not set tight arbitrary \`max_cost_usd\` overrides on single-worker delegations unless parallelizing near the task ceiling (omit \`max_cost_usd\` to use the agent's \`default_max_cost\` / task budget).`,
   ]
 }
 
@@ -610,13 +659,14 @@ export function buildOrchestratorPrompt(input: BuildOrchestratorPromptInput): st
   parts.push(
     ``,
     `## Task Memory`,
-    formatTaskMemoriesForOrchestrator(input.taskMemories),
+    formatTaskMemoriesForOrchestrator(input.taskMemories, input.lastOrchestratorTurnAt),
     ``,
     `## Recent Messages`,
     formatMessages(input.recentMessages, {
       maxCount: 8,
       maxPerMessageChars: 500,
-      maxTotalChars: 4000,
+      maxTotalChars: 14000,
+      authorMaxChars: { reviewer: 10000 },
     }),
     ``,
     `## Pending Notices (Chronological FIFO)`,
@@ -658,7 +708,7 @@ export function buildOrchestratorContinuationPrompt(input: BuildOrchestratorProm
   parts.push(
     ``,
     `## Task Memory`,
-    formatTaskMemoriesForOrchestrator(input.taskMemories),
+    formatTaskMemoriesForOrchestrator(input.taskMemories, input.lastOrchestratorTurnAt),
     ``,
     `## Pending Notices (Chronological FIFO)`,
     formatPendingNotices(input.pendingNotices),
@@ -711,7 +761,13 @@ export function parseOrchestratorActions(
   const availableSet = new Map(ctx.availableAgents.map((n) => [n.toLowerCase(), n]))
   const activeWorkerSet = new Set(ctx.activeWorkerAgents.map((n) => n.toLowerCase()))
   const wfStatus = ctx.workflowStatus ?? null
-  const isWorkflowActive = wfStatus === 'running' || wfStatus === 'waiting_orchestrator'
+  const isWorkflowActive =
+    wfStatus === 'running' ||
+    wfStatus === 'waiting_orchestrator' ||
+    wfStatus === 'waiting_approval'
+  const canSteerWorkflow =
+    wfStatus === 'waiting_orchestrator' ||
+    (wfStatus === 'waiting_approval' && Boolean(ctx.allowWaitingApprovalActions))
 
   const actions: OrchestratorAction[] = []
   const delegatedAgents = new Set<string>()
@@ -743,7 +799,10 @@ export function parseOrchestratorActions(
       if (isWorkflowActive) {
         return {
           ok: false,
-          error: `Cannot use freeform "delegate" while workflow is ${wfStatus}`,
+          error:
+            wfStatus === 'waiting_approval'
+              ? `Cannot use freeform "delegate" while workflow is waiting_approval; use workflow_advance, workflow_send_back, workflow_pause, or workflow_complete when steering on a user message, or reply_user / ask_user while waiting for the user`
+              : `Cannot use freeform "delegate" while workflow is ${wfStatus}`,
         }
       }
       const rawAgent = typeof item.agent === 'string' ? item.agent.replace(/^@+/, '').trim() : ''
@@ -816,7 +875,10 @@ export function parseOrchestratorActions(
       if (isWorkflowActive) {
         return {
           ok: false,
-          error: `Cannot use "complete" while workflow is ${wfStatus}; use workflow_complete instead`,
+          error:
+            wfStatus === 'waiting_approval'
+              ? `Cannot use "complete" while workflow is waiting_approval; use workflow_advance, workflow_send_back, workflow_pause, or workflow_complete when steering on a user message, or reply_user / ask_user while waiting for the user`
+              : `Cannot use "complete" while workflow is ${wfStatus}; use workflow_complete instead`,
         }
       }
       terminalCount += 1
@@ -827,17 +889,22 @@ export function parseOrchestratorActions(
       actions.push({ type: 'complete', summary })
     } else if (type === 'workflow_advance') {
       terminalCount += 1
-      if (wfStatus !== 'waiting_orchestrator') {
+      if (!canSteerWorkflow) {
         return {
           ok: false,
-          error: `workflow_advance requires workflow status "waiting_orchestrator" (got ${wfStatus ?? 'none'})`,
+          error: `workflow_advance requires workflow status "waiting_orchestrator" (or "waiting_approval" when steering on a user message) (got ${wfStatus ?? 'none'})`,
         }
       }
       const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined
       actions.push({ type: 'workflow_advance', ...(note ? { note } : {}) })
     } else if (type === 'workflow_send_back') {
       terminalCount += 1
-      if (wfStatus !== 'waiting_orchestrator' && wfStatus !== 'running' && wfStatus !== 'paused') {
+      if (
+        wfStatus !== 'waiting_orchestrator' &&
+        wfStatus !== 'running' &&
+        wfStatus !== 'paused' &&
+        !(wfStatus === 'waiting_approval' && Boolean(ctx.allowWaitingApprovalActions))
+      ) {
         return {
           ok: false,
           error: `workflow_send_back requires active/paused workflow (got ${wfStatus ?? 'none'})`,
@@ -857,17 +924,21 @@ export function parseOrchestratorActions(
       actions.push({ type: 'workflow_send_back', target, feedback })
     } else if (type === 'workflow_complete') {
       terminalCount += 1
-      if (wfStatus !== 'waiting_orchestrator') {
+      if (!canSteerWorkflow) {
         return {
           ok: false,
-          error: `workflow_complete requires workflow status "waiting_orchestrator" (got ${wfStatus ?? 'none'})`,
+          error: `workflow_complete requires workflow status "waiting_orchestrator" (or "waiting_approval" when steering on a user message) (got ${wfStatus ?? 'none'})`,
         }
       }
       const summary = typeof item.summary === 'string' && item.summary.trim() ? item.summary.trim() : undefined
       actions.push({ type: 'workflow_complete', ...(summary ? { summary } : {}) })
     } else if (type === 'workflow_pause') {
       terminalCount += 1
-      if (wfStatus !== 'waiting_orchestrator' && wfStatus !== 'running') {
+      if (
+        wfStatus !== 'waiting_orchestrator' &&
+        wfStatus !== 'running' &&
+        !(wfStatus === 'waiting_approval' && Boolean(ctx.allowWaitingApprovalActions))
+      ) {
         return {
           ok: false,
           error: `workflow_pause requires workflow status "waiting_orchestrator" or "running" (got ${wfStatus ?? 'none'})`,
@@ -941,8 +1012,9 @@ export function buildPrompt(input: BuildPromptInput): string {
     formatMessages(recentMessages, {
       maxCount: 8,
       maxPerMessageChars: 500,
-      maxTotalChars: 4000,
+      maxTotalChars: 14000,
       excludeMessageId: triggerMessage?.id,
+      authorMaxChars: { reviewer: 10000 },
     }),
   )
 
@@ -963,13 +1035,32 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
     triggerMessage,
     promptOverride,
     workflowContext,
+    lastRunCutoff,
+    isOrchestratorDelegation,
   } = input
+
+  const cutoff = lastRunCutoff?.trim() || ''
+  const filteredProjectMemories = cutoff
+    ? projectMemories.filter((m) => m.updated_at > cutoff)
+    : projectMemories
+  const filteredAgentMemories = cutoff
+    ? agentMemories.filter((m) => m.updated_at > cutoff)
+    : agentMemories
+  const filteredRecentMessages = recentMessages.filter(
+    (m) =>
+      m.id !== triggerMessage?.id &&
+      !(
+        m.author_type === 'agent' &&
+        m.author_name === 'orchestrator' &&
+        m.body.startsWith('Delegating to ')
+      ),
+  )
 
   const parts: string[] = [
     `# Resumed Session Update`,
     `Agent: ${agent.name} | Project: ${project.name}`,
   ]
-  const taskLines = formatActiveTask(task, project)
+  const taskLines = formatActiveTask(task, project, { includeScope: false })
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
   }
@@ -977,21 +1068,24 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
   if (workflowLines.length > 0) {
     parts.push(``, ...workflowLines)
   }
+  if (filteredProjectMemories.length > 0) {
+    parts.push(``, `## Project Memory (Shared)`, formatMemories(filteredProjectMemories))
+  }
+  if (filteredAgentMemories.length > 0) {
+    parts.push(``, `## Agent Memory (${agent.name})`, formatMemories(filteredAgentMemories))
+  }
+  if (!isOrchestratorDelegation || filteredRecentMessages.length > 0) {
+    parts.push(
+      ``,
+      `## Recent Board Messages`,
+      formatMessages(filteredRecentMessages, {
+        maxCount: 3,
+        maxPerMessageChars: 400,
+        maxTotalChars: 1500,
+      }),
+    )
+  }
   parts.push(
-    ``,
-    `## Project Memory (Shared)`,
-    formatMemories(projectMemories),
-    ``,
-    `## Agent Memory (${agent.name})`,
-    formatMemories(agentMemories),
-    ``,
-    `## Recent Board Messages`,
-    formatMessages(recentMessages, {
-      maxCount: 3,
-      maxPerMessageChars: 400,
-      maxTotalChars: 1500,
-      excludeMessageId: triggerMessage?.id,
-    }),
     ``,
     `## Trigger`,
     ...formatTrigger(triggerMessage, promptOverride, agent.name),
@@ -1095,6 +1189,13 @@ function isRawToolOutputOnly(trimmed: string): boolean {
     (line) =>
       /^\S+\s+\|\s+\d+\s*[+-]*$/.test(line) ||
       /^\d+ files? changed\b/i.test(line),
+  )
+}
+
+export function shouldSkipResumeFreshFallback(res: RunAgentResult): boolean {
+  if (res.costUsd > 0) return true
+  return /timed out|wall-clock timeout|max cost limit|mid-tool execution|turn\/cost limit|Zero-tool violation/i.test(
+    res.error ?? '',
   )
 }
 
@@ -1558,11 +1659,12 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
           if (parsed.maxCostUsd > 0 && parsed.costUsd >= parsed.maxCostUsd) {
             finish({
               status: 'failed',
-              output: '',
+              output: parsed.lastMessage || '',
               error: `Bob run stopped early: reached max cost limit ($${parsed.costUsd.toFixed(2)} / $${parsed.maxCostUsd.toFixed(2)})`,
               costUsd: incrementalCost,
               sessionCostUsd: rawSessionCost,
-              sessionId: null,
+              sessionId:
+                incrementalCost > 0 ? (parsed.taskId ?? opts.resumeSessionId ?? null) : null,
             })
             return
           }
@@ -1593,7 +1695,8 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
                 'Bob run stopped mid-tool execution without a final response (likely hit turn/cost limit)',
               costUsd: incrementalCost,
               sessionCostUsd: rawSessionCost,
-              sessionId: null,
+              sessionId:
+                incrementalCost > 0 ? (parsed.taskId ?? opts.resumeSessionId ?? null) : null,
             })
             return
           }
@@ -1716,7 +1819,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     })
 
     if (resumeSessionId && firstResult.status === 'failed' && !cancelledRunIds.has(input.runId)) {
-      if (firstResult.error && /timed out|wall-clock timeout/i.test(firstResult.error)) {
+      if (shouldSkipResumeFreshFallback(firstResult)) {
         return firstResult
       }
       try {
@@ -1788,7 +1891,7 @@ export function createBobRunner(options: BobRunnerOptions = {}) {
     const resumeSessionId = input.resumeSessionId?.trim() || null
     const firstResult = await runOnce(input, input.prompt, resumeSessionId, env)
     if (resumeSessionId && firstResult.status === 'failed' && !cancelledRunIds.has(input.runId)) {
-      if (firstResult.error && /timed out|wall-clock timeout/i.test(firstResult.error)) {
+      if (shouldSkipResumeFreshFallback(firstResult)) {
         return firstResult
       }
       try {

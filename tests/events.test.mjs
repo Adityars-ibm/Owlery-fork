@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -2125,6 +2126,353 @@ describe('server/events.ts', () => {
         .find((m) => m.body.includes('Orchestrator paused due to error'))
       assert.ok(errMsg)
       assert.equal(errMsg.run_id, failedRun.id)
+    })
+  })
+
+  it('preserves full reviewer structured findings in task_memories and captures prose PR refs using source_url', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'ReviewerReport', path: '/tmp/reviewer-report' })
+      const reviewer = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+      const task = db.createTask({
+        project_id: p.id,
+        title: 'Issue 12 review',
+        source_url: 'https://github.com/acme/widget/issues/12',
+      })
+
+      const fullOutput = [
+        '## 1. Verdict',
+        'Request Changes',
+        '',
+        '## 3. Findings',
+        '- High `server/auth.ts:42`: Missing token validation.',
+        '- Medium `server/db.ts:188`: Potential stale row.',
+        '',
+        '## Report',
+        'Short summary only',
+      ].join('\n')
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          run: async () => ({
+            status: 'completed',
+            output: `${fullOutput}\n\nReviewed PR #77.`,
+            error: null,
+            costUsd: 0.03,
+            sessionCostUsd: 0.03,
+            sessionId: null,
+          }),
+        }),
+      })
+
+      bus.wakeAgent(reviewer.id, 'Review it', task.id)
+      await bus.waitForIdle()
+
+      const mem = db.getTaskMemoryByKey(task.id, 'worker:reviewer:latest')
+      assert.ok(mem)
+      assert.match(mem.content, /## 3\. Findings/)
+      assert.match(mem.content, /server\/auth\.ts:42/)
+      assert.match(mem.content, /Short summary only/)
+      assert.equal(db.getTask(task.id).pr_url, 'https://github.com/acme/widget/pull/77')
+    })
+  })
+
+  it('creates lazy worktrees for non-builder agents (detached for read-only PR workflows) and summarizes dirty files on max cost limit failure', async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-ev-git-'))
+    const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-ev-wt-'))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+      fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: repoDir })
+
+      await withTempEnv(async (db) => {
+        const p = db.createProject({ name: 'LazyWt', path: repoDir })
+        const reviewer = db.createAgent({ project_id: p.id, name: 'reviewer', role_prompt: 'Review' })
+        const builder = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+
+        // Task 1: non-builder workflow agent gets a lazy worktree
+        const t1 = db.createTask({
+          project_id: p.id,
+          title: 'PR review lazy wt',
+          pr_url: 'https://github.com/acme/repo/pull/55',
+        })
+        db.createTaskWorkflow({
+          project_id: p.id,
+          task_id: t1.id,
+          name: 'PR Review',
+          steps: [{ agent: 'reviewer', gate: 'auto' }],
+        })
+
+        // Task 2: builder hits max cost limit with uncommitted file on disk
+        const t2 = db.createTask({ project_id: p.id, title: 'Partial progress task' })
+
+        let seenT1Worktree = null
+        const bus = createEventBus({
+          db,
+          apiUrl: 'http://127.0.0.1:8787',
+          worktreeRoot: wtRoot,
+          runner: makeRunner({
+            run: async (input) => {
+              if (input.task?.id === t1.id) {
+                seenT1Worktree = input.task.worktree_path
+                return { status: 'completed', output: 'looks good', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+              }
+              if (input.task?.id === t2.id && input.task.worktree_path) {
+                fs.writeFileSync(path.join(input.task.worktree_path, 'partial.ts'), 'export const x = 1\n')
+              }
+              return {
+                status: 'failed',
+                output: '',
+                error: 'Bob run stopped early: reached max cost limit ($1.00 / $1.00)',
+                costUsd: 1.0,
+                sessionCostUsd: 1.0,
+                sessionId: 'b-partial',
+              }
+            },
+          }),
+        })
+
+        bus.wakeAgent(reviewer.id, 'review PR', t1.id)
+        bus.wakeAgent(builder.id, 'build it', t2.id)
+        await bus.waitForIdle()
+
+        assert.ok(seenT1Worktree && fs.existsSync(seenT1Worktree))
+        assert.equal(db.getTask(t1.id).worktree_path, seenT1Worktree)
+
+        const mem2 = db.getTaskMemoryByKey(t2.id, 'worker:builder:latest')
+        assert.ok(mem2)
+        assert.match(mem2.content, /Uncommitted changes on disk:/)
+        assert.match(mem2.content, /partial\.ts/)
+      })
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true })
+      fs.rmSync(wtRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('coalesces rapid approval_decided notices via orchestratorDebounceMs and exposes hasActiveWorkersForTask', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'Debounce', path: '/tmp/debounce' })
+      const builder = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: p.id, title: 'Debounce task' })
+
+      let orchCalls = 0
+      let releaseWorker
+      const workerGate = new Promise((r) => {
+        releaseWorker = r
+      })
+      let workerStarted
+      const workerStartedP = new Promise((r) => {
+        workerStarted = r
+      })
+
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        orchestratorDebounceMs: 60,
+        runner: makeRunner({
+          run: async () => {
+            workerStarted()
+            await workerGate
+            return { status: 'completed', output: 'ok', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
+          },
+          runOrchestrator: async () => {
+            orchCalls += 1
+            return {
+              status: 'completed',
+              output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Batched!' }] }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: 'orch-deb',
+            }
+          },
+        }),
+      })
+
+      try {
+        assert.equal(bus.hasActiveWorkersForTask(task.id), false)
+        bus.wakeAgent(builder.id, 'work', task.id)
+        assert.equal(bus.hasActiveWorkersForTask(task.id), true)
+        await workerStartedP
+        assert.equal(bus.hasActiveWorkersForTask(task.id), true)
+      } finally {
+        releaseWorker()
+        await bus.waitForIdle()
+      }
+      assert.equal(bus.hasActiveWorkersForTask(task.id), false)
+
+      orchCalls = 0
+      bus.enqueueTaskOrchestratorNotice(task.id, 'approval_decided', { approvalId: 'a1', status: 'approved' })
+      bus.enqueueTaskOrchestratorNotice(task.id, 'approval_decided', { approvalId: 'a2', status: 'approved' })
+      await bus.waitForIdle()
+      assert.equal(orchCalls, 1)
+    })
+  })
+
+  it('auto-resolves pending workflow approvals and emits approval.updated on advance, skip, send-back, pause, cancel, and complete', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'AutoResolve', path: '/tmp/autoresolve' })
+      db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const emitted = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        emit: (ev) => emitted.push(ev),
+        runner: makeRunner(),
+      })
+
+      const cases = [
+        { name: 'advance', expected: 'approved', fn: (tid) => bus.advanceTaskWorkflow(tid, 'go') },
+        { name: 'skip', expected: 'rejected', fn: (tid) => bus.skipTaskWorkflowStep(tid) },
+        { name: 'send-back', expected: 'rejected', fn: (tid) => bus.sendBackTaskWorkflow(tid, 0, 'redo') },
+        { name: 'pause', expected: 'rejected', fn: (tid) => bus.pauseTaskWorkflow(tid, 'hold') },
+        { name: 'cancel', expected: 'rejected', fn: (tid) => bus.cancelTaskWorkflow(tid) },
+        { name: 'complete', expected: 'approved', fn: (tid) => bus.completeTaskWorkflow(tid, 'done') },
+      ]
+
+      for (const c of cases) {
+        const task = db.createTask({ project_id: p.id, title: `Case ${c.name}` })
+        db.createTaskWorkflow({
+          project_id: p.id,
+          task_id: task.id,
+          name: `Flow ${c.name}`,
+          status: 'waiting_approval',
+          current_step_index: 0,
+          steps: [
+            { agent: 'builder', gate: 'approval', status: 'waiting_approval', attempts: 1 },
+            { agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 },
+          ],
+        })
+        const ap = db.createApproval({
+          project_id: p.id,
+          task_id: task.id,
+          agent_name: 'builder',
+          title: `Ap ${c.name}`,
+          brief: 'waiting',
+          workflow_step_index: 0,
+        })
+        c.fn(task.id)
+        await bus.waitForIdle()
+        assert.equal(db.getApproval(ap.id).status, c.expected, `case ${c.name}`)
+        assert.ok(
+          emitted.some((e) => e.type === 'approval.updated' && e.payload?.id === ap.id && e.payload?.status === c.expected),
+          `expected approval.updated for ${c.name}`,
+        )
+      }
+    })
+  })
+
+  it('passes lastOrchestratorTurnAt on resumed turns and allowWaitingApprovalActions only for user triggers', async () => {
+    await withTempEnv(async (db) => {
+      const p = db.createProject({ name: 'OrchDelta', path: '/tmp/orch-delta' })
+      db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: p.id, title: 'Steer approval' })
+      db.createTaskWorkflow({
+        project_id: p.id,
+        task_id: task.id,
+        name: 'Approval Flow',
+        status: 'waiting_approval',
+        current_step_index: 0,
+        steps: [
+          { agent: 'builder', gate: 'approval', status: 'waiting_approval', attempts: 1 },
+          { agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 },
+        ],
+      })
+
+      const seenPrompts = []
+      let turn = 0
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: makeRunner({
+          runOrchestrator: async (input) => {
+            turn += 1
+            seenPrompts.push(input.prompt)
+            if (turn === 1) {
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Waiting.' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.01,
+                sessionId: 'orch-delta-sess',
+              }
+            }
+            if (turn === 2) {
+              // Automated trigger while waiting_approval must fail validation on workflow_advance
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_advance', note: 'auto' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.02,
+                sessionId: 'orch-delta-sess',
+              }
+            }
+            if (turn === 3) {
+              // Repair retry after validation error keeps workflow in waiting_approval
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Still waiting.' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.03,
+                sessionId: 'orch-delta-sess',
+              }
+            }
+            if (turn === 4) {
+              // Turn 4: user_message trigger allows workflow_advance
+              return {
+                status: 'completed',
+                output: JSON.stringify({ actions: [{ type: 'workflow_advance', note: 'user approved in chat' }] }),
+                error: null,
+                costUsd: 0.01,
+                sessionCostUsd: 0.04,
+                sessionId: 'orch-delta-sess',
+              }
+            }
+            // Turn 5: workflow_completed summary
+            return {
+              status: 'completed',
+              output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'All done.' }] }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.05,
+              sessionId: 'orch-delta-sess',
+            }
+          },
+        }),
+      })
+
+      // Turn 1: initial session creates completed orchestrator run
+      db.upsertTaskMemory({
+        project_id: p.id,
+        task_id: task.id,
+        key: 'old_key',
+        content: 'old memory content',
+        source_type: 'orchestrator',
+      })
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'first' })
+      await bus.waitForIdle()
+      assert.equal(db.getTaskWorkflow(task.id).status, 'waiting_approval')
+
+      // Turn 2: automated trigger fails validation on workflow_advance -> triggers repair retry (turn 3)
+      bus.enqueueTaskOrchestratorNotice(task.id, 'worker_finished', { agent: 'builder', runId: 'r-auto' })
+      await bus.waitForIdle()
+      assert.equal(turn, 3)
+      assert.equal(db.getTaskWorkflow(task.id).status, 'waiting_approval')
+      assert.match(seenPrompts[1], /old_key/)
+
+      // Turn 4: user_message trigger has allowWaitingApprovalActions: true -> workflow_advance succeeds
+      bus.enqueueTaskOrchestratorNotice(task.id, 'user_message', { body: 'go ahead and advance' })
+      await bus.waitForIdle()
+      assert.equal(turn, 5)
+      assert.equal(db.getTaskWorkflow(task.id).status, 'completed')
     })
   })
 })

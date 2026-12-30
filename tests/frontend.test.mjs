@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import ts from 'typescript';
+import { decideApproval, getLinkedPrForIssue } from '../src/api.ts';
 import {
   buildVscodeUrl,
   isSafeHttpUrl,
@@ -10,6 +13,23 @@ import {
   splitTableRow,
 } from '../src/markdownParser.ts';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/guardrailUtils.ts';
+
+function extractDefaultWorkflowForPr(relPath) {
+  const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
+  const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX);
+  let fnText = null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'defaultWorkflowForPr') {
+      fnText = stmt.getText(sf).replace(/^export\s+/, '');
+      break;
+    }
+  }
+  assert.ok(fnText, `defaultWorkflowForPr not found in ${relPath}`);
+  const js = ts.transpileModule(fnText, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+  return new Function(`${js}; return defaultWorkflowForPr;`)();
+}
 
 function inlineText(nodes) {
   return nodes
@@ -256,4 +276,91 @@ test('guardrailUtils: validates ceiling strictly above currentSpend or unlimited
   assert.equal(ok.valid, true);
   assert.equal(ok.parsed, 25);
   assert.equal(ok.error, null);
+});
+
+test('api: getLinkedPrForIssue calls encoded linked-pr endpoint and decideApproval forwards action', async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ available: true, pr: { number: 42, headRefName: 'feat/x' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    const linked = await getLinkedPrForIssue('proj/1', 42);
+    assert.equal(linked.available, true);
+    assert.equal(linked.pr?.number, 42);
+    assert.equal(calls[0].url, '/api/projects/proj%2F1/github/issues/42/linked-pr');
+
+    await decideApproval('appr/1', { decision: 'rejected', action: 'skip', note: 'move on' });
+    assert.equal(calls[1].url, '/api/approvals/appr%2F1/decide');
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      decision: 'rejected',
+      action: 'skip',
+      note: 'move on',
+    });
+
+    await decideApproval('appr/2', { decision: 'rejected', action: 'dismiss' });
+    assert.deepEqual(JSON.parse(calls[2].init.body), {
+      decision: 'rejected',
+      action: 'dismiss',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('defaultWorkflowForPr: defaults to Address PR Comments / PR Review & Fix for own PRs', () => {
+  const allWorkflows = [
+    { id: 'wf-ro', name: 'PR Review' },
+    { id: 'wf-fix', name: 'PR Review & Fix' },
+    { id: 'wf-addr', name: 'Address PR Comments' },
+  ];
+  const fixOnly = [
+    { id: 'wf-ro', name: 'PR Review' },
+    { id: 'wf-fix', name: 'PR Review and Fix' },
+  ];
+  const readOnly = [{ id: 'wf-ro-alt', name: 'PR Review (read-only)' }];
+
+  for (const relPath of ['../src/GitHubImportModal.tsx', '../src/ProjectBoard.tsx']) {
+    const fn = extractDefaultWorkflowForPr(relPath);
+    assert.equal(fn(allWorkflows, false), 'wf-ro', `${relPath} other PR`);
+    assert.equal(fn(allWorkflows), 'wf-ro', `${relPath} default param`);
+    assert.equal(fn(allWorkflows, true), 'wf-addr', `${relPath} own PR prefers Address PR Comments`);
+    assert.equal(fn(fixOnly, true), 'wf-fix', `${relPath} own PR falls back to PR Review & Fix`);
+    assert.equal(fn(readOnly, true), 'wf-ro-alt', `${relPath} own PR falls back to read-only`);
+    assert.equal(fn(fixOnly, false), 'wf-ro', `${relPath} other PR skips fix workflow`);
+  }
+});
+
+test('UI workflow contracts: linked PR auto-attach, explicit Inbox actions, batch approve, and offboard warning', () => {
+  const modalSrc = readFileSync(new URL('../src/GitHubImportModal.tsx', import.meta.url), 'utf8');
+  assert.match(modalSrc, /defaultWorkflowForPr\(workflows,\s*prFilter === 'mine'\)/);
+  assert.match(modalSrc, /Address review comments and CI status on GitHub PR #/);
+  assert.match(modalSrc, /getLinkedPrForIssue\(projectId,\s*issue\.number\)/);
+  assert.match(modalSrc, /Linked PR #\{linkedPr\.number\} · \{linkedPr\.headRefName\}/);
+  assert.match(modalSrc, /pr_url:\s*linkedPr\.url,\s*branch_name:\s*linkedPr\.headRefName/);
+
+  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  assert.match(boardSrc, /getLinkedPrForIssue\(project\.id,\s*entry\.issue\.number\)/);
+  assert.match(boardSrc, /Linked PR #\{linkedPrEntry\.pr\.number\}/);
+  assert.match(boardSrc, /pr_url:\s*activeLinkedPr\.url,\s*branch_name:\s*activeLinkedPr\.headRefName/);
+
+  const inboxSrc = readFileSync(new URL('../src/Inbox.tsx', import.meta.url), 'utf8');
+  assert.match(inboxSrc, /item\.workflow_step_index != null/);
+  assert.match(inboxSrc, /handleDecision\(item,\s*'rejected',\s*'dismiss'\)/);
+  assert.match(inboxSrc, /handleDecision\(item,\s*'rejected',\s*'skip'\)/);
+  assert.match(inboxSrc, /Skip Step/);
+  assert.match(inboxSrc, /Send Back to Revise/);
+  assert.match(inboxSrc, /Enter revision feedback above to re-run this step/);
+  assert.match(inboxSrc, /Request Changes/);
+  assert.match(inboxSrc, /Approve All \(\{batchApprovable\.length\}\)/);
+  assert.match(inboxSrc, /a\.kind !== 'guardrail_budget'/);
+
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /if \(activeTask\?\.worktree_path\)\s*\{\s*void loadGitStatus\(activeTask\.id\);/);
+  assert.match(appSrc, /gitStatus\.unpushedCommits \?\? 0\) > 0/);
+  assert.match(appSrc, /will be removed with the local worktree/);
 });

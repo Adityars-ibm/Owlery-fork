@@ -478,7 +478,7 @@ describe('Prompt Injection & Runner Env', () => {
       task,
       workflowContext: { ...wfCtx, stepInstruction: 'Write unit tests' },
     })
-    assert.match(cont, /## Task Scope\nTouch only server\/auth\.ts/)
+    assert.doesNotMatch(cont, /## Task Scope/)
     assert.match(cont, /## Active Workflow/)
     assert.match(cont, /Write unit tests/)
     assert.match(cont, /Do NOT `@mention` other agents/)
@@ -1258,9 +1258,24 @@ describe('Workflow Engine & REST API', () => {
           decision: 'approved',
         })
         assert.equal(staleDecide.status, 409)
-        // Approval remains pending (not committed before check)
-        assert.equal(app.db.getApproval(step0Approval.id)?.status, 'pending')
+        // Advancing manually auto-resolved the superseded step 0 approval
+        assert.equal(app.db.getApproval(step0Approval.id)?.status, 'approved')
         assert.equal(app.db.getTaskWorkflow(taskId)?.current_step_index, 1)
+
+        // Synthetic stale pending approval (e.g. created out-of-band) is still rejected with 409 without committing
+        const syntheticStale = app.db.createApproval({
+          project_id: projectId,
+          task_id: taskId,
+          agent_name: 'builder',
+          title: 'Synthetic stale step 0',
+          brief: 'Stale',
+          workflow_step_index: 0,
+        })
+        const syntheticDecide = await apiJson(appUrl, 'POST', `/api/approvals/${syntheticStale.id}/decide`, {
+          decision: 'approved',
+        })
+        assert.equal(syntheticDecide.status, 409)
+        assert.equal(app.db.getApproval(syntheticStale.id)?.status, 'pending')
 
         // Silent DELETE does not emit transient status='cancelled' SSE event
         const sseEvents = []
@@ -1924,6 +1939,348 @@ describe('Workflow Engine & REST API', () => {
       } finally {
         await bus.shutdown()
         db.close()
+      }
+    })
+  })
+
+  it('wakes Task Orchestrator to post a User Chat summary when an auto workflow (final_orchestrator_review=false) completes, without double-waking final_orchestrator_review=true', async () => {
+    await withTempDir(async (dir) => {
+      // Case 1: final_orchestrator_review = false (e.g., 1-step PR Review workflow)
+      const db1 = createDb(path.join(dir, 'auto-complete-summary.sqlite'))
+      const project1 = db1.createProject({ name: 'PRReviewProj', path: dir })
+      db1.createAgent({ project_id: project1.id, name: 'reviewer', role_prompt: 'Review PRs' })
+      const task1 = db1.createTask({ project_id: project1.id, title: 'Review PR #42' })
+      db1.createTaskWorkflow({
+        project_id: project1.id,
+        task_id: task1.id,
+        name: 'PR Review',
+        final_orchestrator_review: false,
+        steps: [{ agent: 'reviewer', instruction: 'Review PR diff', gate: 'auto' }],
+      })
+
+      const orchPrompts1 = []
+      const bus1 = createEventBus({
+        db: db1,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async () => ({
+            status: 'completed',
+            output: '## Report\nVerdict: Request Changes\n- High: Missing auth check on PATCH /api/projects',
+            error: null,
+            costUsd: 0.02,
+            sessionCostUsd: 0.02,
+            sessionId: null,
+          }),
+          runOrchestrator: async (input) => {
+            orchPrompts1.push(input.prompt)
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [
+                  {
+                    type: 'reply_user',
+                    message: 'PR #42 Review Summary — Verdict: Request Changes. High: missing auth check.',
+                  },
+                ],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: null,
+            }
+          },
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus1.startTaskWorkflow(task1.id)
+        await bus1.waitForIdle()
+
+        assert.equal(db1.getTaskWorkflow(task1.id)?.status, 'completed')
+        assert.equal(orchPrompts1.length, 1)
+        assert.match(orchPrompts1[0], /workflow_completed/)
+        assert.match(orchPrompts1[0], /PR Review/)
+        assert.match(orchPrompts1[0], /reply_user/)
+        assert.match(orchPrompts1[0], /worker:reviewer:latest/)
+
+        const userMsgs = db1.listMessages(project1.id, undefined, 'user', task1.id)
+        assert.ok(
+          userMsgs.some(
+            (m) =>
+              m.author_type === 'agent' &&
+              m.author_name === 'orchestrator' &&
+              m.body.includes('PR #42 Review Summary'),
+          ),
+        )
+      } finally {
+        await bus1.shutdown()
+        db1.close()
+      }
+
+      // Case 2: final_orchestrator_review = true must NOT double-wake after workflow_complete
+      const db2 = createDb(path.join(dir, 'final-review-no-double-wake.sqlite'))
+      const project2 = db2.createProject({ name: 'FinalReviewProj', path: dir })
+      db2.createAgent({ project_id: project2.id, name: 'builder', role_prompt: 'Build' })
+      const task2 = db2.createTask({ project_id: project2.id, title: 'Feature work' })
+      db2.createTaskWorkflow({
+        project_id: project2.id,
+        task_id: task2.id,
+        name: 'Build & Review',
+        final_orchestrator_review: true,
+        steps: [{ agent: 'builder', gate: 'auto' }],
+      })
+
+      let orchWakeCount2 = 0
+      const bus2 = createEventBus({
+        db: db2,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async () => ({
+            status: 'completed',
+            output: 'Implemented feature',
+            error: null,
+            costUsd: 0.01,
+            sessionCostUsd: 0.01,
+            sessionId: null,
+          }),
+          runOrchestrator: async () => {
+            orchWakeCount2 += 1
+            return {
+              status: 'completed',
+              output: JSON.stringify({
+                actions: [
+                  { type: 'reply_user', message: 'Feature shipped cleanly.' },
+                  { type: 'workflow_complete', summary: 'Shipped' },
+                ],
+              }),
+              error: null,
+              costUsd: 0.01,
+              sessionCostUsd: 0.01,
+              sessionId: null,
+            }
+          },
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        bus2.startTaskWorkflow(task2.id)
+        await bus2.waitForIdle()
+
+        assert.equal(db2.getTaskWorkflow(task2.id)?.status, 'completed')
+        assert.equal(orchWakeCount2, 1)
+      } finally {
+        await bus2.shutdown()
+        db2.close()
+      }
+    })
+  })
+
+  it('cleans up worktree/sessions/notices on PATCH status=done, serves linked-pr & auto-links on create, and supports action=skip|dismiss on approvals', async () => {
+    await withTempDir(async (dir) => {
+      const repoDir = path.join(dir, 'repo')
+      const wtRoot = path.join(dir, 'wt')
+      fs.mkdirSync(repoDir, { recursive: true })
+      fs.mkdirSync(wtRoot, { recursive: true })
+
+      let orchCalls = 0
+      const ghExecFn = async (_bin, args) => {
+        if (args[0] === 'pr' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                number: 448,
+                title: 'Fix issue #447',
+                url: 'https://github.com/acme/repo/pull/448',
+                headRefName: '447-fix-bug',
+                body: 'Closes #447',
+                state: 'OPEN',
+                isDraft: false,
+                updatedAt: '2026-12-30T00:00:00Z',
+                author: { login: 'alice' },
+                repository: { nameWithOwner: 'acme/repo' },
+              },
+            ]),
+            stderr: '',
+          }
+        }
+        return { stdout: '[]', stderr: '' }
+      }
+
+      const app = await startServer({
+        dbPath: path.join(dir, 'http.sqlite'),
+        port: 0,
+        worktreeRoot: wtRoot,
+        enablePrWatcher: false,
+        ghExecFn,
+        spawnFn: makeFakeSpawn(() => {
+          orchCalls += 1
+          return {
+            stdout: JSON.stringify({ type: 'result', status: 'success', last_message: 'ok' }) + '\n',
+            code: 0,
+          }
+        }),
+      })
+      const addr = app.server.address()
+      const baseUrl = `http://127.0.0.1:${addr.port}`
+
+      try {
+        const { json: project } = await apiJson(baseUrl, 'POST', '/api/projects', {
+          name: 'HttpFlow',
+          path: repoDir,
+        })
+        await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/agents`, {
+          name: 'builder',
+          role_prompt: 'Build',
+        })
+
+        // Linked PR endpoint validation & hit
+        const badNum = await apiJson(baseUrl, 'GET', `/api/projects/${project.id}/github/issues/abc/linked-pr`)
+        assert.equal(badNum.status, 400)
+        const linked = await apiJson(baseUrl, 'GET', `/api/projects/${project.id}/github/issues/447/linked-pr`)
+        assert.equal(linked.status, 200)
+        assert.equal(linked.json.available, true)
+        assert.equal(linked.json.pr?.number, 448)
+
+        // Task creation auto-links PR from source_url when autoLinkPr=true
+        const { status: createStatus, json: linkedTask } = await apiJson(
+          baseUrl,
+          'POST',
+          `/api/projects/${project.id}/tasks`,
+          {
+            title: 'Issue 447',
+            source_url: 'https://github.com/acme/repo/issues/447',
+            createWorktree: false,
+            autoLinkPr: true,
+          },
+        )
+        assert.equal(createStatus, 201)
+        assert.equal(linkedTask.pr_url, 'https://github.com/acme/repo/pull/448')
+
+        // PATCH status=done cleans up sessions, notices, and orchestrator state
+        const builderAgent = app.db.getAgentByName(project.id, 'builder')
+        app.db.upsertTaskSession(linkedTask.id, builderAgent.id, 'sess-cleanup', 0.5)
+        app.db.updateTask(linkedTask.id, {
+          orchestrator_session_id: 'orch-cleanup',
+          orchestrator_cumulative_cost_usd: 0.25,
+        })
+        app.db.enqueueOrchestratorNotice({
+          project_id: project.id,
+          task_id: linkedTask.id,
+          kind: 'worker_finished',
+          payload: { agent: 'builder' },
+        })
+        const { status: patchStatus, json: doneTask } = await apiJson(
+          baseUrl,
+          'PATCH',
+          `/api/tasks/${linkedTask.id}`,
+          { status: 'done' },
+        )
+        assert.equal(patchStatus, 200)
+        assert.equal(doneTask.status, 'done')
+        assert.equal(doneTask.worktree_path, null)
+        assert.equal(doneTask.orchestrator_session_id, null)
+        assert.equal(doneTask.orchestrator_cumulative_cost_usd, 0)
+        assert.ok(doneTask.closed_at)
+        assert.deepEqual(app.db.listTaskSessions(linkedTask.id), [])
+        assert.deepEqual(app.db.listUnconsumedOrchestratorNotices(linkedTask.id), [])
+
+        // Workflow approval action: 'skip'
+        const { json: skipTask } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+          title: 'Skip approval task',
+          createWorktree: false,
+        })
+        app.db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: skipTask.id,
+          name: 'Skip Flow',
+          status: 'waiting_approval',
+          current_step_index: 0,
+          steps: [
+            { agent: 'builder', gate: 'approval', status: 'waiting_approval', attempts: 1 },
+            { agent: 'builder', gate: 'auto', status: 'pending', attempts: 0 },
+          ],
+        })
+        const skipAp = app.db.createApproval({
+          project_id: project.id,
+          task_id: skipTask.id,
+          agent_name: 'builder',
+          title: 'Approve step 1',
+          brief: 'Proceed?',
+          workflow_step_index: 0,
+        })
+        const skipRes = await apiJson(baseUrl, 'POST', `/api/approvals/${skipAp.id}/decide`, {
+          decision: 'rejected',
+          action: 'skip',
+          note: 'not needed',
+        })
+        assert.equal(skipRes.status, 200)
+        assert.match(skipRes.json.message.body, /Skipped step on "Approve step 1"/)
+        assert.equal(app.db.getTaskWorkflow(skipTask.id).steps[0].status, 'skipped')
+        await app.bus.waitForIdle()
+
+        // Workflow approval action: 'dismiss' pauses without re-running agent
+        const { json: dismissWfTask } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+          title: 'Dismiss wf task',
+          createWorktree: false,
+        })
+        app.db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: dismissWfTask.id,
+          name: 'Dismiss Flow',
+          status: 'waiting_approval',
+          current_step_index: 0,
+          steps: [{ agent: 'builder', gate: 'approval', status: 'waiting_approval', attempts: 1 }],
+        })
+        const dismissWfAp = app.db.createApproval({
+          project_id: project.id,
+          task_id: dismissWfTask.id,
+          agent_name: 'builder',
+          title: 'Hold step 1',
+          brief: 'Wait',
+          workflow_step_index: 0,
+        })
+        const runsBeforeDismiss = app.db.listRuns(project.id, dismissWfTask.id).length
+        const dismissWfRes = await apiJson(baseUrl, 'POST', `/api/approvals/${dismissWfAp.id}/decide`, {
+          decision: 'rejected',
+          action: 'dismiss',
+          note: 'later',
+        })
+        assert.equal(dismissWfRes.status, 200)
+        assert.match(dismissWfRes.json.message.body, /Dismissed "Hold step 1"/)
+        assert.equal(app.db.getTaskWorkflow(dismissWfTask.id).status, 'paused')
+        assert.equal(app.db.listRuns(project.id, dismissWfTask.id).length, runsBeforeDismiss)
+
+        // Non-workflow task approval action: 'dismiss' marks rejected without waking orchestrator
+        const orchBefore = orchCalls
+        const taskAp = app.db.createApproval({
+          project_id: project.id,
+          task_id: dismissWfTask.id,
+          agent_name: 'orchestrator',
+          title: 'Optional question',
+          brief: 'Ignore me',
+        })
+        const dismissTaskApRes = await apiJson(baseUrl, 'POST', `/api/approvals/${taskAp.id}/decide`, {
+          decision: 'approved',
+          action: 'dismiss',
+          note: 'dismissed note',
+        })
+        assert.equal(dismissTaskApRes.status, 200)
+        assert.equal(dismissTaskApRes.json.approval.status, 'rejected')
+        assert.equal(dismissTaskApRes.json.approval.decision_note, 'dismissed note')
+        assert.match(dismissTaskApRes.json.message.body, /Dismissed "Optional question"/)
+        await app.bus.waitForIdle()
+        assert.equal(orchCalls, orchBefore)
+        assert.deepEqual(app.db.listUnconsumedOrchestratorNotices(dismissWfTask.id), [])
+      } finally {
+        await app.close()
       }
     })
   })

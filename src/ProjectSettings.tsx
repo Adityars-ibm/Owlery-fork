@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, Check, RotateCcw, Trash2, X } from 'lucide-react';
 import {
   deleteProject,
+  refreshGitHubQueue,
   resetProject,
   updateProject,
   type Project,
@@ -40,6 +41,10 @@ function formatResetSummary(deleted: ResetProjectDeletedCounts): string {
   return `Cleared ${parts.join(', ')}. Workspace files were not touched.`;
 }
 
+const DEFAULT_GITHUB_QUEUE_LIMIT = 50;
+const MIN_GITHUB_QUEUE_LIMIT = 10;
+const MAX_GITHUB_QUEUE_LIMIT = 200;
+
 export function ProjectSettings({
   project,
   onProjectUpdated,
@@ -54,6 +59,9 @@ export function ProjectSettings({
   );
   const [customIssuesRepo, setCustomIssuesRepo] = useState(
     project.github_issues_repo ?? '',
+  );
+  const [queueLimitInput, setQueueLimitInput] = useState(
+    String(project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT),
   );
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -70,13 +78,20 @@ export function ProjectSettings({
     setDescription(project.description);
     setIssuesRepoMode(project.github_issues_repo ? 'custom' : 'same');
     setCustomIssuesRepo(project.github_issues_repo ?? '');
+    setQueueLimitInput(String(project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT));
     setValidationError(null);
     setSaved(false);
     setDangerAction(null);
     setIncludeAgentsAndWorkflows(false);
     setConfirmInput('');
     setResetSummary(null);
-  }, [project.id, project.name, project.description, project.github_issues_repo]);
+  }, [
+    project.id,
+    project.name,
+    project.description,
+    project.github_issues_repo,
+    project.github_queue_limit,
+  ]);
 
   const dangerModalRef = useModalFocusTrap<HTMLDivElement>({
     active: dangerAction !== null,
@@ -86,12 +101,15 @@ export function ProjectSettings({
     closeOnEscape: !dangerSubmitting,
   });
 
+  const currentQueueLimit = project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT;
+
   const isDirty =
     name.trim() !== project.name ||
     description.trim() !== project.description ||
     (issuesRepoMode === 'same'
       ? Boolean(project.github_issues_repo)
-      : customIssuesRepo.trim() !== (project.github_issues_repo ?? ''));
+      : customIssuesRepo.trim() !== (project.github_issues_repo ?? '')) ||
+    queueLimitInput.trim() !== String(currentQueueLimit);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -114,17 +132,40 @@ export function ProjectSettings({
       nextIssuesRepo = trimmedRepo;
     }
 
+    const trimmedQueueLimit = queueLimitInput.trim();
+    const parsedQueueLimit = Number(trimmedQueueLimit);
+    if (
+      !trimmedQueueLimit ||
+      !Number.isInteger(parsedQueueLimit) ||
+      parsedQueueLimit < MIN_GITHUB_QUEUE_LIMIT ||
+      parsedQueueLimit > MAX_GITHUB_QUEUE_LIMIT
+    ) {
+      setValidationError(
+        `GitHub Queue Limit must be a whole number between ${MIN_GITHUB_QUEUE_LIMIT} and ${MAX_GITHUB_QUEUE_LIMIT}.`,
+      );
+      return;
+    }
+
+    const queueLimitChanged = parsedQueueLimit !== currentQueueLimit;
+
     setSaving(true);
     try {
       const updated = await updateProject(project.id, {
         name: trimmedName,
         description: description.trim(),
         github_issues_repo: nextIssuesRepo,
+        github_queue_limit: parsedQueueLimit,
       });
       setCustomIssuesRepo(updated.github_issues_repo ?? '');
       setIssuesRepoMode(updated.github_issues_repo ? 'custom' : 'same');
+      setQueueLimitInput(String(updated.github_queue_limit ?? parsedQueueLimit));
       setSaved(true);
       onProjectUpdated(updated);
+      if (queueLimitChanged) {
+        void refreshGitHubQueue(project.id).catch(() => {
+          // Best-effort background refresh so the queue updates with the new limit.
+        });
+      }
     } catch (err) {
       onError(err);
     } finally {
@@ -304,6 +345,30 @@ export function ProjectSettings({
             </p>
           </div>
         )}
+
+        <div className="field">
+          <label className="field-label" htmlFor="settings-github-queue-limit">
+            GitHub Queue Limit
+          </label>
+          <input
+            id="settings-github-queue-limit"
+            type="number"
+            min={MIN_GITHUB_QUEUE_LIMIT}
+            max={MAX_GITHUB_QUEUE_LIMIT}
+            step={1}
+            className="input"
+            style={{ maxWidth: '140px' }}
+            value={queueLimitInput}
+            onChange={(e) => {
+              setQueueLimitInput(e.target.value);
+              setSaved(false);
+              setValidationError(null);
+            }}
+          />
+          <p className="field-hint">
+            Max open issues and PRs fetched per sync (10–200, default 50).
+          </p>
+        </div>
       </section>
 
       {validationError && (

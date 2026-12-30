@@ -6,9 +6,12 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   createTaskWorktree,
+  createTaskWorktreeAsync,
   getWorktreeGitStatus,
+  getWorktreeGitStatusAsync,
   isGitRepo,
   removeTaskWorktree,
+  removeTaskWorktreeAsync,
   slugifyTaskTitle,
 } from '../server/worktree.ts'
 
@@ -199,7 +202,7 @@ describe('server/worktree.ts', () => {
       execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
       fs.writeFileSync(path.join(repoDir, 'README.md'), '# hello\n')
       execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
 
       const first = createTaskWorktree(repoDir, 'task-reopen-1234', 'Reopen Me', wtRoot)
       assert.ok(first.worktreePath && first.branchName)
@@ -242,6 +245,306 @@ describe('server/worktree.ts', () => {
       assert.equal(prunedReopen.branchName, first.branchName)
       assert.ok(fs.existsSync(prunedReopen.worktreePath))
       await removeTaskWorktreeAsync(repoDir, prunedReopen.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('creates a fallback owlery branch with targetBranch when existingBranchName is checked out in main repo', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-inuse-'))
+    const repoDir = path.join(tmpDir, 'repo')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(repoDir, { recursive: true })
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(repoDir, 'README.md'), '# v1\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+
+      // Branch is currently checked out in main repo
+      execFileSync('git', ['checkout', '-b', 'feature/in-use'], { cwd: repoDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(repoDir, 'feature.txt'), 'from feature\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'feature commit'], { cwd: repoDir, stdio: 'ignore' })
+      const featureHead = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      const syncRes = createTaskWorktree(repoDir, 'inuse111-aaaa', 'Fix In Use', wtRoot, 'feature/in-use')
+      assert.equal(syncRes.branchName, 'owlery/fix-in-use-inuse1')
+      assert.equal(syncRes.targetBranch, 'feature/in-use')
+      assert.ok(syncRes.worktreePath && fs.existsSync(syncRes.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', syncRes.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        syncRes.branchName,
+      )
+      assert.equal(
+        execFileSync('git', ['-C', syncRes.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        featureHead,
+      )
+
+      // Async path also detects branch checked out in another live worktree
+      const asyncRes = await createTaskWorktreeAsync(repoDir, 'inuse222-bbbb', 'Fix Again', wtRoot, 'feature/in-use')
+      assert.equal(asyncRes.branchName, 'owlery/fix-again-inuse2')
+      assert.equal(asyncRes.targetBranch, 'feature/in-use')
+      assert.ok(asyncRes.worktreePath && fs.existsSync(asyncRes.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', asyncRes.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        featureHead,
+      )
+
+      removeTaskWorktree(repoDir, syncRes.worktreePath)
+      await removeTaskWorktreeAsync(repoDir, asyncRes.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('tracks remote origin branch and prefers origin/HEAD over diverged dirty local HEAD', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-remote-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      // Seed origin with main + remote feature branch
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# origin main\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'main init'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      const originMainSha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Clone into local repo before remote feature branch is pushed
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['remote', 'set-head', 'origin', 'main'], { cwd: localDir, stdio: 'ignore' })
+
+      // Push a new feature branch to origin from seed
+      execFileSync('git', ['checkout', '-b', 'feat/remote-only'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'remote.txt'), 'remote work\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'remote feature'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'feat/remote-only'], { cwd: seedDir, stdio: 'ignore' })
+      const remoteFeatSha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Diverge local HEAD with an unpushed commit and dirty file
+      execFileSync('git', ['checkout', '-b', 'local-wip'], { cwd: localDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(localDir, 'wip.txt'), 'local wip\n')
+      execFileSync('git', ['add', 'wip.txt'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'local wip commit'], { cwd: localDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(localDir, 'README.md'), '# dirty local\n')
+
+      // New branch with no existingBranchName should base off origin/HEAD (main), not dirty local-wip
+      const newWt = await createTaskWorktreeAsync(localDir, 'base1111-2222', 'New From Origin Head', wtRoot)
+      assert.ok(newWt.worktreePath && newWt.branchName === 'owlery/new-from-origin-head-base11')
+      assert.equal(
+        execFileSync('git', ['-C', newWt.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        originMainSha,
+      )
+      assert.equal(fs.existsSync(path.join(newWt.worktreePath, 'wip.txt')), false)
+      await removeTaskWorktreeAsync(localDir, newWt.worktreePath)
+
+      // Existing remote-only branch should be fetched and tracked locally
+      const tracked = await createTaskWorktreeAsync(
+        localDir,
+        'track111-2222',
+        'Track Remote',
+        wtRoot,
+        'feat/remote-only',
+      )
+      assert.equal(tracked.branchName, 'feat/remote-only')
+      assert.equal(tracked.targetBranch, undefined)
+      assert.ok(tracked.worktreePath && fs.existsSync(tracked.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', tracked.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        remoteFeatSha,
+      )
+      assert.equal(
+        execFileSync('git', ['-C', tracked.worktreePath, 'rev-parse', '--abbrev-ref', '@{upstream}'], {
+          encoding: 'utf8',
+        }).trim(),
+        'origin/feat/remote-only',
+      )
+      await removeTaskWorktreeAsync(localDir, tracked.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('creates detached worktrees in readOnlyPr mode for origin branches and pull/<num>/head refs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-pr-'))
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const seedDir = path.join(tmpDir, 'seed')
+    const localDir = path.join(tmpDir, 'local')
+    const wtRoot = path.join(tmpDir, 'wt')
+
+    try {
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, seedDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# main\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+
+      execFileSync('git', ['clone', bareDir, localDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: localDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localDir, stdio: 'ignore' })
+
+      // Same-repo PR branch
+      execFileSync('git', ['checkout', '-b', 'pr/branch-42'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'pr42.txt'), 'pr 42\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'pr 42 commit'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'pr/branch-42'], { cwd: seedDir, stdio: 'ignore' })
+      const pr42Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Fork-style PR ref exposed only as refs/pull/99/head
+      execFileSync('git', ['checkout', '-b', 'fork/pr-99', 'main'], { cwd: seedDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(seedDir, 'pr99.txt'), 'fork pr 99\n')
+      execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'fork pr 99 commit'], { cwd: seedDir, stdio: 'ignore' })
+      execFileSync('git', ['push', 'origin', 'HEAD:refs/pull/99/head'], { cwd: seedDir, stdio: 'ignore' })
+      const pr99Sha = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+      // Read-only PR with branch on origin -> detached worktree at origin branch
+      const roBranch = createTaskWorktree(
+        localDir,
+        'robranch-1111',
+        'Review PR 42',
+        wtRoot,
+        'pr/branch-42',
+        { readOnlyPr: true },
+      )
+      assert.equal(roBranch.branchName, 'pr/branch-42')
+      assert.ok(roBranch.worktreePath && fs.existsSync(roBranch.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', roBranch.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        '',
+      )
+      assert.equal(
+        execFileSync('git', ['-C', roBranch.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        pr42Sha,
+      )
+      removeTaskWorktree(localDir, roBranch.worktreePath)
+
+      // Read-only fork PR via pull/99/head -> detached worktree at FETCH_HEAD
+      const roFork = await createTaskWorktreeAsync(
+        localDir,
+        'rofork99-2222',
+        'Review Fork PR 99',
+        wtRoot,
+        'fork/pr-99',
+        { readOnlyPr: true, prUrl: 'https://github.com/org/repo/pull/99' },
+      )
+      assert.equal(roFork.branchName, 'fork/pr-99')
+      assert.ok(roFork.worktreePath && fs.existsSync(roFork.worktreePath))
+      assert.equal(
+        execFileSync('git', ['-C', roFork.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        '',
+      )
+      assert.equal(
+        execFileSync('git', ['-C', roFork.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        pr99Sha,
+      )
+      await removeTaskWorktreeAsync(localDir, roFork.worktreePath)
+
+      // Read-only PR with fetchRemote: false and pre-populated refs/remotes/origin/*
+      const offlineRo = createTaskWorktree(
+        localDir,
+        'roofflin-3333',
+        'Offline PR Review',
+        wtRoot,
+        'pr/branch-42',
+        { readOnlyPr: true, fetchRemote: false },
+      )
+      assert.equal(offlineRo.branchName, 'pr/branch-42')
+      assert.equal(
+        execFileSync('git', ['-C', offlineRo.worktreePath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        '',
+      )
+      assert.equal(
+        execFileSync('git', ['-C', offlineRo.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        pr42Sha,
+      )
+      removeTaskWorktree(localDir, offlineRo.worktreePath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports unpushedCommits and hasUncommittedChanges for local-only, upstream, and origin repos', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wt-unpushed-'))
+    const localOnlyDir = path.join(tmpDir, 'local-only')
+    const bareDir = path.join(tmpDir, 'origin.git')
+    const cloneDir = path.join(tmpDir, 'clone')
+
+    try {
+      // 1. Local-only repo (no remote): unpushedCommits = 0
+      initGitRepo(localOnlyDir, true)
+      const localCleanSync = getWorktreeGitStatus(localOnlyDir)
+      const localCleanAsync = await getWorktreeGitStatusAsync(localOnlyDir)
+      assert.equal(localCleanSync.unpushedCommits, 0)
+      assert.equal(localCleanSync.hasUncommittedChanges, false)
+      assert.equal(localCleanAsync.unpushedCommits, 0)
+      assert.equal(localCleanAsync.hasUncommittedChanges, false)
+
+      fs.writeFileSync(path.join(localOnlyDir, 'dirty.txt'), 'dirty\n')
+      assert.equal(getWorktreeGitStatus(localOnlyDir).hasUncommittedChanges, true)
+      assert.equal((await getWorktreeGitStatusAsync(localOnlyDir)).hasUncommittedChanges, true)
+
+      // 2. Repo with origin remote + upstream tracking branch
+      fs.mkdirSync(bareDir, { recursive: true })
+      execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' })
+      execFileSync('git', ['clone', bareDir, cloneDir], { stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: cloneDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(cloneDir, 'README.md'), '# init\n')
+      execFileSync('git', ['add', '.'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: cloneDir, stdio: 'ignore' })
+
+      assert.equal(getWorktreeGitStatus(cloneDir).unpushedCommits, 0)
+      assert.equal((await getWorktreeGitStatusAsync(cloneDir)).unpushedCommits, 0)
+
+      // Add 2 unpushed commits on branch with upstream
+      fs.writeFileSync(path.join(cloneDir, 'a.txt'), 'a\n')
+      execFileSync('git', ['add', 'a.txt'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'commit a'], { cwd: cloneDir, stdio: 'ignore' })
+      fs.writeFileSync(path.join(cloneDir, 'b.txt'), 'b\n')
+      execFileSync('git', ['add', 'b.txt'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'commit b'], { cwd: cloneDir, stdio: 'ignore' })
+
+      assert.equal(getWorktreeGitStatus(cloneDir).unpushedCommits, 2)
+      assert.equal((await getWorktreeGitStatusAsync(cloneDir)).unpushedCommits, 2)
+
+      // 3. New branch with origin remote and NO upstream tracking branch
+      execFileSync('git', ['checkout', '--no-track', '-b', 'no-upstream', 'origin/main'], { cwd: cloneDir, stdio: 'ignore' })
+      assert.throws(() =>
+        execFileSync('git', ['-C', cloneDir, 'rev-parse', '--verify', '--quiet', '@{upstream}'], {
+          stdio: 'ignore',
+        }),
+      )
+      assert.equal(getWorktreeGitStatus(cloneDir).unpushedCommits, 0)
+      assert.equal((await getWorktreeGitStatusAsync(cloneDir)).unpushedCommits, 0)
+
+      fs.writeFileSync(path.join(cloneDir, 'c.txt'), 'c\n')
+      execFileSync('git', ['add', 'c.txt'], { cwd: cloneDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'commit c'], { cwd: cloneDir, stdio: 'ignore' })
+      assert.equal(getWorktreeGitStatus(cloneDir).unpushedCommits, 1)
+      assert.equal((await getWorktreeGitStatusAsync(cloneDir)).unpushedCommits, 1)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

@@ -1223,4 +1223,150 @@ describe('server/db.ts', () => {
       assert.ok(db.getRun(rProj.id))
     })
   })
+
+  it('persists and validates projects.github_queue_limit (10..200 or null)', () => {
+    withTempDb((db) => {
+      const pDefault = db.createProject({ name: 'DefaultLimit', path: '/tmp/default-limit' })
+      assert.equal(pDefault.github_queue_limit, null)
+      assert.equal(db.getProject(pDefault.id).github_queue_limit, null)
+
+      const pCustom = db.createProject({
+        name: 'CustomLimit',
+        path: '/tmp/custom-limit',
+        github_queue_limit: 120,
+      })
+      assert.equal(pCustom.github_queue_limit, 120)
+      assert.equal(db.getProject(pCustom.id).github_queue_limit, 120)
+
+      const updated = db.updateProject(pCustom.id, { github_queue_limit: 200 })
+      assert.equal(updated.github_queue_limit, 200)
+
+      const reset = db.updateProject(pCustom.id, { github_queue_limit: null })
+      assert.equal(reset.github_queue_limit, null)
+
+      for (const bad of [9, 201, 0, -10, 50.5, Number.NaN]) {
+        assert.throws(
+          () => db.createProject({ name: 'Bad', path: '/tmp/bad', github_queue_limit: bad }),
+          (err) => err.statusCode === 400,
+        )
+        assert.throws(
+          () => db.updateProject(pDefault.id, { github_queue_limit: bad }),
+          (err) => err.statusCode === 400,
+        )
+      }
+    })
+  })
+
+  it('returns getLastOrchestratorRunStartedAt for latest completed orchestrator run when sessionId is set', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'OrchCutoff', path: '/tmp/orch-cutoff' })
+      const a = db.createAgent({ project_id: p.id, name: 'builder', role_prompt: 'Build' })
+      const t = db.createTask({ project_id: p.id, title: 'Cutoff task' })
+
+      assert.equal(db.getLastOrchestratorRunStartedAt(t.id, null), null)
+      assert.equal(db.getLastOrchestratorRunStartedAt(t.id, '   '), null)
+      assert.equal(db.getLastOrchestratorRunStartedAt(t.id, 'sess-1'), null)
+
+      db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        actor_name: 'orchestrator',
+        status: 'completed',
+        prompt: 'turn 1',
+        started_at: '2026-01-01T00:00:01.000Z',
+        finished_at: '2026-01-01T00:00:05.000Z',
+      })
+      db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        actor_name: 'orchestrator',
+        status: 'completed',
+        prompt: 'turn 2',
+        started_at: '2026-01-01T00:01:01.000Z',
+        finished_at: '2026-01-01T00:01:05.000Z',
+      })
+      // Newer failed/running orchestrator and worker runs must be ignored
+      db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: null,
+        actor_type: 'orchestrator',
+        actor_name: 'orchestrator',
+        status: 'failed',
+        prompt: 'turn 3',
+        started_at: '2026-01-01T00:02:01.000Z',
+      })
+      db.createRun({
+        project_id: p.id,
+        task_id: t.id,
+        agent_id: a.id,
+        actor_type: 'agent',
+        actor_name: 'builder',
+        status: 'completed',
+        prompt: 'worker',
+        started_at: '2026-01-01T00:03:01.000Z',
+      })
+
+      assert.equal(db.getLastOrchestratorRunStartedAt(t.id, null), null)
+      assert.equal(db.getLastOrchestratorRunStartedAt(t.id, 'sess-1'), '2026-01-01T00:01:01.000Z')
+    })
+  })
+
+  it('resolvePendingWorkflowApprovals only resolves pending workflow approvals on the target task', () => {
+    withTempDb((db) => {
+      const p = db.createProject({ name: 'ResolveWfAp', path: '/tmp/resolve-wf-ap' })
+      const t1 = db.createTask({ project_id: p.id, title: 'Task 1' })
+      const t2 = db.createTask({ project_id: p.id, title: 'Task 2' })
+
+      const wfPending = db.createApproval({
+        project_id: p.id,
+        task_id: t1.id,
+        agent_name: 'reviewer',
+        title: 'Step 1 approval',
+        brief: 'Needs ok',
+        workflow_step_index: 0,
+      })
+      const nonWfPending = db.createApproval({
+        project_id: p.id,
+        task_id: t1.id,
+        agent_name: 'orchestrator',
+        title: 'Question',
+        brief: 'Should we?',
+      })
+      const alreadyDecided = db.createApproval({
+        project_id: p.id,
+        task_id: t1.id,
+        agent_name: 'reviewer',
+        title: 'Old step approval',
+        brief: 'Done',
+        workflow_step_index: 1,
+      })
+      db.decideApproval(alreadyDecided.id, { status: 'approved', decision_note: 'prior' })
+      const otherTaskWf = db.createApproval({
+        project_id: p.id,
+        task_id: t2.id,
+        agent_name: 'reviewer',
+        title: 'Other task step approval',
+        brief: 'Keep pending',
+        workflow_step_index: 0,
+      })
+
+      const resolved = db.resolvePendingWorkflowApprovals(t1.id, 'rejected', 'Step skipped')
+      assert.equal(resolved.length, 1)
+      assert.equal(resolved[0].id, wfPending.id)
+      assert.equal(resolved[0].status, 'rejected')
+      assert.equal(resolved[0].decision_note, 'Step skipped')
+      assert.ok(resolved[0].decided_at)
+
+      assert.equal(db.getApproval(wfPending.id).status, 'rejected')
+      assert.equal(db.getApproval(nonWfPending.id).status, 'pending')
+      assert.equal(db.getApproval(alreadyDecided.id).status, 'approved')
+      assert.equal(db.getApproval(alreadyDecided.id).decision_note, 'prior')
+      assert.equal(db.getApproval(otherTaskWf.id).status, 'pending')
+    })
+  })
 })

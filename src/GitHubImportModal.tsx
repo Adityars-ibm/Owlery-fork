@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CircleDot,
@@ -15,6 +15,7 @@ import {
 import {
   attachTaskWorkflow,
   createTask,
+  getLinkedPrForIssue,
   listGitHubIssues,
   listGitHubPrs,
   type Agent,
@@ -73,10 +74,24 @@ function defaultWorkflowForIssue(issue: GitHubIssue, workflows: Workflow[]): str
   return '';
 }
 
-function defaultWorkflowForPr(workflows: Workflow[]): string {
-  const prWf = workflows.find((w) => /pr\s*review/i.test(w.name));
-  return prWf?.id ?? '';
+export function defaultWorkflowForPr(workflows: Workflow[], isOwnPr = false): string {
+  if (isOwnPr) {
+    const addressComments = workflows.find((w) => /address\s*pr\s*comments/i.test(w.name));
+    if (addressComments) return addressComments.id;
+    const reviewAndFix = workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
+    if (reviewAndFix) return reviewAndFix.id;
+  }
+  const exact = workflows.find((w) => /^pr\s*review$/i.test(w.name.trim()));
+  if (exact) return exact.id;
+  const readOnlyReview = workflows.find(
+    (w) => /pr\s*review/i.test(w.name) && !/address|comment|fix/i.test(w.name)
+  );
+  if (readOnlyReview) return readOnlyReview.id;
+  const fallback = workflows.find((w) => /pr\s*review/i.test(w.name));
+  return fallback?.id ?? '';
 }
+
+const ADDRESS_PR_WORKFLOW_RE = /address\s*pr\s*comments|pr\s*review\s*(&|and)\s*fix/i;
 
 function reviewDecisionLabel(decision: string | null): { text: string; cls: string } | null {
   if (!decision) return null;
@@ -115,9 +130,19 @@ export function GitHubImportModal({
 
   const [selectedIssue, setSelectedIssue] = useState<GitHubIssue | null>(null);
   const [selectedPr, setSelectedPr] = useState<GitHubPullRequest | null>(null);
+  const [linkedPrEntry, setLinkedPrEntry] = useState<{
+    issueNumber: number;
+    pr: GitHubPullRequest;
+  } | null>(null);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>('');
   const [autoStartWorkflow, setAutoStartWorkflow] = useState(false);
   const [importing, setImporting] = useState(false);
+  const linkedPrReqIdRef = useRef(0);
+
+  const linkedPr =
+    selectedIssue && linkedPrEntry?.issueNumber === selectedIssue.number
+      ? linkedPrEntry.pr
+      : null;
 
   const loadIssues = useCallback(async () => {
     setLoading(true);
@@ -200,15 +225,31 @@ export function GitHubImportModal({
   const handleSelectIssue = (issue: GitHubIssue) => {
     setSelectedPr(null);
     setSelectedIssue(issue);
+    setLinkedPrEntry(null);
     const wfId = defaultWorkflowForIssue(issue, workflows);
     setSelectedWorkflowId(wfId);
     setAutoStartWorkflow(Boolean(wfId));
+
+    const reqId = ++linkedPrReqIdRef.current;
+    void getLinkedPrForIssue(projectId, issue.number)
+      .then((res) => {
+        if (linkedPrReqIdRef.current !== reqId) return;
+        const pr =
+          res?.pr && (!res.pr.state || res.pr.state.toUpperCase() === 'OPEN') ? res.pr : null;
+        setLinkedPrEntry(pr ? { issueNumber: issue.number, pr } : null);
+      })
+      .catch(() => {
+        if (linkedPrReqIdRef.current !== reqId) return;
+        setLinkedPrEntry(null);
+      });
   };
 
   const handleSelectPr = (pr: GitHubPullRequest) => {
+    linkedPrReqIdRef.current += 1;
+    setLinkedPrEntry(null);
     setSelectedIssue(null);
     setSelectedPr(pr);
-    const wfId = defaultWorkflowForPr(workflows);
+    const wfId = defaultWorkflowForPr(workflows, prFilter === 'mine');
     setSelectedWorkflowId(wfId);
     setAutoStartWorkflow(Boolean(wfId));
   };
@@ -235,6 +276,7 @@ export function GitHubImportModal({
           description,
           scope: scopeLines.join('\n'),
           source_url: selectedIssue.url,
+          ...(linkedPr ? { pr_url: linkedPr.url, branch_name: linkedPr.headRefName } : {}),
           createWorktree: false,
         });
         kickoffPrompt = `Work on GitHub Issue #${selectedIssue.number}: ${selectedIssue.title}\n${selectedIssue.url}`;
@@ -256,7 +298,13 @@ export function GitHubImportModal({
           branch_name: pr.headRefName,
           createWorktree: false,
         });
-        kickoffPrompt = `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
+        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
+        const shouldAddress =
+          prFilter === 'mine' ||
+          Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
+        kickoffPrompt = shouldAddress
+          ? `Address review comments and CI status on GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`
+          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
       }
 
       let attachedWf: TaskWorkflow | null = null;
@@ -333,6 +381,8 @@ export function GitHubImportModal({
                 aria-selected={tab === 'issues'}
                 className={`filter-pill filter-pill-raw${tab === 'issues' ? ' active' : ''}`}
                 onClick={() => {
+                  linkedPrReqIdRef.current += 1;
+                  setLinkedPrEntry(null);
                   setTab('issues');
                   setSelectedIssue(null);
                   setSelectedPr(null);
@@ -347,6 +397,8 @@ export function GitHubImportModal({
                 aria-selected={tab === 'prs'}
                 className={`filter-pill filter-pill-raw${tab === 'prs' ? ' active' : ''}`}
                 onClick={() => {
+                  linkedPrReqIdRef.current += 1;
+                  setLinkedPrEntry(null);
                   setTab('prs');
                   setSelectedIssue(null);
                   setSelectedPr(null);
@@ -541,11 +593,19 @@ export function GitHubImportModal({
           {activeSelection && (
             <div className="gh-import-config">
               <div className="gh-import-config-head">
-                <strong>
-                  {selectedIssue
-                    ? `Import Issue #${selectedIssue.number}`
-                    : `Import PR #${selectedPr!.number}`}
-                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>
+                    {selectedIssue
+                      ? `Import Issue #${selectedIssue.number}`
+                      : `Import PR #${selectedPr!.number}`}
+                  </strong>
+                  {selectedIssue && linkedPr && (
+                    <span className="gh-branch-pill" title={linkedPr.title}>
+                      <GitPullRequest size={11} />
+                      Linked PR #{linkedPr.number} · {linkedPr.headRefName}
+                    </span>
+                  )}
+                </div>
                 <a
                   href={activeSelection.url}
                   target="_blank"

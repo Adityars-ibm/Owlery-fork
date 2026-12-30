@@ -5,6 +5,7 @@ import {
   Clock,
   ListTodo,
   Loader2,
+  SkipForward,
   Tag,
   XCircle,
 } from 'lucide-react';
@@ -116,7 +117,10 @@ export function InboxView({
   const [ceilingById, setCeilingById] = useState<Record<string, string>>({});
   const [unlimitedById, setUnlimitedById] = useState<Record<string, boolean>>({});
   const [decidingId, setDecidingId] = useState<string | null>(null);
-  const [decidingAction, setDecidingAction] = useState<'approved' | 'rejected' | null>(null);
+  const [decidingAction, setDecidingAction] = useState<
+    'approved' | 'rejected' | 'skip' | 'dismiss' | null
+  >(null);
+  const [batchApproving, setBatchApproving] = useState(false);
 
   const taskMap = useMemo(() => {
     const map = new Map<string, Task>();
@@ -136,13 +140,22 @@ export function InboxView({
     [approvals]
   );
 
+  const batchApprovable = useMemo(
+    () => pendingApprovals.filter((a) => a.kind !== 'guardrail_budget'),
+    [pendingApprovals]
+  );
+
   const resolvedApprovals = useMemo(
     () => approvals.filter((a) => a.status !== 'pending'),
     [approvals]
   );
 
-  const handleDecision = async (approval: Approval, decision: 'approved' | 'rejected') => {
-    if (decidingId) return;
+  const handleDecision = async (
+    approval: Approval,
+    decision: 'approved' | 'rejected',
+    action?: 'skip' | 'dismiss'
+  ) => {
+    if (decidingId || batchApproving) return;
     const isBudgetGuardrail = approval.kind === 'guardrail_budget' && decision === 'approved';
     const isUnlimited = Boolean(unlimitedById[approval.id]);
     const liveSpend = approval.task_id && approval.task_id === activeTaskId ? taskCostUsd : undefined;
@@ -161,11 +174,12 @@ export function InboxView({
     }
 
     setDecidingId(approval.id);
-    setDecidingAction(decision);
+    setDecidingAction(action ?? decision);
     try {
       const note = notesById[approval.id]?.trim();
       await decideApproval(approval.id, {
         decision,
+        ...(action ? { action } : {}),
         note: note || undefined,
         ...(isBudgetGuardrail
           ? isUnlimited
@@ -189,15 +203,39 @@ export function InboxView({
     }
   };
 
+  const handleApproveAll = async () => {
+    if (batchApproving || decidingId || batchApprovable.length < 2) return;
+    setBatchApproving(true);
+    try {
+      for (const approval of batchApprovable) {
+        setDecidingId(approval.id);
+        setDecidingAction('approved');
+        await decideApproval(approval.id, { decision: 'approved' });
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      setDecidingId(null);
+      setDecidingAction(null);
+      setBatchApproving(false);
+      onRefresh();
+    }
+  };
+
   const renderCard = (item: Approval) => {
     const isPending = item.status === 'pending';
-    const isBusy = decidingId === item.id;
     const linkedTask = item.task_id ? taskMap.get(item.task_id) : undefined;
     const requesterName = cleanHandle(item.agent_name);
     const targetName = item.next_agent ? cleanHandle(item.next_agent) : requesterName;
     const noteValue = notesById[item.id] ?? '';
     const hasNote = noteValue.trim().length > 0;
+    const isWorkflowApproval = item.workflow_step_index != null;
     const isBudgetGuardrail = item.kind === 'guardrail_budget';
+    const isGuardrail = isBudgetGuardrail || item.kind === 'guardrail_wakes';
+    const isStandardApproval = !isWorkflowApproval && !isGuardrail;
+    const isGitHubRequester = requesterName.toLowerCase() === 'github';
+    const isBusy = decidingId === item.id;
+    const isDisabled = isBusy || batchApproving;
     const isUnlimited = Boolean(unlimitedById[item.id]);
     const liveSpend = item.task_id && item.task_id === activeTaskId ? taskCostUsd : undefined;
     const budgetStats = isBudgetGuardrail
@@ -328,7 +366,7 @@ export function InboxView({
                 placeholder="Optional feedback, constraints, or changes requested..."
                 aria-label={`Feedback note for ${item.title}`}
                 value={noteValue}
-                disabled={isBusy}
+                disabled={isDisabled}
                 onChange={(e) =>
                   setNotesById((prev) => ({
                     ...prev,
@@ -338,28 +376,112 @@ export function InboxView({
               />
               <div className="approval-decision-footer">
                 <span className="approval-decision-hint">
-                  {hasNote
-                    ? `Note will wake @${requesterName} to revise if requesting changes.`
-                    : 'Add a note to request revisions, or reject silently.'}
+                  {isWorkflowApproval
+                    ? hasNote
+                      ? `Send Back to Revise re-runs this step with your feedback.`
+                      : 'Approve to continue, Skip Step to move on, Dismiss to pause, or add feedback to revise.'
+                    : isStandardApproval
+                      ? isGitHubRequester
+                        ? 'Dismiss closes this alert silently, or Approve & Continue.'
+                        : hasNote
+                          ? `Note will wake @${requesterName} to revise if requesting changes.`
+                          : 'Dismiss closes silently, or add a note to request changes.'
+                      : 'Reject to keep paused, or Approve & Continue.'}
                 </span>
                 <div className="approval-decision-actions">
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={isBusy}
-                    onClick={() => void handleDecision(item, 'rejected')}
-                  >
-                    {isBusy && decidingAction === 'rejected' ? (
-                      <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                    ) : (
-                      <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    )}
-                    {hasNote ? 'Request Changes' : 'Reject'}
-                  </button>
+                  {isWorkflowApproval ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        disabled={isDisabled}
+                        onClick={() => void handleDecision(item, 'rejected', 'dismiss')}
+                      >
+                        {isBusy && decidingAction === 'dismiss' ? (
+                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        Dismiss
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={isDisabled}
+                        onClick={() => void handleDecision(item, 'rejected', 'skip')}
+                      >
+                        {isBusy && decidingAction === 'skip' ? (
+                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <SkipForward size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        Skip Step
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={isDisabled || !hasNote}
+                        title="Enter revision feedback above to re-run this step"
+                        onClick={() => void handleDecision(item, 'rejected')}
+                      >
+                        {isBusy && decidingAction === 'rejected' ? (
+                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        Send Back to Revise
+                      </button>
+                    </>
+                  ) : isStandardApproval ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        disabled={isDisabled}
+                        onClick={() => void handleDecision(item, 'rejected', 'dismiss')}
+                      >
+                        {isBusy && decidingAction === 'dismiss' ? (
+                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                        ) : (
+                          <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        )}
+                        Dismiss
+                      </button>
+                      {hasNote && !isGitHubRequester && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={isDisabled}
+                          onClick={() => void handleDecision(item, 'rejected')}
+                        >
+                          {isBusy && decidingAction === 'rejected' ? (
+                            <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                          ) : (
+                            <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                          )}
+                          Request Changes
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={isDisabled}
+                      onClick={() => void handleDecision(item, 'rejected')}
+                    >
+                      {isBusy && decidingAction === 'rejected' ? (
+                        <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                      ) : (
+                        <XCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                      )}
+                      Reject
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={isBusy || (isBudgetGuardrail && !budgetValidation.valid)}
+                    disabled={isDisabled || (isBudgetGuardrail && !budgetValidation.valid)}
                     onClick={() => void handleDecision(item, 'approved')}
                   >
                     {isBusy && decidingAction === 'approved' ? (
@@ -403,6 +525,21 @@ export function InboxView({
               {pendingApprovals.length}
             </span>
           </h2>
+          {batchApprovable.length >= 2 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={batchApproving || Boolean(decidingId)}
+              onClick={() => void handleApproveAll()}
+            >
+              {batchApproving ? (
+                <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
+              ) : (
+                <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              )}
+              Approve All ({batchApprovable.length})
+            </button>
+          )}
         </div>
         {pendingApprovals.length === 0 ? (
           <div className="card approval-empty">

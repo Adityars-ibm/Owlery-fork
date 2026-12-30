@@ -1,0 +1,1226 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  CircleDot,
+  Clock,
+  ExternalLink,
+  GitBranch,
+  GitMerge,
+  GitPullRequest,
+  Inbox,
+  Loader2,
+  MessageSquare,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Workflow as WorkflowIcon,
+  XCircle,
+} from 'lucide-react';
+import {
+  attachTaskWorkflow,
+  createTask,
+  getLinkedPrForIssue,
+  type Agent,
+  type Approval,
+  type GitHubIssue,
+  type GitHubPullRequest,
+  type GitHubQueueSnapshot,
+  type PrCommentSummary,
+  type PrStatusSnapshot,
+  type Project,
+  type Run,
+  type Task,
+  type TaskWorkflow,
+  type Workflow,
+} from './api';
+import { ICON_SIZE, ICON_STROKE } from './icons';
+import './project-board.css';
+
+interface ProjectBoardProps {
+  project: Project;
+  tasks: Task[];
+  agents: Agent[];
+  workflows: Workflow[];
+  approvals: Approval[];
+  runs: Run[];
+  runActivityByRunId: Record<string, string>;
+  prStatusByTaskId: Record<string, PrStatusSnapshot | null>;
+  queue: GitHubQueueSnapshot | null;
+  queueLoading: boolean;
+  onRefreshQueue: () => void;
+  onOpenTask: (taskId: string) => void;
+  onTaskCreated: (task: Task, wf?: TaskWorkflow | null) => void;
+  onReopenTask: (task: Task) => Promise<void>;
+  onDismissPrComments: (taskId: string) => Promise<void>;
+  onAddressPrComments: (task: Task, prStatus: PrStatusSnapshot) => Promise<void>;
+  onOpenNewTaskModal: () => void;
+  onError: (err: unknown) => void;
+}
+
+type QueueFilter = 'all' | 'issues' | 'prs';
+
+type QueueEntry =
+  | {
+      kind: 'issue';
+      key: string;
+      issue: GitHubIssue;
+      doneTask: Task | null;
+      updatedTs: number;
+    }
+  | {
+      kind: 'pr';
+      key: string;
+      pr: GitHubPullRequest;
+      doneTask: Task | null;
+      updatedTs: number;
+    };
+
+function normalizeUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/\/+$/, '').toLowerCase();
+}
+
+function isSafeHttpUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function formatSyncedAgo(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return 'Not synced';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return 'Not synced';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'Synced just now';
+  if (diffSec < 3600) return `Synced ${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `Synced ${Math.floor(diffSec / 3600)}h ago`;
+  return `Synced ${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function formatRelativeTime(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const days = Math.floor(diffSec / 86400);
+  if (days < 30) return `${days}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function summarizeBody(body: string, maxLen = 280): string {
+  const cleaned = body.replace(/\r\n/g, '\n').trim();
+  if (!cleaned) return '';
+  const firstPara = cleaned.split(/\n{2,}/)[0]?.replace(/\s+/g, ' ').trim() ?? '';
+  if (firstPara.length <= maxLen) return firstPara;
+  return `${firstPara.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function truncateInline(text: string, maxLen = 120): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function defaultWorkflowForIssue(issue: GitHubIssue, workflows: Workflow[]): string {
+  const isBug = issue.labels.some((l) => /bug|fix|defect|regression/i.test(l));
+  if (isBug) {
+    const bugWf = workflows.find((w) => /bug\s*fix/i.test(w.name));
+    if (bugWf) return bugWf.id;
+  }
+  const featWf = workflows.find((w) => /feature/i.test(w.name));
+  if (featWf) return featWf.id;
+  return '';
+}
+
+function defaultWorkflowForPr(workflows: Workflow[], isOwnPr = false): string {
+  if (isOwnPr) {
+    const addressComments = workflows.find((w) => /address\s*pr\s*comments/i.test(w.name));
+    if (addressComments) return addressComments.id;
+    const reviewAndFix = workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
+    if (reviewAndFix) return reviewAndFix.id;
+  }
+  const exact = workflows.find((w) => /^pr\s*review$/i.test(w.name.trim()));
+  if (exact) return exact.id;
+  const readOnlyReview = workflows.find(
+    (w) => /pr\s*review/i.test(w.name) && !/address|comment|fix/i.test(w.name)
+  );
+  if (readOnlyReview) return readOnlyReview.id;
+  const fallback = workflows.find((w) => /pr\s*review/i.test(w.name));
+  return fallback?.id ?? '';
+}
+
+const ADDRESS_PR_WORKFLOW_RE = /address\s*pr\s*comments|pr\s*review\s*(&|and)\s*fix/i;
+
+function formatCost(cost: number): string {
+  if (!Number.isFinite(cost) || cost <= 0) return '$0.00';
+  if (cost < 0.01) return '<$0.01';
+  return `$${cost.toFixed(2)}`;
+}
+
+function prNumberFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/\/pull\/(\d+)(?:[/?#]|$)/i);
+  return match ? `#${match[1]}` : null;
+}
+
+function latestCommentFromStatus(status: PrStatusSnapshot | null): PrCommentSummary | null {
+  if (!status) return null;
+  if (status.latestUnaddressedComment) return status.latestUnaddressedComment;
+  if (status.unaddressedComments && status.unaddressedComments.length > 0) {
+    return status.unaddressedComments[status.unaddressedComments.length - 1];
+  }
+  return null;
+}
+
+function workflowStepSummary(wf: TaskWorkflow | null | undefined): string | null {
+  if (!wf) return null;
+  const total = wf.steps.length;
+  if (total === 0) return wf.name;
+  const idx = Math.min(Math.max(wf.current_step_index, 0), total - 1);
+  const step = wf.steps[idx];
+  const stepNum = Math.min(wf.current_step_index + 1, total);
+  if (wf.status === 'completed') return `${wf.name} · Done`;
+  if (step) {
+    return `${wf.name} · ${stepNum}/${total} @${step.agent}`;
+  }
+  return `${wf.name} · ${stepNum}/${total}`;
+}
+
+export function ProjectBoard({
+  project,
+  tasks,
+  agents,
+  workflows,
+  approvals,
+  runs,
+  runActivityByRunId,
+  prStatusByTaskId,
+  queue,
+  queueLoading,
+  onRefreshQueue,
+  onOpenTask,
+  onTaskCreated,
+  onReopenTask,
+  onDismissPrComments,
+  onAddressPrComments,
+  onOpenNewTaskModal,
+  onError,
+}: ProjectBoardProps) {
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
+  const [expandedQueueKey, setExpandedQueueKey] = useState<string | null>(null);
+  const [linkedPrEntry, setLinkedPrEntry] = useState<{
+    queueKey: string;
+    pr: GitHubPullRequest;
+  } | null>(null);
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>('');
+  const [autoStartWorkflow, setAutoStartWorkflow] = useState<boolean>(true);
+  const [startingKey, setStartingKey] = useState<string | null>(null);
+  const [reopeningTaskId, setReopeningTaskId] = useState<string | null>(null);
+  const [busyCommentTaskId, setBusyCommentTaskId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const linkedPrReqIdRef = useRef(0);
+
+  // Tick every 30s so "Synced Xm ago" stays fresh
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Reset inline picker when switching projects
+  useEffect(() => {
+    linkedPrReqIdRef.current += 1;
+    setLinkedPrEntry(null);
+    setExpandedQueueKey(null);
+    setQueueFilter('all');
+  }, [project.id]);
+
+  const agentNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of agents) {
+      map.set(a.id, a.name);
+    }
+    return map;
+  }, [agents]);
+
+  const projectTasks = useMemo(
+    () => tasks.filter((t) => t.project_id === project.id),
+    [tasks, project.id]
+  );
+
+  // Per-task aggregations
+  const pendingApprovalsByTaskId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const a of approvals) {
+      if (a.project_id === project.id && a.task_id && a.status === 'pending') {
+        map.set(a.task_id, (map.get(a.task_id) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [approvals, project.id]);
+
+  const costByTaskId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of runs) {
+      if (r.project_id === project.id && r.task_id && Number.isFinite(r.cost_usd)) {
+        map.set(r.task_id, (map.get(r.task_id) ?? 0) + r.cost_usd);
+      }
+    }
+    return map;
+  }, [runs, project.id]);
+
+  const activeRunByTaskId = useMemo(() => {
+    const map = new Map<string, Run>();
+    for (const r of runs) {
+      if (
+        r.project_id === project.id &&
+        r.task_id &&
+        (r.status === 'running' || r.status === 'queued')
+      ) {
+        const existing = map.get(r.task_id);
+        if (!existing || (existing.status === 'queued' && r.status === 'running')) {
+          map.set(r.task_id, r);
+        }
+      }
+    }
+    return map;
+  }, [runs, project.id]);
+
+  // Deduplication maps for GitHub Queue
+  const { openTaskUrls, doneTaskByUrl } = useMemo(() => {
+    const openUrls = new Set<string>();
+    const doneMap = new Map<string, Task>();
+    for (const t of projectTasks) {
+      const urls = [normalizeUrl(t.source_url), normalizeUrl(t.pr_url)].filter(
+        (u): u is string => Boolean(u)
+      );
+      if (t.status === 'open') {
+        for (const u of urls) openUrls.add(u);
+      } else if (t.status === 'done') {
+        for (const u of urls) {
+          if (!doneMap.has(u)) doneMap.set(u, t);
+        }
+      }
+    }
+    return { openTaskUrls: openUrls, doneTaskByUrl: doneMap };
+  }, [projectTasks]);
+
+  const allQueueEntries = useMemo<QueueEntry[]>(() => {
+    if (!queue || !queue.available) return [];
+    const entries: QueueEntry[] = [];
+
+    for (const issue of queue.issues ?? []) {
+      const norm = normalizeUrl(issue.url);
+      if (norm && openTaskUrls.has(norm)) continue;
+      const doneTask = norm ? doneTaskByUrl.get(norm) ?? null : null;
+      entries.push({
+        kind: 'issue',
+        key: `issue-${issue.number}`,
+        issue,
+        doneTask,
+        updatedTs: Date.parse(issue.updatedAt) || 0,
+      });
+    }
+
+    for (const pr of queue.prs ?? []) {
+      const norm = normalizeUrl(pr.url);
+      if (norm && openTaskUrls.has(norm)) continue;
+      const doneTask = norm ? doneTaskByUrl.get(norm) ?? null : null;
+      entries.push({
+        kind: 'pr',
+        key: `pr-${pr.number}`,
+        pr,
+        doneTask,
+        updatedTs: Date.parse(pr.updatedAt) || 0,
+      });
+    }
+
+    entries.sort((a, b) => b.updatedTs - a.updatedTs);
+    return entries;
+  }, [queue, openTaskUrls, doneTaskByUrl]);
+
+  const queueIssueCount = useMemo(
+    () => allQueueEntries.filter((e) => e.kind === 'issue').length,
+    [allQueueEntries]
+  );
+
+  const queuePrCount = useMemo(
+    () => allQueueEntries.filter((e) => e.kind === 'pr').length,
+    [allQueueEntries]
+  );
+
+  const visibleQueueEntries = useMemo(() => {
+    if (queueFilter === 'issues') return allQueueEntries.filter((e) => e.kind === 'issue');
+    if (queueFilter === 'prs') return allQueueEntries.filter((e) => e.kind === 'pr');
+    return allQueueEntries;
+  }, [allQueueEntries, queueFilter]);
+
+  // Partition tasks into Needs You, In Progress, Done
+  const { needsYouTasks, inProgressTasks, doneTasks } = useMemo(() => {
+    const needsYou: Task[] = [];
+    const inProgress: Task[] = [];
+    const done: Task[] = [];
+
+    for (const task of projectTasks) {
+      if (task.status === 'done') {
+        done.push(task);
+        continue;
+      }
+      const pending = pendingApprovalsByTaskId.get(task.id) ?? 0;
+      const prStatus = prStatusByTaskId[task.id] ?? null;
+      const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
+      const ciFailing = prStatus?.ciSummary === 'failing';
+      const changesRequested = prStatus?.reviewDecision?.toUpperCase() === 'CHANGES_REQUESTED';
+
+      if (pending > 0 || unaddressedCount > 0 || ciFailing || changesRequested) {
+        needsYou.push(task);
+      } else {
+        inProgress.push(task);
+      }
+    }
+
+    // Needs You: highest urgency (approvals / unaddressed comments) first
+    needsYou.sort((a, b) => {
+      const aScore =
+        (pendingApprovalsByTaskId.get(a.id) ?? 0) * 10 +
+        (prStatusByTaskId[a.id]?.unaddressedCommentCount ?? 0) * 5;
+      const bScore =
+        (pendingApprovalsByTaskId.get(b.id) ?? 0) * 10 +
+        (prStatusByTaskId[b.id]?.unaddressedCommentCount ?? 0) * 5;
+      if (bScore !== aScore) return bScore - aScore;
+      return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    });
+
+    // In Progress: running tasks first, then idle open tasks by recency
+    inProgress.sort((a, b) => {
+      const aRun = activeRunByTaskId.has(a.id) ? 1 : 0;
+      const bRun = activeRunByTaskId.has(b.id) ? 1 : 0;
+      if (bRun !== aRun) return bRun - aRun;
+      return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    });
+
+    // Done: most recently closed/created first
+    done.sort((a, b) => {
+      const aTs = Date.parse(a.closed_at ?? a.created_at) || 0;
+      const bTs = Date.parse(b.closed_at ?? b.created_at) || 0;
+      return bTs - aTs;
+    });
+
+    return { needsYouTasks: needsYou, inProgressTasks: inProgress, doneTasks: done };
+  }, [projectTasks, pendingApprovalsByTaskId, prStatusByTaskId, activeRunByTaskId]);
+
+  const handleExpandQueueItem = (entry: QueueEntry) => {
+    if (expandedQueueKey === entry.key) {
+      linkedPrReqIdRef.current += 1;
+      setLinkedPrEntry(null);
+      setExpandedQueueKey(null);
+      return;
+    }
+    const wfId =
+      entry.kind === 'issue'
+        ? defaultWorkflowForIssue(entry.issue, workflows)
+        : defaultWorkflowForPr(workflows);
+    setSelectedWorkflowId(wfId);
+    setAutoStartWorkflow(Boolean(wfId));
+    setExpandedQueueKey(entry.key);
+    linkedPrReqIdRef.current += 1;
+    setLinkedPrEntry(null);
+
+    if (entry.kind === 'issue') {
+      const reqId = linkedPrReqIdRef.current;
+      void getLinkedPrForIssue(project.id, entry.issue.number)
+        .then((res) => {
+          if (linkedPrReqIdRef.current !== reqId) return;
+          const pr =
+            res?.pr && (!res.pr.state || res.pr.state.toUpperCase() === 'OPEN') ? res.pr : null;
+          setLinkedPrEntry(pr ? { queueKey: entry.key, pr } : null);
+        })
+        .catch(() => {
+          if (linkedPrReqIdRef.current !== reqId) return;
+          setLinkedPrEntry(null);
+        });
+    }
+  };
+
+  const handleCreateFromQueue = async (entry: QueueEntry) => {
+    if (startingKey) return;
+    setStartingKey(entry.key);
+    try {
+      let created: Task;
+      let kickoffPrompt: string;
+
+      if (entry.kind === 'issue') {
+        const issue = entry.issue;
+        const activeLinkedPr =
+          linkedPrEntry?.queueKey === entry.key ? linkedPrEntry.pr : null;
+        const title = `#${issue.number}: ${issue.title}`;
+        const description = summarizeBody(issue.body);
+        const scopeLines = [
+          `GitHub Issue: ${issue.url}`,
+          issue.labels.length > 0 ? `Labels: ${issue.labels.join(', ')}` : '',
+          issue.body.trim() ? `\n${issue.body.trim()}` : '',
+        ].filter(Boolean);
+        created = await createTask(project.id, {
+          title,
+          description,
+          scope: scopeLines.join('\n'),
+          source_url: issue.url,
+          ...(activeLinkedPr
+            ? { pr_url: activeLinkedPr.url, branch_name: activeLinkedPr.headRefName }
+            : {}),
+          createWorktree: false,
+        });
+        kickoffPrompt = `Work on GitHub Issue #${issue.number}: ${issue.title}\n${issue.url}`;
+      } else {
+        const pr = entry.pr;
+        const title = `PR #${pr.number}: ${pr.title}`;
+        const description = summarizeBody(pr.body);
+        const scopeLines = [
+          `GitHub PR: ${pr.url}`,
+          `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
+          pr.body.trim() ? `\n${pr.body.trim()}` : '',
+        ].filter(Boolean);
+        created = await createTask(project.id, {
+          title,
+          description,
+          scope: scopeLines.join('\n'),
+          source_url: pr.url,
+          pr_url: pr.url,
+          branch_name: pr.headRefName,
+          createWorktree: false,
+        });
+        const selectedWf = workflows.find((w) => w.id === selectedWorkflowId);
+        const shouldAddress = Boolean(selectedWf && ADDRESS_PR_WORKFLOW_RE.test(selectedWf.name));
+        kickoffPrompt = shouldAddress
+          ? `Address review comments and CI status on GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`
+          : `Review GitHub PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): ${pr.title}\n${pr.url}`;
+      }
+
+      let attachedWf: TaskWorkflow | null = null;
+      if (selectedWorkflowId) {
+        try {
+          attachedWf = await attachTaskWorkflow(created.id, {
+            workflow_id: selectedWorkflowId,
+            auto_start: autoStartWorkflow,
+            initial_prompt: autoStartWorkflow ? kickoffPrompt : undefined,
+          });
+        } catch (wfErr) {
+          onError(wfErr);
+        }
+      }
+
+      linkedPrReqIdRef.current += 1;
+      setLinkedPrEntry(null);
+      setExpandedQueueKey(null);
+      onTaskCreated(attachedWf ? { ...created, workflow: attachedWf } : created, attachedWf);
+    } catch (err) {
+      onError(err);
+    } finally {
+      setStartingKey(null);
+    }
+  };
+
+  const handleReopen = async (doneTask: Task) => {
+    if (reopeningTaskId) return;
+    setReopeningTaskId(doneTask.id);
+    try {
+      await onReopenTask(doneTask);
+    } finally {
+      setReopeningTaskId(null);
+    }
+  };
+
+  const handleDismissComments = async (taskId: string) => {
+    if (busyCommentTaskId) return;
+    setBusyCommentTaskId(taskId);
+    try {
+      await onDismissPrComments(taskId);
+    } finally {
+      setBusyCommentTaskId(null);
+    }
+  };
+
+  const handleAddressComments = async (task: Task, prStatus: PrStatusSnapshot) => {
+    if (busyCommentTaskId) return;
+    setBusyCommentTaskId(task.id);
+    try {
+      await onAddressPrComments(task, prStatus);
+    } finally {
+      setBusyCommentTaskId(null);
+    }
+  };
+
+  const renderPrBadge = (task: Task, prStatus: PrStatusSnapshot | null) => {
+    const num = prStatus?.number ? `#${prStatus.number}` : prNumberFromUrl(task.pr_url);
+    if (!num && !task.pr_url) return null;
+
+    const state = (prStatus?.state ?? '').toUpperCase();
+    let cls = 'info';
+    let label = num ? `PR ${num}` : 'PR';
+    if (state === 'MERGED') {
+      cls = 'success';
+      label = `${label} Merged`;
+    } else if (state === 'CLOSED') {
+      cls = '';
+      label = `${label} Closed`;
+    } else if (prStatus?.isDraft) {
+      cls = '';
+      label = `${label} Draft`;
+    }
+
+    return (
+      <span className={`pb-pill ${cls}`}>
+        {state === 'MERGED' ? <GitMerge size={11} /> : <GitPullRequest size={11} />}
+        {label}
+      </span>
+    );
+  };
+
+  const renderCiBadge = (prStatus: PrStatusSnapshot | null) => {
+    if (!prStatus || prStatus.ciSummary === 'none') return null;
+    if (prStatus.ciSummary === 'passing') {
+      return (
+        <span className="pb-pill success">
+          <CheckCircle2 size={11} />
+          CI Passing
+        </span>
+      );
+    }
+    if (prStatus.ciSummary === 'failing') {
+      const count = prStatus.failedChecks?.length ?? 0;
+      return (
+        <span className="pb-pill danger">
+          <XCircle size={11} />
+          {count > 0 ? `CI Failing (${count})` : 'CI Failing'}
+        </span>
+      );
+    }
+    if (prStatus.ciSummary === 'pending') {
+      return (
+        <span className="pb-pill warning">
+          <Clock size={11} />
+          CI Pending
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderCost = (task: Task) => {
+    const cost = costByTaskId.get(task.id) ?? 0;
+    const ceiling = task.max_cost_usd;
+    if (cost <= 0 && (ceiling === null || ceiling === undefined)) return null;
+    const overHalf = ceiling != null && ceiling > 0 && cost / ceiling >= 0.7;
+    return (
+      <span className={`pb-cost${overHalf ? ' over-half' : ''}`} title="Task spend">
+        {formatCost(cost)}
+        {ceiling != null && ceiling > 0 ? ` / ${formatCost(ceiling)}` : ''}
+      </span>
+    );
+  };
+
+  const openCount = needsYouTasks.length + inProgressTasks.length;
+
+  return (
+    <div className="pb-root">
+      <header className="pb-header">
+        <div className="pb-header-left">
+          <div className="pb-title-row">
+            <h1 className="pb-title">{project.name}</h1>
+            {queue?.repo && (
+              <span className="pb-repo-pill" title={`Connected GitHub repo: ${queue.repo}`}>
+                <GitBranch size={11} />
+                {queue.repo}
+              </span>
+            )}
+          </div>
+          <div className="pb-subtitle" title={project.path}>
+            {openCount} open task{openCount === 1 ? '' : 's'}
+            {needsYouTasks.length > 0 ? ` · ${needsYouTasks.length} needing attention` : ''}
+            {project.path ? ` · ${project.path}` : ''}
+          </div>
+        </div>
+
+        <div className="pb-header-actions">
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={onOpenNewTaskModal}
+          >
+            <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+            New Task
+          </button>
+        </div>
+      </header>
+
+      <div className="pb-board-scroll">
+        <div className="pb-columns">
+          {/* Column 1: GitHub Queue */}
+          <section className="pb-column pb-col-queue" aria-label="GitHub Queue">
+            <div className="pb-column-header">
+              <div className="pb-column-title-row">
+                <div className="pb-column-title-group">
+                  <Inbox size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <h2 className="pb-column-title">GitHub Queue</h2>
+                  <span className="pb-column-count">{allQueueEntries.length}</span>
+                </div>
+                <div className="pb-col-sync">
+                  <span className="pb-sync-time">
+                    {queueLoading && !queue
+                      ? 'Syncing…'
+                      : formatSyncedAgo(queue?.syncedAt, nowMs)}
+                  </span>
+                  <button
+                    type="button"
+                    className="pb-sync-btn"
+                    title="Refresh GitHub queue"
+                    aria-label="Refresh GitHub queue"
+                    disabled={queueLoading}
+                    onClick={onRefreshQueue}
+                  >
+                    <RefreshCw
+                      size={13}
+                      strokeWidth={ICON_STROKE}
+                      className={queueLoading ? 'spin' : ''}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="pb-filter-pills" role="group" aria-label="Filter GitHub queue">
+                <button
+                  type="button"
+                  className={`pb-filter-pill${queueFilter === 'all' ? ' active' : ''}`}
+                  onClick={() => setQueueFilter('all')}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className={`pb-filter-pill${queueFilter === 'issues' ? ' active' : ''}`}
+                  onClick={() => setQueueFilter('issues')}
+                >
+                  Issues ({queueIssueCount})
+                </button>
+                <button
+                  type="button"
+                  className={`pb-filter-pill${queueFilter === 'prs' ? ' active' : ''}`}
+                  onClick={() => setQueueFilter('prs')}
+                >
+                  PRs ({queuePrCount})
+                </button>
+              </div>
+            </div>
+
+            <div className="pb-column-body">
+              {queueLoading && !queue ? (
+                <div className="pb-column-empty">
+                  <Loader2 size={16} strokeWidth={ICON_STROKE} className="spin" />
+                  <span>Loading GitHub issues &amp; PRs…</span>
+                </div>
+              ) : queue && !queue.available ? (
+                <div className="pb-column-empty">
+                  <AlertCircle size={18} strokeWidth={ICON_STROKE} />
+                  <span>
+                    {queue.error ||
+                      'GitHub queue is unavailable. Ensure gh CLI is installed, authenticated, and this folder has a GitHub remote.'}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  {queue?.error && (
+                    <div className="pb-queue-error" role="alert">
+                      <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <span>{queue.error}</span>
+                    </div>
+                  )}
+
+                  {visibleQueueEntries.length === 0 ? (
+                    <div className="pb-column-empty">
+                      <span>
+                        {allQueueEntries.length === 0
+                          ? 'Queue is clear — all open GitHub items are already tracked or none found.'
+                          : queueFilter === 'issues'
+                            ? 'No untracked open issues.'
+                            : 'No untracked open PRs.'}
+                      </span>
+                    </div>
+                  ) : (
+                    visibleQueueEntries.map((entry) => {
+                      const isExpanded = expandedQueueKey === entry.key;
+                      const isStarting = startingKey === entry.key;
+                      const url = entry.kind === 'issue' ? entry.issue.url : entry.pr.url;
+                      const number =
+                        entry.kind === 'issue' ? entry.issue.number : entry.pr.number;
+                      const title =
+                        entry.kind === 'issue' ? entry.issue.title : entry.pr.title;
+                      const author =
+                        entry.kind === 'issue' ? entry.issue.author : entry.pr.author;
+                      const updatedAt =
+                        entry.kind === 'issue' ? entry.issue.updatedAt : entry.pr.updatedAt;
+
+                      return (
+                        <div key={entry.key} className="pb-card">
+                          <div className="pb-card-top">
+                            <div className="pb-card-title-wrap">
+                              {entry.kind === 'issue' ? (
+                                <CircleDot
+                                  size={14}
+                                  strokeWidth={ICON_STROKE}
+                                  className="pb-card-kind-icon issue"
+                                />
+                              ) : (
+                                <GitPullRequest
+                                  size={14}
+                                  strokeWidth={ICON_STROKE}
+                                  className="pb-card-kind-icon pr"
+                                />
+                              )}
+                              <div className="pb-card-title">
+                                <span className="pb-card-num">#{number}</span>
+                                {title}
+                              </div>
+                            </div>
+                            {isSafeHttpUrl(url) && (
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="pb-ext-link"
+                                title="Open on GitHub"
+                                aria-label={`Open #${number} on GitHub`}
+                              >
+                                <ExternalLink size={12} />
+                              </a>
+                            )}
+                          </div>
+
+                          <div className="pb-card-meta">
+                            <span>{author || 'unknown'}</span>
+                            {updatedAt && <span>· {formatRelativeTime(updatedAt, nowMs)}</span>}
+                            {entry.kind === 'issue' &&
+                              entry.issue.labels.slice(0, 3).map((label) => {
+                                const isBug = /bug|fix|defect|regression/i.test(label);
+                                return (
+                                  <span
+                                    key={label}
+                                    className={`pb-label-pill${isBug ? ' bug' : ''}`}
+                                  >
+                                    {label}
+                                  </span>
+                                );
+                              })}
+                            {entry.kind === 'pr' && (
+                              <>
+                                {entry.pr.isDraft && <span className="pb-label-pill">Draft</span>}
+                                {entry.pr.headRefName && (
+                                  <span className="pb-label-pill" title={entry.pr.headRefName}>
+                                    {entry.pr.headRefName}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+
+                          {entry.doneTask ? (
+                            <div className="pb-done-reopen-row">
+                              <span>Done in Owlery</span>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={reopeningTaskId === entry.doneTask.id}
+                                onClick={() => void handleReopen(entry.doneTask!)}
+                              >
+                                {reopeningTaskId === entry.doneTask.id ? (
+                                  <Loader2 size={11} className="spin" />
+                                ) : (
+                                  <RotateCcw size={11} />
+                                )}
+                                Reopen
+                              </button>
+                            </div>
+                          ) : isExpanded ? (
+                            <div className="pb-inline-picker">
+                              {entry.kind === 'issue' && linkedPrEntry?.queueKey === entry.key && (
+                                <div className="pb-badges">
+                                  <span
+                                    className="pb-pill info"
+                                    title={linkedPrEntry.pr.title}
+                                  >
+                                    <GitPullRequest size={11} />
+                                    Linked PR #{linkedPrEntry.pr.number} ·{' '}
+                                    {linkedPrEntry.pr.headRefName}
+                                  </span>
+                                </div>
+                              )}
+                              <label className="pb-inline-picker-label">
+                                <span>Workflow</span>
+                                <select
+                                  className="select"
+                                  value={selectedWorkflowId}
+                                  disabled={isStarting}
+                                  onChange={(e) => {
+                                    setSelectedWorkflowId(e.target.value);
+                                    if (!e.target.value) setAutoStartWorkflow(false);
+                                  }}
+                                >
+                                  <option value="">None (Ad-hoc)</option>
+                                  {workflows.map((wf) => (
+                                    <option key={wf.id} value={wf.id}>
+                                      {wf.name} ({wf.steps.length} step
+                                      {wf.steps.length === 1 ? '' : 's'})
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+
+                              <label className="pb-inline-checkbox">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(selectedWorkflowId) && autoStartWorkflow}
+                                  disabled={!selectedWorkflowId || isStarting}
+                                  onChange={(e) => setAutoStartWorkflow(e.target.checked)}
+                                />
+                                <span>Auto-start workflow</span>
+                              </label>
+
+                              <div className="pb-inline-picker-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={isStarting}
+                                  onClick={() => setExpandedQueueKey(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={isStarting}
+                                  onClick={() => void handleCreateFromQueue(entry)}
+                                >
+                                  {isStarting ? (
+                                    <Loader2 size={12} className="spin" />
+                                  ) : selectedWorkflowId && autoStartWorkflow ? (
+                                    <Play size={12} />
+                                  ) : (
+                                    <ArrowRight size={12} />
+                                  )}
+                                  {isStarting ? 'Creating…' : 'Create & Open'}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="pb-queue-actions">
+                              <span />
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => handleExpandQueueItem(entry)}
+                              >
+                                {entry.kind === 'issue' ? 'Start Task →' : 'Start Review →'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+
+          {/* Column 2: Needs You */}
+          <section
+            className={`pb-column pb-col-needs-you${needsYouTasks.length > 0 ? ' has-items' : ''}`}
+            aria-label="Needs You"
+          >
+            <div className="pb-column-header">
+              <div className="pb-column-title-row">
+                <div className="pb-column-title-group">
+                  <ShieldAlert size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <h2 className="pb-column-title">Needs You</h2>
+                  <span className="pb-column-count">{needsYouTasks.length}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="pb-column-body">
+              {needsYouTasks.length === 0 ? (
+                <div className="pb-column-empty">
+                  <CheckCircle2 size={18} strokeWidth={ICON_STROKE} />
+                  <span>Nothing waiting on you right now.</span>
+                </div>
+              ) : (
+                needsYouTasks.map((task) => {
+                  const pending = pendingApprovalsByTaskId.get(task.id) ?? 0;
+                  const prStatus = prStatusByTaskId[task.id] ?? null;
+                  const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
+                  const latestComment = latestCommentFromStatus(prStatus);
+                  const changesRequested =
+                    prStatus?.reviewDecision?.toUpperCase() === 'CHANGES_REQUESTED';
+                  const isBusy = busyCommentTaskId === task.id;
+                  const wfSummary = workflowStepSummary(task.workflow);
+
+                  return (
+                    <div
+                      key={task.id}
+                      role="button"
+                      tabIndex={0}
+                      className="pb-card pb-card-clickable pb-card-attention"
+                      onClick={() => onOpenTask(task.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onOpenTask(task.id);
+                        }
+                      }}
+                    >
+                      <div className="pb-card-top">
+                        <div className="pb-card-title">{task.title}</div>
+                      </div>
+
+                      <div className="pb-badges">
+                        {pending > 0 && (
+                          <span className="pb-pill accent">
+                            <AlertTriangle size={11} />
+                            {pending} approval{pending === 1 ? '' : 's'}
+                          </span>
+                        )}
+                        {renderPrBadge(task, prStatus)}
+                        {renderCiBadge(prStatus)}
+                        {changesRequested && (
+                          <span className="pb-pill danger">Changes Requested</span>
+                        )}
+                      </div>
+
+                      {unaddressedCount > 0 && prStatus && (
+                        <div
+                          className="pb-comment-callout"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="pb-comment-callout-head">
+                            <span>
+                              💬 {unaddressedCount} new comment
+                              {unaddressedCount === 1 ? '' : 's'}
+                            </span>
+                            {latestComment?.createdAt && (
+                              <span style={{ fontWeight: 400, opacity: 0.85 }}>
+                                {formatRelativeTime(latestComment.createdAt, nowMs)}
+                              </span>
+                            )}
+                          </div>
+                          {latestComment ? (
+                            <div className="pb-comment-preview">
+                              <span className="pb-comment-author">@{latestComment.author}</span>
+                              {truncateInline(latestComment.body, 120)}
+                            </div>
+                          ) : prStatus.latestFeedback ? (
+                            <div className="pb-comment-preview">
+                              {truncateInline(prStatus.latestFeedback, 120)}
+                            </div>
+                          ) : null}
+                          <div className="pb-comment-actions">
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={isBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleAddressComments(task, prStatus);
+                              }}
+                            >
+                              {isBusy ? (
+                                <Loader2 size={11} className="spin" />
+                              ) : (
+                                <MessageSquare size={11} />
+                              )}
+                              Address
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              disabled={isBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDismissComments(task.id);
+                              }}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {(wfSummary || renderCost(task)) && (
+                        <div className="pb-card-footer">
+                          <span className="pb-pill-truncate" title={wfSummary ?? undefined}>
+                            {wfSummary ?? ''}
+                          </span>
+                          {renderCost(task)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Column 3: In Progress */}
+          <section className="pb-column pb-col-in-progress" aria-label="In Progress">
+            <div className="pb-column-header">
+              <div className="pb-column-title-row">
+                <div className="pb-column-title-group">
+                  <WorkflowIcon size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <h2 className="pb-column-title">In Progress</h2>
+                  <span className="pb-column-count">{inProgressTasks.length}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="pb-column-body">
+              {inProgressTasks.length === 0 ? (
+                <div className="pb-column-empty">
+                  <span>No active tasks in progress.</span>
+                </div>
+              ) : (
+                inProgressTasks.map((task) => {
+                  const activeRun = activeRunByTaskId.get(task.id) ?? null;
+                  const prStatus = prStatusByTaskId[task.id] ?? null;
+                  const wfSummary = workflowStepSummary(task.workflow);
+                  const actorLabel = activeRun
+                    ? activeRun.actor_name ||
+                      (activeRun.agent_id ? agentNameById.get(activeRun.agent_id) : null) ||
+                      (activeRun.actor_type === 'orchestrator' ? 'Orchestrator' : 'Agent')
+                    : null;
+                  const liveActivity = activeRun ? runActivityByRunId[activeRun.id] : null;
+
+                  return (
+                    <div
+                      key={task.id}
+                      role="button"
+                      tabIndex={0}
+                      className={`pb-card pb-card-clickable${activeRun ? ' pb-card-running' : ''}`}
+                      onClick={() => onOpenTask(task.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onOpenTask(task.id);
+                        }
+                      }}
+                    >
+                      <div className="pb-card-top">
+                        <div className="pb-card-title">{task.title}</div>
+                      </div>
+
+                      {activeRun && (
+                        <div
+                          className="pb-activity-pill"
+                          title={liveActivity || `${actorLabel} is ${activeRun.status}`}
+                        >
+                          <span className="pb-activity-dot" />
+                          <span className="pb-activity-text">
+                            {actorLabel}: {liveActivity || activeRun.status}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="pb-badges">
+                        {wfSummary && (
+                          <span className="pb-pill">
+                            <WorkflowIcon size={11} />
+                            <span className="pb-pill-truncate">{wfSummary}</span>
+                          </span>
+                        )}
+                        {renderPrBadge(task, prStatus)}
+                        {renderCiBadge(prStatus)}
+                      </div>
+
+                      <div className="pb-card-footer">
+                        <span>{formatRelativeTime(task.created_at, nowMs)}</span>
+                        {renderCost(task)}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Column 4: Done */}
+          <section className="pb-column pb-col-done" aria-label="Done">
+            <div className="pb-column-header">
+              <div className="pb-column-title-row">
+                <div className="pb-column-title-group">
+                  <CheckCircle2 size={15} strokeWidth={ICON_STROKE} className="pb-col-icon" />
+                  <h2 className="pb-column-title">Done</h2>
+                  <span className="pb-column-count">{doneTasks.length}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="pb-column-body">
+              {doneTasks.length === 0 ? (
+                <div className="pb-column-empty">
+                  <span>Completed tasks will appear here.</span>
+                </div>
+              ) : (
+                doneTasks.map((task) => {
+                  const prStatus = prStatusByTaskId[task.id] ?? null;
+                  return (
+                    <div
+                      key={task.id}
+                      role="button"
+                      tabIndex={0}
+                      className="pb-card pb-card-clickable pb-card-done"
+                      onClick={() => onOpenTask(task.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onOpenTask(task.id);
+                        }
+                      }}
+                    >
+                      <div className="pb-card-top">
+                        <div className="pb-card-title">{task.title}</div>
+                      </div>
+
+                      {(task.pr_url || prStatus) && (
+                        <div className="pb-badges">
+                          {renderPrBadge(task, prStatus)}
+                          {renderCiBadge(prStatus)}
+                        </div>
+                      )}
+
+                      <div className="pb-card-footer">
+                        <span>
+                          {formatRelativeTime(task.closed_at ?? task.created_at, nowMs)}
+                        </span>
+                        {renderCost(task)}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

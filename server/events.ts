@@ -19,11 +19,13 @@ import {
   parseOrchestratorActions,
 } from './bob.ts'
 import type { ActiveWorkerSnapshot, BobRunner, OrchestratorAction, WorkflowContext } from './bob.ts'
-import { createTaskWorktreeAsync } from './worktree.ts'
+import { createTaskWorktreeAsync, getWorktreeGitStatusAsync } from './worktree.ts'
+import { extractPrRefFromText } from './github.ts'
 
 const PR_URL_RE = /https:\/\/github\.com\/[^\s)\]>]+\/pull\/\d+/i
 const ORCHESTRATOR_ROTATE_EVERY_TURNS = 20
 const MAX_REPORT_CHARS = 4096
+const MAX_REVIEWER_REPORT_CHARS = 12000
 const FALLBACK_REPORT_TAIL_CHARS = 1500
 const ORCHESTRATOR_TURN_MAX_COST_USD = 1.0
 
@@ -40,6 +42,7 @@ export interface EventBusOptions {
   maxHops?: number
   emit?: (event: SseEvent) => void
   worktreeRoot?: string
+  orchestratorDebounceMs?: number
 }
 
 interface QueuedTask {
@@ -99,16 +102,27 @@ function extractWorkerReport(
   error: string | null,
   costUsd: number,
   prUrl: string | null,
+  agentName?: string,
 ): string {
   const trimmed = output.trim()
   if (status === 'failed' && !trimmed) {
     return `Status: failed — ${error || 'Unknown error'}`
   }
 
+  const header = `Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`
+  if (agentName?.toLowerCase() === 'reviewer') {
+    const parts = [header]
+    if (error) parts.push(`Error: ${error}`)
+    if (trimmed) parts.push(trimmed)
+    const full = parts.join('\n')
+    return full.length > MAX_REVIEWER_REPORT_CHARS
+      ? `${full.slice(0, MAX_REVIEWER_REPORT_CHARS)}… [truncated]`
+      : full
+  }
+
   const reportMatch = trimmed.match(/(?:^|\r?\n)##\s+Report\b[^\r\n]*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/i)
   if (reportMatch && reportMatch[1].trim()) {
     const body = reportMatch[1].trim()
-    const header = `Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`
     const full = `${header}\n${body}`
     return full.length > MAX_REPORT_CHARS ? `${full.slice(0, MAX_REPORT_CHARS)}… [truncated]` : full
   }
@@ -117,7 +131,7 @@ function extractWorkerReport(
     trimmed.length > FALLBACK_REPORT_TAIL_CHARS
       ? `…${trimmed.slice(trimmed.length - FALLBACK_REPORT_TAIL_CHARS)}`
       : trimmed
-  const parts = [`Status: ${status} | Cost: $${costUsd.toFixed(4)}${prUrl ? ` | PR: ${prUrl}` : ''}`]
+  const parts = [header]
   if (error) parts.push(`Error: ${error}`)
   if (tail) parts.push(tail)
   const combined = parts.join('\n')
@@ -167,6 +181,7 @@ export function parseMentions(body: string): string[] {
 export function createEventBus(options: EventBusOptions) {
   const { db, runner } = options
   const maxHops = options.maxHops ?? 5
+  const orchestratorDebounceMs = Math.max(0, options.orchestratorDebounceMs ?? 0)
   const emit = options.emit ?? (() => {})
   const getApiUrl = () => (typeof options.apiUrl === 'function' ? options.apiUrl() : options.apiUrl)
 
@@ -175,15 +190,78 @@ export function createEventBus(options: EventBusOptions) {
   const activeRunIdByKey = new Map<string, string>()
   const activeCountByAgent = new Map<string, number>()
   const activeWorkersByTask = new Map<string, Map<string, ActiveWorkerMeta>>()
+  const inFlightWorkerCountByTask = new Map<string, number>()
   const workerPromises = new Set<Promise<void>>()
   const orchestratorRunningTasks = new Set<string>()
   const orchestratorPendingRetrigger = new Set<string>()
+  const orchestratorDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const activeOrchestratorRunIdByTask = new Map<string, string>()
   const orchestratorPromises = new Set<Promise<void>>()
   const orchestratorCancelledRunIds = new Set<string>()
   const activeRunIdsByAgent = new Map<string, Set<string>>()
   const reservedCostByRunId = new Map<string, { taskId: string; reservedUsd: number }>()
   let shuttingDown = false
+
+  function clearOrchestratorDebounceTimer(taskId: string): void {
+    const timer = orchestratorDebounceTimers.get(taskId)
+    if (timer) {
+      clearTimeout(timer)
+      orchestratorDebounceTimers.delete(taskId)
+    }
+  }
+
+  function scheduleOrchestratorDebounced(taskId: string): void {
+    if (shuttingDown) return
+    clearOrchestratorDebounceTimer(taskId)
+    const timer = setTimeout(() => {
+      orchestratorDebounceTimers.delete(taskId)
+      if (!shuttingDown) {
+        scheduleOrchestrator(taskId)
+      }
+    }, orchestratorDebounceMs)
+    timer.unref?.()
+    orchestratorDebounceTimers.set(taskId, timer)
+  }
+
+  function autoResolveWorkflowApprovals(
+    taskId: string,
+    decisionStatus: 'approved' | 'rejected',
+    note?: string | null,
+  ): void {
+    try {
+      const resolved = db.resolvePendingWorkflowApprovals(taskId, decisionStatus, note)
+      for (const approval of resolved) {
+        safeEmit({ type: 'approval.updated', projectId: approval.project_id, payload: approval })
+      }
+    } catch (err) {
+      console.error(`[events] failed to auto-resolve workflow approvals task=${taskId}:`, err)
+    }
+  }
+
+  function incrementInFlightTaskWorker(taskId: string | null): void {
+    if (!taskId) return
+    inFlightWorkerCountByTask.set(taskId, (inFlightWorkerCountByTask.get(taskId) ?? 0) + 1)
+  }
+
+  function decrementInFlightTaskWorker(taskId: string | null): void {
+    if (!taskId) return
+    const next = (inFlightWorkerCountByTask.get(taskId) ?? 1) - 1
+    if (next <= 0) {
+      inFlightWorkerCountByTask.delete(taskId)
+    } else {
+      inFlightWorkerCountByTask.set(taskId, next)
+    }
+  }
+
+  function hasActiveWorkersForTask(taskId: string): boolean {
+    if ((inFlightWorkerCountByTask.get(taskId) ?? 0) > 0) return true
+    const active = activeWorkersByTask.get(taskId)
+    if (active && active.size > 0) return true
+    for (const queue of queues.values()) {
+      if (queue.some((item) => item.taskId === taskId)) return true
+    }
+    return false
+  }
 
   function safeEmit(event: SseEvent): void {
     try {
@@ -605,7 +683,12 @@ export function createEventBus(options: EventBusOptions) {
       kind,
       payload,
     })
-    scheduleOrchestrator(task.id)
+    if (kind === 'approval_decided' && orchestratorDebounceMs > 0) {
+      scheduleOrchestratorDebounced(task.id)
+    } else {
+      clearOrchestratorDebounceTimer(task.id)
+      scheduleOrchestrator(task.id)
+    }
     return notice
   }
 
@@ -744,6 +827,10 @@ export function createEventBus(options: EventBusOptions) {
           safeEmit({ type: 'task.updated', projectId: project.id, payload: enrichTask(activeTask) })
         }
 
+        const lastOrchestratorTurnAt = resumeSessionId
+          ? db.getLastOrchestratorRunStartedAt(activeTask.id, resumeSessionId)
+          : null
+
         const buildBaseInput = (repairError?: string | null) => ({
           project,
           task: activeTask,
@@ -754,6 +841,7 @@ export function createEventBus(options: EventBusOptions) {
           recentMessages,
           pendingNotices: filteredNotices,
           repairError: repairError ?? null,
+          lastOrchestratorTurnAt,
         })
 
         const fullPrompt = buildOrchestratorPrompt(buildBaseInput())
@@ -781,6 +869,7 @@ export function createEventBus(options: EventBusOptions) {
           workflowStatus: wf?.status ?? null,
           workflowStepCount: wf?.steps.length ?? 0,
           workflowStepAgents: wf?.steps.map((s) => s.agent) ?? [],
+          allowWaitingApprovalActions: hasUserTrigger,
         }
 
         const spentBeforeTurn = db.getTaskTotalCostUsd(activeTask.id)
@@ -1264,11 +1353,11 @@ export function createEventBus(options: EventBusOptions) {
       } else if (action.type === 'wait') {
         // Intentional no-op while active workers finish.
       } else if (action.type === 'workflow_advance') {
-        advanceTaskWorkflow(task.id, action.note)
+        advanceTaskWorkflow(task.id, action.note, { notifyOrchestrator: false })
       } else if (action.type === 'workflow_send_back') {
         sendBackTaskWorkflow(task.id, action.target, action.feedback)
       } else if (action.type === 'workflow_complete') {
-        completeTaskWorkflow(task.id, action.summary)
+        completeTaskWorkflow(task.id, action.summary, { notifyOrchestrator: false })
       } else if (action.type === 'workflow_pause') {
         pauseTaskWorkflow(task.id, action.reason)
       }
@@ -1370,7 +1459,11 @@ export function createEventBus(options: EventBusOptions) {
     return withRun
   }
 
-  function finishWorkflowCompleted(wf: TaskWorkflow, summary?: string | null): TaskWorkflow {
+  function finishWorkflowCompleted(
+    wf: TaskWorkflow,
+    summary?: string | null,
+    opts?: { notifyOrchestrator?: boolean },
+  ): TaskWorkflow {
     const now = new Date().toISOString()
     const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) => {
       if (s.status === 'waiting_orchestrator' || s.status === 'waiting_approval') {
@@ -1396,6 +1489,23 @@ export function createEventBus(options: EventBusOptions) {
       wf.task_id,
       `Workflow "${wf.name}" completed${summaryText}`,
     )
+    const notifyOrchestrator = opts?.notifyOrchestrator ?? true
+    if (notifyOrchestrator) {
+      const task = db.getTask(completed.task_id)
+      if (task && task.status !== 'done') {
+        enqueueTaskOrchestratorNotice(completed.task_id, 'workflow_completed', {
+          workflowId: completed.id,
+          workflowName: completed.name,
+          summary: summary?.trim() || null,
+          steps: completed.steps.map((s, idx) => ({
+            step: idx + 1,
+            agent: s.agent,
+            status: s.status,
+            summary: s.summary ?? null,
+          })),
+        })
+      }
+    }
     return completed
   }
 
@@ -1511,6 +1621,23 @@ export function createEventBus(options: EventBusOptions) {
     return false
   }
 
+  function getLastAgentRunCutoff(
+    projectId: string,
+    taskId: string | null,
+    agentId: string,
+    excludeRunId: string | null,
+  ): string | null {
+    const runs = db.listRuns(projectId, taskId)
+    const lastRun = runs.find(
+      (r) =>
+        r.id !== excludeRunId &&
+        r.agent_id === agentId &&
+        (r.status === 'completed' || r.status === 'failed'),
+    )
+    if (!lastRun) return null
+    return lastRun.finished_at || lastRun.started_at || null
+  }
+
   function getRecentMessagesForRun(
     projectId: string,
     taskId: string | null,
@@ -1523,15 +1650,7 @@ export function createEventBus(options: EventBusOptions) {
       : db.listMessages(projectId, 15)
     if (!isResumed) return messages
 
-    const runs = db.listRuns(projectId, taskId)
-    const lastRun = runs.find(
-      (r) =>
-        r.id !== currentRunId &&
-        r.agent_id === agentId &&
-        (r.status === 'completed' || r.status === 'failed'),
-    )
-    if (!lastRun) return messages
-    const cutoff = lastRun.finished_at || lastRun.started_at
+    const cutoff = getLastAgentRunCutoff(projectId, taskId, agentId, currentRunId)
     if (!cutoff) return messages
     return messages.filter((m) => m.created_at > cutoff)
   }
@@ -1569,6 +1688,9 @@ export function createEventBus(options: EventBusOptions) {
       Boolean(sessionId),
     )
 
+    const lastRunCutoff = sessionId
+      ? getLastAgentRunCutoff(agent.project_id, taskId, agent.id, null)
+      : null
     const promptInput = {
       project,
       agent,
@@ -1579,6 +1701,8 @@ export function createEventBus(options: EventBusOptions) {
       triggerMessage,
       promptOverride,
       workflowContext: workflowContext ?? null,
+      lastRunCutoff,
+      isOrchestratorDelegation: Boolean(taskId && !workflowContext && promptOverride),
     }
     const prompt = sessionId
       ? buildContinuationPrompt(promptInput)
@@ -1655,6 +1779,7 @@ export function createEventBus(options: EventBusOptions) {
       if (queue.length === 0) {
         queues.delete(laneKey)
       }
+      incrementInFlightTaskWorker(item.taskId)
 
       try {
         const existingRun = db.getRun(item.runId)
@@ -1686,13 +1811,20 @@ export function createEventBus(options: EventBusOptions) {
           continue
         }
 
-        if (task && task.worktree_path === null && agent.name.toLowerCase() === 'builder') {
+        if (task && task.worktree_path === null) {
+          const activeWf = db.getTaskWorkflow(task.id)
+          const readOnlyPr = Boolean(
+            task.pr_url &&
+              activeWf &&
+              !activeWf.steps.some((s) => s.agent.toLowerCase() === 'builder'),
+          )
           const { worktreePath, branchName } = await createTaskWorktreeAsync(
             project.path,
             task.id,
             task.title,
             options.worktreeRoot,
             task.branch_name,
+            { prUrl: task.pr_url, readOnlyPr },
           )
           if (worktreePath || branchName) {
             task =
@@ -1706,6 +1838,35 @@ export function createEventBus(options: EventBusOptions) {
               payload: enrichTask(task),
             })
           }
+          // Re-check run/task state after awaiting worktree creation (git fetch/add may race with cancel/shutdown/done).
+          const postWtRun = db.getRun(item.runId)
+          const postWtTask = item.taskId ? db.getTask(item.taskId) : null
+          if (
+            shuttingDown ||
+            !postWtRun ||
+            postWtRun.status === 'cancelled' ||
+            (item.taskId && (!postWtTask || postWtTask.status === 'done'))
+          ) {
+            releaseBudget(item.runId)
+            if (postWtRun && postWtRun.status === 'queued') {
+              const cancelled = db.updateRun(item.runId, {
+                status: 'cancelled',
+                error: shuttingDown
+                  ? 'Server shutting down'
+                  : 'Task was completed or deleted before execution',
+                finished_at: new Date().toISOString(),
+              })
+              if (cancelled) {
+                safeEmit({ type: 'run.updated', projectId: item.projectId, payload: cancelled })
+              }
+            }
+            if (item.workflowContext && item.taskId && !shuttingDown) {
+              pauseWorkflowIfActiveStepRun(item.taskId, item.runId, 'Step run cancelled')
+            }
+            reconcileAgentStatus(item.agentId, item.projectId)
+            continue
+          }
+          task = postWtTask
         }
 
         const existingTaskSession = item.taskId
@@ -1777,6 +1938,9 @@ export function createEventBus(options: EventBusOptions) {
         }
 
         // Rebuild prompt right before execution so the agent sees the latest board & memories.
+        const lastRunCutoff = resumeSessionId
+          ? getLastAgentRunCutoff(project.id, item.taskId, agent.id, item.runId)
+          : null
         const promptInput = {
           project,
           agent,
@@ -1793,6 +1957,8 @@ export function createEventBus(options: EventBusOptions) {
           triggerMessage: item.triggerMessage,
           promptOverride: item.promptOverride,
           workflowContext: item.workflowContext ?? null,
+          lastRunCutoff,
+          isOrchestratorDelegation: Boolean(item.taskId && !item.workflowContext && item.promptOverride),
         }
         const fallbackPrompt = buildPrompt({
           ...promptInput,
@@ -2003,12 +2169,15 @@ export function createEventBus(options: EventBusOptions) {
 
         let capturedPrUrl: string | null = null
         if (item.taskId && result.status === 'completed' && result.output) {
-          const prMatch = result.output.match(PR_URL_RE)
-          if (prMatch) {
-            capturedPrUrl = prMatch[0]
-            const latestTask = db.getTask(item.taskId)
-            if (latestTask && latestTask.pr_url !== prMatch[0]) {
-              db.updateTask(item.taskId, { pr_url: prMatch[0] })
+          const latestTask = db.getTask(item.taskId)
+          const extracted =
+            extractPrRefFromText(result.output, latestTask?.source_url) ??
+            result.output.match(PR_URL_RE)?.[0] ??
+            null
+          if (extracted) {
+            capturedPrUrl = extracted
+            if (latestTask && latestTask.pr_url !== extracted) {
+              db.updateTask(item.taskId, { pr_url: extracted })
               taskUpdated = true
             }
           }
@@ -2042,7 +2211,30 @@ export function createEventBus(options: EventBusOptions) {
             result.error,
             result.costUsd,
             capturedPrUrl,
+            selfName,
           )
+          if (
+            result.status === 'failed' &&
+            /max cost limit/i.test(result.error ?? '') &&
+            task?.worktree_path
+          ) {
+            try {
+              const gitStatus = await getWorktreeGitStatusAsync(task.worktree_path)
+              if (gitStatus.changedFiles.length > 0) {
+                const fileList = gitStatus.changedFiles
+                  .slice(0, 25)
+                  .map((f) => `- ${f.status} ${f.path}`)
+                  .join('\n')
+                const more =
+                  gitStatus.changedFiles.length > 25
+                    ? `\n- …and ${gitStatus.changedFiles.length - 25} more`
+                    : ''
+                extractedReport = `${extractedReport}\n\nUncommitted changes on disk:\n${fileList}${more}`
+              }
+            } catch {
+              // Best-effort partial progress summary.
+            }
+          }
           const mem = db.upsertTaskMemory({
             project_id: project.id,
             task_id: item.taskId,
@@ -2343,6 +2535,7 @@ export function createEventBus(options: EventBusOptions) {
           failOrPauseWorkflowStep(item.workflowContext, item.runId, 'paused', errMsg)
         }
       } finally {
+        decrementInFlightTaskWorker(item.taskId)
         releaseBudget(item.runId)
         if (activeRunIdByKey.get(laneKey) === item.runId) {
           activeRunIdByKey.delete(laneKey)
@@ -2672,6 +2865,7 @@ export function createEventBus(options: EventBusOptions) {
     }
     cancelWorkflowActiveStepRun(wf)
     const cleanReason = reason?.trim() || 'Paused'
+    autoResolveWorkflowApprovals(taskId, 'rejected', cleanReason)
     const updated =
       db.updateTaskWorkflow(wf.id, {
         status: 'paused',
@@ -2739,7 +2933,11 @@ export function createEventBus(options: EventBusOptions) {
     return task
   }
 
-  function advanceTaskWorkflow(taskId: string, note?: string): TaskWorkflow {
+  function advanceTaskWorkflow(
+    taskId: string,
+    note?: string,
+    opts?: { notifyOrchestrator?: boolean },
+  ): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
     if (wf.status === 'completed' || wf.status === 'cancelled') {
       throw makeHttpError(`Cannot advance a ${wf.status} workflow`, 409)
@@ -2750,6 +2948,7 @@ export function createEventBus(options: EventBusOptions) {
 
     const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
     const cleanNote = note?.trim() || null
+    autoResolveWorkflowApprovals(taskId, 'approved', cleanNote || 'Workflow step advanced')
     const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, i) => {
       if (i !== idx) return s
       const summary = cleanNote
@@ -2784,7 +2983,7 @@ export function createEventBus(options: EventBusOptions) {
     ) {
       return dispatchOrchestratorWorkflowGate(updatedWf, idx, true, cleanNote)
     }
-    return finishWorkflowCompleted(updatedWf, cleanNote)
+    return finishWorkflowCompleted(updatedWf, cleanNote, opts)
   }
 
   function skipTaskWorkflowStep(taskId: string): TaskWorkflow {
@@ -2794,6 +2993,7 @@ export function createEventBus(options: EventBusOptions) {
     }
     requireOpenTaskForWorkflow(taskId)
     cancelWorkflowActiveStepRun(wf)
+    autoResolveWorkflowApprovals(taskId, 'rejected', 'Workflow step skipped')
 
     const idx = Math.min(Math.max(0, wf.current_step_index), wf.steps.length - 1)
     const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, i) =>
@@ -2838,6 +3038,7 @@ export function createEventBus(options: EventBusOptions) {
     }
     const targetIdx = resolveSendBackTarget(wf.steps, target, wf.current_step_index)
     cancelWorkflowActiveStepRun(wf)
+    autoResolveWorkflowApprovals(taskId, 'rejected', cleanFeedback)
 
     if (wf.loop_count >= wf.max_loops) {
       const reason = `Paused: max loops reached (${wf.loop_count}/${wf.max_loops})`
@@ -2887,13 +3088,18 @@ export function createEventBus(options: EventBusOptions) {
     return dispatchWorkflowStep(updatedWf, targetIdx, prompt, cleanFeedback)
   }
 
-  function completeTaskWorkflow(taskId: string, summary?: string): TaskWorkflow {
+  function completeTaskWorkflow(
+    taskId: string,
+    summary?: string,
+    opts?: { notifyOrchestrator?: boolean },
+  ): TaskWorkflow {
     const wf = requireTaskWorkflow(taskId)
     if (wf.status === 'completed' || wf.status === 'cancelled') {
       throw makeHttpError(`Cannot complete a ${wf.status} workflow`, 409)
     }
     cancelWorkflowActiveStepRun(wf)
-    return finishWorkflowCompleted(wf, summary ?? null)
+    autoResolveWorkflowApprovals(taskId, 'approved', summary?.trim() || 'Workflow completed')
+    return finishWorkflowCompleted(wf, summary ?? null, opts)
   }
 
   function cancelTaskWorkflow(
@@ -2906,6 +3112,7 @@ export function createEventBus(options: EventBusOptions) {
       return wf
     }
     cancelWorkflowActiveStepRun(wf)
+    autoResolveWorkflowApprovals(taskId, 'rejected', 'Workflow cancelled')
     const cancelled =
       db.updateTaskWorkflow(wf.id, {
         status: 'cancelled',
@@ -2962,6 +3169,7 @@ export function createEventBus(options: EventBusOptions) {
   }
 
   async function cancelTaskRuns(taskId: string): Promise<void> {
+    clearOrchestratorDebounceTimer(taskId)
     orchestratorPendingRetrigger.delete(taskId)
 
     const task = db.getTask(taskId)
@@ -3177,6 +3385,10 @@ export function createEventBus(options: EventBusOptions) {
 
   async function shutdown(): Promise<void> {
     shuttingDown = true
+    for (const timer of orchestratorDebounceTimers.values()) {
+      clearTimeout(timer)
+    }
+    orchestratorDebounceTimers.clear()
     orchestratorPendingRetrigger.clear()
 
     const now = new Date().toISOString()
@@ -3231,6 +3443,7 @@ export function createEventBus(options: EventBusOptions) {
 
     reservedCostByRunId.clear()
     activeWorkersByTask.clear()
+    inFlightWorkerCountByTask.clear()
     activeRunIdByKey.clear()
     activeOrchestratorRunIdByTask.clear()
     activeRunIdsByAgent.clear()
@@ -3257,6 +3470,7 @@ export function createEventBus(options: EventBusOptions) {
     const taskIds = new Set(db.listTasks(projectId).map((t) => t.id))
 
     for (const taskId of taskIds) {
+      clearOrchestratorDebounceTimer(taskId)
       orchestratorPendingRetrigger.delete(taskId)
     }
 
@@ -3321,11 +3535,19 @@ export function createEventBus(options: EventBusOptions) {
       workerPromises.size > 0 ||
       queues.size > 0 ||
       orchestratorPromises.size > 0 ||
-      orchestratorRunningTasks.size > 0
+      orchestratorRunningTasks.size > 0 ||
+      orchestratorDebounceTimers.size > 0
     ) {
       const pending = [...workerPromises, ...orchestratorPromises]
-      if (pending.length === 0) break
-      await Promise.all(pending)
+      if (pending.length > 0) {
+        await Promise.all(pending)
+      } else if (orchestratorDebounceTimers.size > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(25, Math.max(5, orchestratorDebounceMs))),
+        )
+      } else {
+        break
+      }
     }
   }
 
@@ -3358,6 +3580,7 @@ export function createEventBus(options: EventBusOptions) {
       activeOrchestratorRunIdByTask.get(taskId) ?? null,
     getOrchestratorLaneKey: makeOrchestratorLaneKey,
     getReservedTaskCost,
+    hasActiveWorkersForTask,
   }
 }
 

@@ -39,6 +39,7 @@ import {
   GitCompare,
   GitPullRequest,
   Inbox,
+  LayoutGrid,
   ListTodo,
   Loader2,
   Menu,
@@ -56,6 +57,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  User,
   Workflow as WorkflowIcon,
   X,
 } from 'lucide-react';
@@ -71,21 +73,26 @@ import {
   decideApproval,
   deleteProject,
   deleteTask,
+  getGitHubQueue,
   getHealth,
   getTaskGitStatus,
   getTaskPrStatus,
+  getUserProfile,
   listAgents,
   listApprovals,
   listMemories,
   listMessages,
+  listProjectPrStatuses,
   listProjects,
   listRuns,
   listTaskMemories,
   listTaskWorkflows,
   listTasks,
   listWorkflows,
+  markTaskPrCommentsSeen,
   pickFolder,
   postMessage,
+  refreshGitHubQueue,
   refreshTaskPrStatus,
   resetOrchestratorSession,
   resetTaskSession,
@@ -96,13 +103,16 @@ import {
   type Agent,
   type Approval,
   type BrowseFolderEntry,
+  type GitHubQueueSnapshot,
   type Health,
   type Memory,
   type Message,
   type PrStatusSnapshot,
   type Project,
+  type PublicUserProfile,
   type Run,
   type SseEvent,
+  type SuggestedIdentity,
   type Task,
   type TaskGitStatus,
   type TaskMemory,
@@ -117,6 +127,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { PrStatusBar } from './PrStatusBar';
+import { ProjectBoard } from './ProjectBoard';
 import { Runs, type RunsScope } from './Runs';
 import { TaskMemoryPanel } from './TaskMemoryPanel';
 import { useModalFocusTrap } from './useModalFocusTrap';
@@ -130,6 +141,9 @@ const GitHubImportModal = lazy(() =>
 const MemoryView = lazy(() => import('./Memory').then((m) => ({ default: m.MemoryView })));
 const ProjectSettings = lazy(() =>
   import('./ProjectSettings').then((m) => ({ default: m.ProjectSettings }))
+);
+const UserProfileModal = lazy(() =>
+  import('./UserProfileModal').then((m) => ({ default: m.UserProfileModal }))
 );
 const Workflows = lazy(() => import('./Workflows').then((m) => ({ default: m.Workflows })));
 
@@ -164,7 +178,7 @@ function ViewLoadingFallback() {
   );
 }
 
-type MainMode = 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
+type MainMode = 'board' | 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
 type TaskTabKey = 'chat' | 'agent-chat' | 'task-memory' | 'inbox' | 'runs';
 type NewTaskWorkflowMode = 'none' | 'saved' | 'custom';
 
@@ -358,7 +372,7 @@ export function App() {
     }
   });
 
-  const [mainMode, setMainMode] = useState<MainMode>('task');
+  const [mainMode, setMainMode] = useState<MainMode>('board');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [taskTab, setTaskTab] = useState<TaskTabKey>('chat');
   const [showCompletedTasks, setShowCompletedTasks] = useState(false);
@@ -402,6 +416,9 @@ export function App() {
   const [streamingTextByRunId, setStreamingTextByRunId] = useState<Record<string, string>>({});
 
   const [health, setHealth] = useState<Health | null>(null);
+  const [userProfile, setUserProfile] = useState<PublicUserProfile | null>(null);
+  const [suggestedIdentity, setSuggestedIdentity] = useState<SuggestedIdentity | null>(null);
+  const [showProfileModal, setShowProfileModal] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(
     readInitialNotificationsEnabled
@@ -468,6 +485,8 @@ export function App() {
   const [workflowHistory, setWorkflowHistory] = useState<TaskWorkflow[]>([]);
   const [prStatusByTaskId, setPrStatusByTaskId] = useState<Record<string, PrStatusSnapshot | null>>({});
   const [prStatusLoadingTaskId, setPrStatusLoadingTaskId] = useState<string | null>(null);
+  const [githubQueue, setGithubQueue] = useState<GitHubQueueSnapshot | null>(null);
+  const [githubQueueLoading, setGithubQueueLoading] = useState(false);
 
   // Quick Switcher modal state
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
@@ -523,6 +542,16 @@ export function App() {
       reportError(err);
     }
   }, [reportError]);
+
+  const refreshProfile = useCallback(async () => {
+    try {
+      const res = await getUserProfile();
+      setUserProfile(res.profile);
+      setSuggestedIdentity(res.suggested);
+    } catch {
+      // Non-blocking: profile load failures must not break app startup.
+    }
+  }, []);
 
   const refreshProjects = useCallback(async (): Promise<Project[]> => {
     try {
@@ -722,8 +751,9 @@ export function App() {
 
   useEffect(() => {
     void refreshHealth();
+    void refreshProfile();
     void refreshProjects();
-  }, [refreshHealth, refreshProjects]);
+  }, [refreshHealth, refreshProfile, refreshProjects]);
 
   // Hard isolation: immediately clear all project-scoped state whenever activeProjectId changes.
   useEffect(() => {
@@ -767,8 +797,10 @@ export function App() {
     setWorkflowHistory([]);
     setPrStatusByTaskId({});
     setPrStatusLoadingTaskId(null);
+    setGithubQueue(null);
+    setGithubQueueLoading(false);
     setShowGitHubImport(false);
-    setMainMode('task');
+    setMainMode('board');
     setTaskTab('chat');
 
     if (activeProjectId) {
@@ -901,6 +933,7 @@ export function App() {
       | 'memories'
       | 'runs'
       | 'health'
+      | 'profile'
     >();
     let timer: number | null = null;
 
@@ -912,6 +945,9 @@ export function App() {
 
       if (items.has('health')) {
         void refreshHealth();
+      }
+      if (items.has('profile')) {
+        void refreshProfile();
       }
       if (items.has('projects')) {
         void refreshProjects();
@@ -1061,6 +1097,7 @@ export function App() {
       }
       lastSseResyncAtRef.current = now;
       void refreshHealth();
+      void refreshProfile();
       const pid = activeProjectIdRef.current;
       if (!pid) {
         void refreshProjects();
@@ -1283,6 +1320,11 @@ export function App() {
           schedule();
           return;
         }
+        if (type === 'profile_updated') {
+          pending.add('profile');
+          schedule();
+          return;
+        }
 
         const matchesProject = !ev.projectId || ev.projectId === pid;
         if (!matchesProject || !pid) {
@@ -1376,6 +1418,20 @@ export function App() {
               const targetTaskId = p.task_id;
               const snapshot = (p.status ?? null) as PrStatusSnapshot | null;
               setPrStatusByTaskId((prev) => ({ ...prev, [targetTaskId]: snapshot }));
+            }
+          }
+          return;
+        }
+
+        if (type === 'github.queue_updated') {
+          if (ev.payload && typeof ev.payload === 'object') {
+            const snap = ev.payload as GitHubQueueSnapshot;
+            if (
+              (ev.projectId === pid || snap.projectId === pid) &&
+              Array.isArray(snap.issues) &&
+              Array.isArray(snap.prs)
+            ) {
+              setGithubQueue(snap);
             }
           }
           return;
@@ -1582,6 +1638,7 @@ export function App() {
     refreshHealth,
     refreshMemories,
     refreshMessages,
+    refreshProfile,
     refreshProjects,
     refreshRuns,
     refreshTaskMemories,
@@ -2334,6 +2391,9 @@ export function App() {
       latestAgentMsg ? truncateCleanly(latestAgentMsg.body, OFFBOARD_SUMMARY_MAX_LEN) : ''
     );
     setShowOffboardPanel(true);
+    if (activeTask?.worktree_path) {
+      void loadGitStatus(activeTask.id);
+    }
   };
 
   const handleCopyWorktreePath = async (worktreePath: string) => {
@@ -2682,10 +2742,158 @@ export function App() {
     }
   };
 
+  const refreshGitHubQueueData = useCallback(
+    async (projectId: string, forceRefresh = false) => {
+      setGithubQueueLoading(true);
+      try {
+        const snap = forceRefresh
+          ? await refreshGitHubQueue(projectId)
+          : await getGitHubQueue(projectId);
+        if (activeProjectIdRef.current === projectId) {
+          setGithubQueue(snap);
+        }
+      } catch {
+        // Silently ignore background queue fetch errors so Board stays responsive.
+      } finally {
+        if (activeProjectIdRef.current === projectId) {
+          setGithubQueueLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const refreshProjectPrStatusesData = useCallback(async (projectId: string) => {
+    try {
+      const map = await listProjectPrStatuses(projectId);
+      if (activeProjectIdRef.current === projectId && map && typeof map === 'object') {
+        setPrStatusByTaskId((prev) => ({ ...prev, ...map }));
+      }
+    } catch {
+      // Silently ignore background PR status batch fetch errors.
+    }
+  }, []);
+
+  // Fetch GitHub queue and project PR statuses whenever landing on the Project Board
+  useEffect(() => {
+    if (!activeProjectId || mainMode !== 'board') return;
+    void refreshGitHubQueueData(activeProjectId, false);
+    void refreshProjectPrStatusesData(activeProjectId);
+  }, [activeProjectId, mainMode, refreshGitHubQueueData, refreshProjectPrStatusesData]);
+
+  // Refresh board data silently when returning to the browser tab while on the Project Board
+  useEffect(() => {
+    if (!activeProjectId || mainMode !== 'board') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && activeProjectIdRef.current === activeProjectId) {
+        void refreshGitHubQueueData(activeProjectId, false);
+        void refreshProjectPrStatusesData(activeProjectId);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [activeProjectId, mainMode, refreshGitHubQueueData, refreshProjectPrStatusesData]);
+
+  const handleDismissPrComments = useCallback(
+    async (taskId: string) => {
+      try {
+        const res = await markTaskPrCommentsSeen(taskId);
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId ? { ...t, pr_comments_seen_at: res.pr_comments_seen_at } : t
+          )
+        );
+        setPrStatusByTaskId((prev) => {
+          const existing = prev[taskId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [taskId]: {
+              ...existing,
+              unaddressedCommentCount: 0,
+              unaddressedComments: [],
+              latestUnaddressedComment: null,
+            },
+          };
+        });
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
+  const handleAddressPrComments = useCallback(
+    async (task: Task, prStatus: PrStatusSnapshot) => {
+      if (!activeProject) return;
+      const latest =
+        prStatus.latestUnaddressedComment ??
+        (prStatus.unaddressedComments && prStatus.unaddressedComments.length > 0
+          ? prStatus.unaddressedComments[prStatus.unaddressedComments.length - 1]
+          : null);
+      const count = prStatus.unaddressedCommentCount ?? 1;
+      const prUrl = prStatus.url || task.pr_url || '';
+      const latestSnippet = latest
+        ? `Latest comment by @${latest.author}: "${latest.body.replace(/\s+/g, ' ').trim().slice(0, 240)}"`
+        : prStatus.latestFeedback
+          ? `Latest feedback: "${prStatus.latestFeedback.replace(/\s+/g, ' ').trim().slice(0, 240)}"`
+          : '';
+      const promptLines = [
+        `Please address the ${count} new PR comment${count === 1 ? '' : 's'} on ${prUrl || `PR #${prStatus.number}`}.`,
+        latestSnippet,
+      ].filter(Boolean);
+
+      await handleDismissPrComments(task.id);
+      setActiveTaskId(task.id);
+      setMainMode('task');
+      setTaskTab('chat');
+      setMobileSidebarOpen(false);
+
+      try {
+        const posted = await postMessage(activeProject.id, {
+          task_id: task.id,
+          channel: 'user',
+          body: promptLines.join('\n\n'),
+        });
+        if (activeProjectIdRef.current === activeProject.id) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === posted.id)
+              ? prev
+              : sortMessagesByCreatedAt([...prev, posted])
+          );
+        }
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [activeProject, handleDismissPrComments, reportError]
+  );
+
+  const handleReopenTaskFromBoard = useCallback(
+    async (task: Task) => {
+      try {
+        const updated = await updateTask(task.id, { status: 'open' });
+        setTasks((prev) => {
+          const existing = prev.find((t) => t.id === updated.id);
+          return upsertById(prev, mergeTaskUpdate(existing, updated));
+        });
+        setActiveTaskId(updated.id);
+        setMainMode('task');
+        setTaskTab('chat');
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError]
+  );
+
   const selectTaskRoom = (taskId: string) => {
     setActiveTaskId(taskId);
     setMainMode('task');
     setMobileSidebarOpen(false);
+    if ((prStatusByTaskId[taskId]?.unaddressedCommentCount ?? 0) > 0) {
+      void handleDismissPrComments(taskId);
+    }
   };
 
   const handleTaskTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, current: TaskTabKey) => {
@@ -2787,9 +2995,11 @@ export function App() {
 
   const handleStartPrReviewWorkflow = useCallback(async () => {
     if (!activeProject || !activeTask) return;
-    const prWf = workflows.find((w) => /pr\s*review/i.test(w.name));
+    const prWf =
+      workflows.find((w) => /address\s*pr\s*comments/i.test(w.name)) ??
+      workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
     if (!prWf) {
-      reportError('No "PR Review & Fix" workflow found in this project.');
+      reportError('No "Address PR Comments" workflow found in this project.');
       return;
     }
     try {
@@ -2797,7 +3007,7 @@ export function App() {
         workflow_id: prWf.id,
         auto_start: true,
         initial_prompt: activeTask.pr_url
-          ? `Review and fix PR ${activeTask.pr_url}`
+          ? `Address review comments and CI failures on PR ${activeTask.pr_url}`
           : undefined,
       });
       handleWorkflowUpdated(activeTask.id, wf);
@@ -2938,6 +3148,24 @@ export function App() {
 
           {activeProject && (
             <>
+              {/* Pinned Project Board button */}
+              <div className="sidebar-section">
+                <div className="sidebar-nav-list">
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'board' ? ' active' : ''}`}
+                    onClick={() => {
+                      setMainMode('board');
+                      setMobileSidebarOpen(false);
+                    }}
+                  >
+                    <LayoutGrid size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Project Board</span>
+                    <span className="tab-count push-right">{openTasks.length}</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Task Rooms section */}
               <div className="sidebar-section">
                 <div className="sidebar-section-header">
@@ -3129,6 +3357,35 @@ export function App() {
           <button
             type="button"
             className="status-row status-row-btn"
+            onClick={() => setShowProfileModal(true)}
+            title={
+              userProfile?.configured && userProfile.handle
+                ? `Signed in as @${userProfile.handle}`
+                : 'Set up your profile and relay connection'
+            }
+          >
+            <span className="status-row-label">
+              <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              Profile
+            </span>
+            <span
+              className={`status-indicator ${
+                userProfile?.configured && userProfile.handle ? 'ok' : 'muted'
+              }`}
+              style={{ minWidth: 0, maxWidth: '60%' }}
+            >
+              <span className="dot" />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {userProfile?.configured && userProfile.handle
+                  ? `@${userProfile.handle}`
+                  : 'Set up'}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="status-row status-row-btn"
             onClick={handleForceSseReconnect}
             title="Click to reconnect SSE stream and refresh active data"
           >
@@ -3236,11 +3493,13 @@ export function App() {
             <Menu size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
           </button>
           <span className="mobile-top-title">
-            {activeTask && mainMode === 'task'
-              ? activeTask.title
-              : activeProject
-                ? activeProject.name
-                : 'Owlery'}
+            {mainMode === 'board' && activeProject
+              ? `${activeProject.name} · Board`
+              : activeTask && mainMode === 'task'
+                ? activeTask.title
+                : activeProject
+                  ? activeProject.name
+                  : 'Owlery'}
           </span>
         </div>
         {error && (
@@ -3279,6 +3538,35 @@ export function App() {
               Add your first project
             </button>
           </div>
+        ) : mainMode === 'board' ? (
+          <ProjectBoard
+            project={activeProject}
+            tasks={tasks}
+            agents={agents}
+            workflows={workflows}
+            approvals={approvals}
+            runs={runs}
+            runActivityByRunId={runActivityByRunId}
+            prStatusByTaskId={prStatusByTaskId}
+            queue={githubQueue}
+            queueLoading={githubQueueLoading}
+            onRefreshQueue={() => void refreshGitHubQueueData(activeProject.id, true)}
+            onOpenTask={selectTaskRoom}
+            onTaskCreated={(task, wf) => {
+              setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+              setActiveTaskId(task.id);
+              setMainMode('task');
+              setTaskTab('chat');
+              if (wf) {
+                void refreshTaskWorkflowHistory(task.id);
+              }
+            }}
+            onReopenTask={handleReopenTaskFromBoard}
+            onDismissPrComments={handleDismissPrComments}
+            onAddressPrComments={handleAddressPrComments}
+            onOpenNewTaskModal={openNewTaskModal}
+            onError={reportError}
+          />
         ) : mainMode === 'agents' ? (
           <>
             <header className="project-header">
@@ -4064,6 +4352,32 @@ export function App() {
                     Completing this task retires all attached Bob sessions and removes the local git
                     worktree while keeping the branch and Draft PR intact.
                   </div>
+                  {activeTask.worktree_path &&
+                    gitStatus &&
+                    ((gitStatus.changedFiles?.length ?? 0) > 0 ||
+                      (gitStatus.unpushedCommits ?? 0) > 0) && (
+                      <div className="gh-import-notice" role="alert">
+                        <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                        <span>
+                          <strong>Warning:</strong>{' '}
+                          {[
+                            (gitStatus.changedFiles?.length ?? 0) > 0
+                              ? `${gitStatus.changedFiles.length} uncommitted file${
+                                  gitStatus.changedFiles.length === 1 ? '' : 's'
+                                }`
+                              : '',
+                            (gitStatus.unpushedCommits ?? 0) > 0
+                              ? `${gitStatus.unpushedCommits} unpushed commit${
+                                  gitStatus.unpushedCommits === 1 ? '' : 's'
+                                }`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' and ')}{' '}
+                          will be removed with the local worktree.
+                        </span>
+                      </div>
+                    )}
                   <textarea
                     className="textarea offboard-textarea"
                     placeholder="Optional closing summary..."
@@ -5073,6 +5387,32 @@ export function App() {
             </div>
           </form>
         </div>
+      )}
+
+      {/* User Profile & Relay Modal */}
+      {showProfileModal && (
+        <Suspense
+          fallback={
+            <div className="modal-backdrop" role="status" aria-live="polite">
+              <div className="modal-card modal-loading-card">
+                <Loader2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="spin" />
+                <span>Loading profile…</span>
+              </div>
+            </div>
+          }
+        >
+          <UserProfileModal
+            profile={userProfile}
+            suggested={suggestedIdentity}
+            onClose={() => setShowProfileModal(false)}
+            onProfileChange={(nextProfile, nextSuggested) => {
+              setUserProfile(nextProfile);
+              if (nextSuggested) {
+                setSuggestedIdentity(nextSuggested);
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* GitHub Import Modal */}

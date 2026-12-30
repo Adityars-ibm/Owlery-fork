@@ -69,23 +69,48 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     ],
   },
   {
-    id: 'pr-review-and-fix',
-    name: 'PR Review & Fix',
+    id: 'pr-review',
+    name: 'PR Review',
     description:
-      'Review an existing PR or branch, pause for your approval on findings, then address requested fixes.',
+      "Review someone else's pull request (read-only) and summarize findings by severity in User Chat.",
     final_orchestrator_review: false,
     max_loops: 1,
     max_cost_usd: null,
     steps: [
       {
         agent: 'reviewer',
-        instruction: 'Review the diff and summarize findings by severity for approval.',
+        instruction:
+          'Review the PR diff, commits, and tests for bugs, edge cases, security issues, and test gaps. End with a clear Verdict and severity-ordered findings.',
+        gate: 'auto',
+      },
+    ],
+  },
+  {
+    id: 'address-pr-comments',
+    name: 'Address PR Comments',
+    description:
+      'Read review comments and CI failures on your own PR, approve a fix plan, then have Builder address them.',
+    final_orchestrator_review: true,
+    max_loops: 2,
+    max_cost_usd: null,
+    steps: [
+      {
+        agent: 'reviewer',
+        instruction:
+          'Fetch all PR review comments, inline threads, and CI failures. Triage them into actionable fixes vs. discussion points and present a concise fix plan for user approval.',
         gate: 'approval',
       },
       {
         agent: 'builder',
-        instruction: 'Address the approved review findings and re-run relevant checks.',
+        instruction:
+          'Implement the approved fixes for the PR comments on the PR branch, run tests, and push updates.',
         gate: 'auto',
+      },
+      {
+        agent: 'reviewer',
+        instruction:
+          'Verify every addressed PR comment is resolved cleanly with no regressions and report to the Orchestrator.',
+        gate: 'orchestrator',
       },
     ],
   },

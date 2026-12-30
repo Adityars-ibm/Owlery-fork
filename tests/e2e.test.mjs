@@ -577,7 +577,7 @@ describe('Owlery HTTP E2E flow', () => {
     }
   })
 
-  it('streams SSE events, uses explicit tasks with lazy builder worktree, skips auto-task, and enforces cross-project isolation', async () => {
+  it('streams SSE events, uses explicit tasks with lazy per-task worktree, skips auto-task, and enforces cross-project isolation', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-sse-explicit-'))
     const repoDir = path.join(dir, 'repo')
     const wtRoot = path.join(dir, 'worktrees')
@@ -701,7 +701,7 @@ describe('Owlery HTTP E2E flow', () => {
       const taskAId = taskRes.json.id
       assert.equal(taskRes.json.worktree_path, null)
 
-      // 3. Message on explicit task routes via Orchestrator -> researcher runs directly in project.path and emits message.created
+      // 3. Message on explicit task routes via Orchestrator -> researcher lazily creates & runs in task worktree and emits message.created + task.updated
       const resMsg = await requestJson(baseUrl, 'POST', `/api/projects/${projectAId}/messages`, {
         body: 'investigate caching',
         task_id: taskAId,
@@ -709,25 +709,30 @@ describe('Owlery HTTP E2E flow', () => {
       assert.equal(resMsg.status, 201)
       assert.equal(resMsg.json.task_id, taskAId)
       await readUntil((buf) => buf.includes('"type":"message.created"'))
+      await readUntil((buf) => buf.includes('"type":"task.updated"'))
       assert.match(buffer, /"type":"message\.created"/)
+      assert.match(buffer, /"type":"task\.updated"/)
       await app.bus.waitForIdle()
 
-      assert.equal(workerArgs[0][workerArgs[0].indexOf('--workspace') + 1], repoDir)
+      const tasksAfterResearcher = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
+      const updatedTask = tasksAfterResearcher.json[0]
+      assert.ok(updatedTask.worktree_path && fs.existsSync(updatedTask.worktree_path))
+      assert.ok(updatedTask.branch_name?.startsWith('owlery/'))
+      assert.equal(
+        workerArgs[0][workerArgs[0].indexOf('--workspace') + 1],
+        updatedTask.worktree_path,
+      )
 
-      // 3b. Follow-up message delegates to builder, lazily creates & persists its git worktree, and emits task.updated
+      // 3b. Follow-up message delegates to builder and reuses the same task git worktree
       const builderMsgRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectAId}/messages`, {
         body: 'implement caching layer',
         task_id: taskAId,
       })
       assert.equal(builderMsgRes.status, 201)
-      await readUntil((buf) => buf.includes('"type":"task.updated"'))
-      assert.match(buffer, /"type":"task\.updated"/)
       await app.bus.waitForIdle()
 
       const tasksAfterBuilder = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
-      const updatedTask = tasksAfterBuilder.json[0]
-      assert.ok(updatedTask.worktree_path && fs.existsSync(updatedTask.worktree_path))
-      assert.ok(updatedTask.branch_name?.startsWith('owlery/'))
+      assert.equal(tasksAfterBuilder.json[0].worktree_path, updatedTask.worktree_path)
       assert.equal(
         workerArgs[1][workerArgs[1].indexOf('--workspace') + 1],
         updatedTask.worktree_path,
