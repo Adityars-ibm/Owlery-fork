@@ -11,6 +11,8 @@ import {
   GitMerge,
   GitPullRequest,
   Inbox,
+  LayoutGrid,
+  List,
   Loader2,
   MessageSquare,
   Play,
@@ -19,6 +21,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Workflow as WorkflowIcon,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -67,6 +70,7 @@ interface ProjectBoardProps {
   onAddressPrComments: (task: Task, prStatus: PrStatusSnapshot) => Promise<void>;
   onOpenNewTaskModal: () => void;
   onError: (err: unknown) => void;
+  uiVersion?: 'v1' | 'v2';
 }
 
 type QueueFilter = 'all' | 'my-prs' | 'reviews' | 'issues';
@@ -240,7 +244,10 @@ export function ProjectBoard({
   onAddressPrComments,
   onOpenNewTaskModal,
   onError,
+  uiVersion = 'v1',
 }: ProjectBoardProps) {
+  const [v2BoardLayout, setV2BoardLayout] = useState<'kanban' | 'list'>('kanban');
+  const [v2QueueDrawerOpen, setV2QueueDrawerOpen] = useState(false);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [expandedQueueKey, setExpandedQueueKey] = useState<string | null>(null);
   const [linkedPrEntry, setLinkedPrEntry] = useState<{
@@ -260,6 +267,18 @@ export function ProjectBoard({
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Close v2 GitHub Queue slide-over on Escape
+  useEffect(() => {
+    if (!v2QueueDrawerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setV2QueueDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [v2QueueDrawerOpen]);
 
   // Reset inline picker when switching projects
   useEffect(() => {
@@ -813,42 +832,9 @@ export function ProjectBoard({
 
   const openCount = needsYouTasks.length + inProgressTasks.length;
   const needsYouCount = needsYouTasks.length + promotedMyPrs.length;
+  const isV2 = uiVersion === 'v2';
 
-  return (
-    <div className="pb-root">
-      <header className="pb-header">
-        <div className="pb-header-left">
-          <div className="pb-title-row">
-            <h1 className="pb-title">{project.name}</h1>
-            {queue?.repo && (
-              <span className="pb-repo-pill" title={`Connected GitHub repo: ${queue.repo}`}>
-                <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                {queue.repo}
-              </span>
-            )}
-          </div>
-          <div className="pb-subtitle" title={project.path}>
-            {openCount} open task{openCount === 1 ? '' : 's'}
-            {needsYouCount > 0 ? ` · ${needsYouCount} needing attention` : ''}
-            {project.path ? ` · ${project.path}` : ''}
-          </div>
-        </div>
-
-        <div className="pb-header-actions">
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            onClick={onOpenNewTaskModal}
-          >
-            <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-            New Task
-          </button>
-        </div>
-      </header>
-
-      <div className="pb-board-scroll">
-        <div className="pb-columns">
-          {/* Column 1: GitHub Queue */}
+  const queueColumnSection = (
           <section className="pb-column pb-col-queue" aria-label="GitHub Queue">
             <div className="pb-column-header">
               <div className="pb-column-title-row">
@@ -1153,6 +1139,112 @@ export function ProjectBoard({
               )}
             </div>
           </section>
+  );
+
+  const listViewTasks = [
+    ...needsYouTasks.map((task) => ({ task, lane: 'needs' as const })),
+    ...inProgressTasks.map((task) => ({ task, lane: 'progress' as const })),
+    ...doneTasks.map((task) => ({ task, lane: 'done' as const })),
+  ];
+
+  return (
+    <div className="pb-root">
+      <header className="pb-header">
+        <div className="pb-header-left">
+          <div className="pb-title-row">
+            <h1 className="pb-title">{project.name}</h1>
+            {queue?.repo && (
+              <span className="pb-repo-pill" title={`Connected GitHub repo: ${queue.repo}`}>
+                <GitBranch size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                {queue.repo}
+              </span>
+            )}
+          </div>
+          <div className="pb-subtitle" title={project.path}>
+            {openCount} open task{openCount === 1 ? '' : 's'}
+            {needsYouCount > 0 ? ` · ${needsYouCount} needing attention` : ''}
+            {project.path ? ` · ${project.path}` : ''}
+          </div>
+        </div>
+
+        <div className="pb-header-actions">
+          {isV2 ? (
+            <>
+              <div className="v2-segmented" role="group" aria-label="Board view layout">
+                <button
+                  type="button"
+                  className={`v2-seg-btn${v2BoardLayout === 'kanban' ? ' active' : ''}`}
+                  onClick={() => setV2BoardLayout('kanban')}
+                >
+                  <LayoutGrid size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  Board
+                </button>
+                <button
+                  type="button"
+                  className={`v2-seg-btn${v2BoardLayout === 'list' ? ' active' : ''}`}
+                  onClick={() => setV2BoardLayout('list')}
+                >
+                  <List size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  List
+                </button>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm v2-gh-drawer-trigger"
+                onClick={() => setV2QueueDrawerOpen(true)}
+              >
+                <Inbox size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                <span>GitHub Queue</span>
+                <span className="v2-gh-trigger-count">{allQueueEntries.length}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={onOpenNewTaskModal}
+            >
+              <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              New Task
+            </button>
+          )}
+        </div>
+      </header>
+
+      {isV2 && v2BoardLayout === 'list' ? (
+        <div className="pb-board-scroll v2-board-list-wrap">
+          <div className="v2-board-list">
+            {listViewTasks.length === 0 ? (
+              <div className="pb-column-empty">No tasks in this project yet.</div>
+            ) : (
+              listViewTasks.map(({ task, lane }) => {
+                const prStatus = prStatusByTaskId[task.id] ?? null;
+                return (
+                  <button
+                    key={task.id}
+                    type="button"
+                    className="v2-board-list-row"
+                    onClick={() => onOpenTask(task.id)}
+                  >
+                    <span className={`v2-list-dot is-${lane}`} aria-hidden="true" />
+                    <span className="v2-list-title">{task.title}</span>
+                    <span className="v2-list-meta">
+                      {task.workflow && (
+                        <span className="v2-list-wf">{task.workflow.name}</span>
+                      )}
+                      {renderPrBadge(task, prStatus)}
+                      {renderCost(task)}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="pb-board-scroll">
+          <div className={`pb-columns${isV2 ? ' v2-3col' : ''}`}>
+            {!isV2 && queueColumnSection}
 
           {/* Column 2: Needs You */}
           <section
@@ -1519,6 +1611,31 @@ export function ProjectBoard({
           </section>
         </div>
       </div>
+      )}
+
+      {isV2 && v2QueueDrawerOpen && (
+        <div className="v2-gh-drawer-overlay" role="dialog" aria-modal="true" aria-label="GitHub Queue">
+          <div
+            className="v2-gh-drawer-backdrop"
+            aria-hidden="true"
+            onClick={() => setV2QueueDrawerOpen(false)}
+          />
+          <div className="v2-gh-drawer">
+            <div className="v2-gh-drawer-top">
+              <span className="v2-gh-drawer-heading">GitHub Queue</span>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Close GitHub Queue"
+                onClick={() => setV2QueueDrawerOpen(false)}
+              >
+                <X size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+              </button>
+            </div>
+            <div className="v2-gh-drawer-body">{queueColumnSection}</div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

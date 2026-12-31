@@ -7,7 +7,15 @@ import type {
 } from '../api';
 
 export type ThemeMode = 'system' | 'dark' | 'light';
-export type MainMode = 'board' | 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
+export type UiVersion = 'v1' | 'v2';
+export type MainMode =
+  | 'board'
+  | 'inbox'
+  | 'task'
+  | 'agents'
+  | 'memory'
+  | 'workflows'
+  | 'settings';
 export type TaskTabKey =
   | 'chat'
   | 'workflows'
@@ -24,6 +32,7 @@ export interface DraftWorkflowStep {
 }
 
 export const THEME_STORAGE_KEY = 'owlery.theme';
+export const UI_VERSION_STORAGE_KEY = 'owlery.uiVersion';
 export const ACTIVE_PROJECT_STORAGE_KEY = 'owlery.activeProjectId';
 export const NOTIFICATIONS_STORAGE_KEY = 'owlery.notificationsEnabled';
 export const ACTIVITY_LOG_LIMIT = 30;
@@ -52,6 +61,26 @@ export function readInitialTheme(): ThemeMode {
     // Ignore storage errors.
   }
   return 'system';
+}
+
+export function readInitialUiVersion(): UiVersion {
+  try {
+    const param = new URLSearchParams(window.location.search).get('ui');
+    if (param === 'v2' || param === 'v1') {
+      return param;
+    }
+  } catch {
+    // Ignore location/URL errors.
+  }
+  try {
+    const raw = window.localStorage.getItem(UI_VERSION_STORAGE_KEY);
+    if (raw === 'v2' || raw === 'v1') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'v1';
 }
 
 export function readInitialNotificationsEnabled(): boolean {
