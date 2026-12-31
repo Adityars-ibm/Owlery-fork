@@ -24,7 +24,6 @@ import {
   Trash2,
   Unlink,
   UserCheck,
-  Users,
   X,
   XCircle,
   Zap,
@@ -33,7 +32,6 @@ import {
   advanceTaskWorkflow,
   attachTaskWorkflow,
   cancelTaskWorkflow,
-  completeTaskWorkflow,
   detachTaskWorkflow,
   pauseTaskWorkflow,
   removeQueuedTaskWorkflow,
@@ -97,6 +95,9 @@ function makeCustomStep(agent: string): CustomStepDraft {
     agent,
     instruction: '',
     gate: 'auto',
+    ephemeral: false,
+    role_prompt: '',
+    fresh_session: false,
   };
 }
 
@@ -104,8 +105,6 @@ function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
       return 'Needs You';
-    case 'orchestrator':
-      return 'Orchestrator';
     default:
       return 'Auto';
   }
@@ -115,8 +114,6 @@ function statusLabel(status: TaskWorkflowStatus | TaskWorkflowStepStatus): strin
   switch (status) {
     case 'waiting_approval':
       return 'Waiting Approval';
-    case 'waiting_orchestrator':
-      return 'Waiting Orchestrator';
     default:
       return status.charAt(0).toUpperCase() + status.slice(1);
   }
@@ -130,7 +127,6 @@ function statusBadgeClass(status: TaskWorkflowStatus | TaskWorkflowStepStatus): 
       return 'badge-info';
     case 'paused':
     case 'waiting_approval':
-    case 'waiting_orchestrator':
       return 'badge-warning';
     case 'completed':
       return 'badge-completed';
@@ -185,8 +181,6 @@ function StepStatusIcon({
       return <XCircle size={size} strokeWidth={ICON_STROKE} />;
     case 'waiting_approval':
       return <UserCheck size={size} strokeWidth={ICON_STROKE} />;
-    case 'waiting_orchestrator':
-      return <Users size={size} strokeWidth={ICON_STROKE} />;
     case 'skipped':
       return <FastForward size={size} strokeWidth={ICON_STROKE} />;
     case 'paused':
@@ -208,8 +202,6 @@ function GateIcon({
   switch (gate) {
     case 'approval':
       return <UserCheck size={size} strokeWidth={ICON_STROKE} />;
-    case 'orchestrator':
-      return <Users size={size} strokeWidth={ICON_STROKE} />;
     default:
       return <Zap size={size} strokeWidth={ICON_STROKE} />;
   }
@@ -246,31 +238,6 @@ function FlowchartNodeView({
       <div className={`twf-node twf-node-start status-${node.status}`}>
         <Play size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
         <span>{node.label}</span>
-      </div>
-    );
-  }
-
-  if (node.kind === 'review') {
-    const className = [
-      'twf-node',
-      'twf-node-review',
-      `status-${node.status}`,
-      node.isCurrent ? 'is-current' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    return (
-      <div className={className} title={statusLabel(node.status)}>
-        <div className="twf-node-head">
-          <span className="twf-node-title">
-            <Users size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            <span>{node.label}</span>
-          </span>
-          <StepStatusIcon status={node.status} />
-        </div>
-        <div className="twf-node-meta">
-          <span>{statusLabel(node.status)}</span>
-        </div>
       </div>
     );
   }
@@ -323,6 +290,15 @@ function FlowchartNodeView({
         </span>
       </div>
       <div className="twf-node-meta">
+        {step?.ephemeral ? (
+          <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
+            0-context
+          </span>
+        ) : step?.fresh_session ? (
+          <span className="wf-ephemeral-badge" title="Runs in a fresh session">
+            fresh
+          </span>
+        ) : null}
         <span className={`wf-gate-badge gate-${gate}`}>
           <GateIcon gate={gate} />
           {gateLabel(gate)}
@@ -358,6 +334,15 @@ function StepInspector({
         </div>
 
         <div className="twf-step-inspector-meta">
+          {step.ephemeral ? (
+            <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
+              0-context
+            </span>
+          ) : step.fresh_session ? (
+            <span className="wf-ephemeral-badge" title="Runs in a fresh session">
+              fresh session
+            </span>
+          ) : null}
           <span className={`wf-gate-badge gate-${step.gate}`}>
             <GateIcon gate={step.gate} />
             {gateLabel(step.gate)}
@@ -388,6 +373,13 @@ function StepInspector({
           {step.instruction || 'No instruction provided for this step.'}
         </p>
       </div>
+
+      {step.ephemeral && step.role_prompt && (
+        <div className="twf-step-inspector-section">
+          <span className="twf-step-inspector-label">Role Prompt</span>
+          <p className="twf-step-inspector-text">{step.role_prompt}</p>
+        </div>
+      )}
 
       {step.summary && (
         <div className="twf-step-inspector-section">
@@ -462,12 +454,11 @@ export function TaskWorkflowsTab({
   );
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>(workflows[0]?.id ?? '');
   const [customName, setCustomName] = useState('');
-  const [customFinalReview, setCustomFinalReview] = useState(false);
   const [customMaxLoops, setCustomMaxLoops] = useState('2');
   const [customMaxCost, setCustomMaxCost] = useState('');
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
   const [customSteps, setCustomSteps] = useState<CustomStepDraft[]>(() => [
-    makeCustomStep(agents[0]?.name ?? 'builder'),
+    makeCustomStep(agents[0]?.name ?? 'engineer'),
   ]);
   const [attaching, setAttaching] = useState(false);
 
@@ -524,11 +515,10 @@ export function TaskWorkflowsTab({
     setAttachMode(workflows.length > 0 ? 'saved' : 'custom');
     setSelectedWorkflowId(workflows[0]?.id ?? '');
     setCustomName('');
-    setCustomFinalReview(false);
     setCustomMaxLoops('2');
     setCustomMaxCost('');
     setSaveAsTemplate(false);
-    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'builder')]);
+    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'engineer')]);
   }, [attachOpen, task.id]);
 
   useEffect(() => {
@@ -671,7 +661,7 @@ export function TaskWorkflowsTab({
   };
 
   const handleAddCustomStep = () => {
-    setCustomSteps((prev) => [...prev, makeCustomStep(agents[0]?.name ?? 'builder')]);
+    setCustomSteps((prev) => [...prev, makeCustomStep(agents[0]?.name ?? 'engineer')]);
   };
 
   const handleUpdateCustomStep = (stepId: string, patch: Partial<WorkflowStepDef>) => {
@@ -712,6 +702,9 @@ export function TaskWorkflowsTab({
             agent: s.agent.trim(),
             gate: s.gate,
             ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
+            ...(s.ephemeral ? { ephemeral: true } : {}),
+            ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
+            ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
           }))
           .filter((s) => s.agent.length > 0);
         if (cleanSteps.length === 0) return;
@@ -724,7 +717,6 @@ export function TaskWorkflowsTab({
 
         wf = await attachTaskWorkflow(task.id, {
           name: trimmedName || 'Custom Workflow',
-          final_orchestrator_review: customFinalReview,
           max_loops: parseMaxLoops(customMaxLoops),
           max_cost_usd: parseOptionalFloat(customMaxCost),
           steps: cleanSteps,
@@ -853,9 +845,7 @@ export function TaskWorkflowsTab({
         )}
 
         {isControllable &&
-          (wf.status === 'waiting_approval' ||
-            wf.status === 'waiting_orchestrator' ||
-            wf.status === 'paused') && (
+          (wf.status === 'waiting_approval' || wf.status === 'paused') && (
             <button
               type="button"
               className={`btn btn-sm${wf.status === 'paused' ? '' : ' btn-primary'}`}
@@ -876,7 +866,6 @@ export function TaskWorkflowsTab({
         {isControllable &&
           (wf.status === 'running' ||
             wf.status === 'waiting_approval' ||
-            wf.status === 'waiting_orchestrator' ||
             wf.status === 'paused') && (
             <button
               type="button"
@@ -895,28 +884,9 @@ export function TaskWorkflowsTab({
             </button>
           )}
 
-        {isControllable && wf.status === 'waiting_orchestrator' && (
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            disabled={isBusy}
-            onClick={() =>
-              void runWorkflowAction(`${prefix}complete`, () => completeTaskWorkflow(task.id), true)
-            }
-          >
-            {busyKey === `${prefix}complete` ? (
-              <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-            ) : (
-              <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-            )}
-            Complete
-          </button>
-        )}
-
         {isControllable &&
           (wf.status === 'running' ||
             wf.status === 'waiting_approval' ||
-            wf.status === 'waiting_orchestrator' ||
             wf.status === 'paused') && (
             <button
               type="button"
@@ -1193,12 +1163,6 @@ export function TaskWorkflowsTab({
                       ))}
                     </div>
                     <div className="wf-card-badges">
-                      {selectedWorkflow.final_orchestrator_review && (
-                        <span className="wf-lead-badge">
-                          <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          Orchestrator Review
-                        </span>
-                      )}
                       <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
                       {selectedWorkflow.max_cost_usd !== null && (
                         <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
@@ -1221,34 +1185,36 @@ export function TaskWorkflowsTab({
               </div>
             ) : (
               <div className="wf-attach-body">
-                <div className="form-row-2">
-                  <input
-                    className="input"
-                    placeholder={
-                      saveAsTemplate
-                        ? 'Workflow name (required to save)'
-                        : 'Workflow name (e.g. Quick Bugfix)'
-                    }
-                    aria-invalid={missingTemplateName}
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                  />
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={customFinalReview}
-                      onChange={(e) => setCustomFinalReview(e.target.checked)}
-                    />
-                    <span>Final Orchestrator Review</span>
-                  </label>
-                </div>
+                <input
+                  className="input"
+                  placeholder={
+                    saveAsTemplate
+                      ? 'Workflow name (required to save)'
+                      : 'Workflow name (e.g. Quick Bugfix)'
+                  }
+                  aria-invalid={missingTemplateName}
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                />
 
                 <div className="wf-step-rows">
                   {customSteps.map((step, idx) => (
                     <div key={step.id} className="wf-step-row compact">
                       <div className="wf-step-row-top">
                         <span className="wf-step-index">{idx + 1}</span>
-                        {agents.length > 0 ? (
+                        {step.ephemeral || agents.length === 0 ? (
+                          <input
+                            className="input input-mono wf-step-agent-field"
+                            aria-label={`Custom step ${idx + 1} agent name`}
+                            placeholder={
+                              step.ephemeral ? 'e.g. research-pass / security-audit' : 'Agent name'
+                            }
+                            value={step.agent}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            }
+                          />
+                        ) : (
                           <SelectDropdown
                             className="wf-step-agent-field"
                             ariaLabel={`Custom step ${idx + 1} agent`}
@@ -1256,16 +1222,6 @@ export function TaskWorkflowsTab({
                             options={agents.map((a) => ({ value: a.name, label: `@${a.name}` }))}
                             onChange={(nextAgent) =>
                               handleUpdateCustomStep(step.id, { agent: nextAgent })
-                            }
-                          />
-                        ) : (
-                          <input
-                            className="input input-mono wf-step-agent-field"
-                            aria-label={`Custom step ${idx + 1} agent name`}
-                            placeholder="Agent name"
-                            value={step.agent}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { agent: e.target.value })
                             }
                           />
                         )}
@@ -1276,7 +1232,6 @@ export function TaskWorkflowsTab({
                           options={[
                             { value: 'auto', label: 'Auto' },
                             { value: 'approval', label: 'Needs You' },
-                            { value: 'orchestrator', label: 'Orchestrator' },
                           ]}
                           onChange={(nextGate) =>
                             handleUpdateCustomStep(step.id, {
@@ -1322,6 +1277,46 @@ export function TaskWorkflowsTab({
                           handleUpdateCustomStep(step.id, { instruction: e.target.value })
                         }
                       />
+                      <div className="wf-step-options-row">
+                        <label className="checkbox-row wf-step-option-toggle">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(step.ephemeral)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              handleUpdateCustomStep(step.id, {
+                                ephemeral: checked,
+                                ...(checked ? { fresh_session: false } : {}),
+                              });
+                            }}
+                          />
+                          <span>Fresh (0-context)</span>
+                        </label>
+                        {!step.ephemeral && (
+                          <label className="checkbox-row wf-step-option-toggle">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(step.fresh_session)}
+                              onChange={(e) =>
+                                handleUpdateCustomStep(step.id, { fresh_session: e.target.checked })
+                              }
+                            />
+                            <span>Fresh session</span>
+                          </label>
+                        )}
+                      </div>
+                      {step.ephemeral && (
+                        <textarea
+                          className="textarea wf-step-role-prompt-input"
+                          rows={2}
+                          aria-label={`Custom step ${idx + 1} ephemeral role prompt`}
+                          placeholder="Optional role prompt for this zero-context session..."
+                          value={step.role_prompt ?? ''}
+                          onChange={(e) =>
+                            handleUpdateCustomStep(step.id, { role_prompt: e.target.value })
+                          }
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1449,8 +1444,8 @@ export function TaskWorkflowsTab({
           </div>
           <h4 className="twf-empty-title">No workflows attached yet</h4>
           <p className="twf-empty-desc">
-            Workflows coordinate multi-agent steps in sequence with optional approval or
-            orchestrator gates and automatic loop-back retries.
+            Workflows coordinate multi-agent steps in sequence with optional approval gates
+            and automatic loop-back retries.
           </p>
           {task.status === 'open' && (
             <button
@@ -1581,8 +1576,7 @@ export function TaskWorkflowsTab({
                       >
                         {wf.status === 'running' ? (
                           <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                        ) : wf.status === 'waiting_approval' ||
-                          wf.status === 'waiting_orchestrator' ? (
+                        ) : wf.status === 'waiting_approval' ? (
                           <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         ) : (
                           <span className="dot" />
@@ -1623,17 +1617,6 @@ export function TaskWorkflowsTab({
                           <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
                             cap <BobcoinIcon size={ICON_SIZE.xs} />
                             {wf.max_cost_usd.toFixed(2)}
-                          </span>
-                        </>
-                      )}
-                      {wf.final_orchestrator_review && (
-                        <>
-                          <span className="twf-card-meta-sep" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="wf-lead-badge">
-                            <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                            Orchestrator Review
                           </span>
                         </>
                       )}

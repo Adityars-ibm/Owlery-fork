@@ -300,35 +300,17 @@ export function Runs({
             const isLoadingDetails = loadingDetailIds.has(run.id);
             const detailError = detailErrorById[run.id];
 
-            const isOrchestrator = run.actor_type === 'orchestrator' || (!run.actor_type && !run.agent_id);
             const agent = run.agent_id ? agentMap.get(run.agent_id) : undefined;
-            const actorLabel = isOrchestrator
-              ? run.actor_name || 'orchestrator'
-              : agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
+            const actorLabel = agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
             const isActive = run.status === 'queued' || run.status === 'running';
             const canCancel = isActive;
             const canRetry =
               Boolean(onRetryRun) &&
-              (isOrchestrator
-                ? run.status === 'failed'
-                : Boolean(run.agent_id) && (run.status === 'failed' || run.status === 'cancelled'));
+              Boolean(run.agent_id) &&
+              (run.status === 'failed' || run.status === 'cancelled');
             const isCancelling = cancellingId === run.id;
             const isRetrying = retryingId === run.id;
             const linkedTask = run.task_id ? taskMap.get(run.task_id) : undefined;
-
-            let formattedActions: string | null = null;
-            if (isOrchestrator && outputText) {
-              try {
-                const parsed = JSON.parse(outputText) as { actions?: Array<{ type: string }> };
-                if (Array.isArray(parsed.actions)) {
-                  formattedActions = parsed.actions
-                    .map((a, idx) => `${idx + 1}. ${a.type}: ${JSON.stringify(a)}`)
-                    .join('\n');
-                }
-              } catch {
-                formattedActions = null;
-              }
-            }
 
             return (
               <div key={run.id} className="card run-card">
@@ -347,13 +329,7 @@ export function Runs({
                       )}
                     </span>
 
-                    <span className="run-agent">
-                      {isOrchestrator ? actorLabel : `@${actorLabel}`}
-                    </span>
-
-                    {isOrchestrator && (
-                      <span className="badge badge-info badge-mono">orchestrator</span>
-                    )}
+                    <span className="run-agent">@{actorLabel}</span>
 
                     {run.task_id === null ? (
                       <span className="badge badge-warning badge-mono" title="Project-level run (no task room)">
@@ -472,10 +448,8 @@ export function Runs({
 
                         {outputText && (
                           <div>
-                            <div className="run-detail-label">
-                              {formattedActions ? 'Orchestrator Actions' : 'Output'}
-                            </div>
-                            <pre className="run-pre">{formattedActions ?? outputText}</pre>
+                            <div className="run-detail-label">Output</div>
+                            <pre className="run-pre">{outputText}</pre>
                           </div>
                         )}
                       </>

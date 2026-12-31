@@ -141,7 +141,10 @@ export function InboxView({
   );
 
   const batchApprovable = useMemo(
-    () => pendingApprovals.filter((a) => a.kind !== 'guardrail_budget'),
+    () =>
+      pendingApprovals.filter(
+        (a) => a.kind !== 'guardrail_budget' && a.kind !== 'workflow_proposal'
+      ),
     [pendingApprovals]
   );
 
@@ -229,10 +232,11 @@ export function InboxView({
     const targetName = item.next_agent ? cleanHandle(item.next_agent) : requesterName;
     const noteValue = notesById[item.id] ?? '';
     const hasNote = noteValue.trim().length > 0;
-    const isWorkflowApproval = item.workflow_step_index != null;
+    const isWorkflowProposal = item.kind === 'workflow_proposal';
+    const isWorkflowApproval = !isWorkflowProposal && item.workflow_step_index != null;
     const isBudgetGuardrail = item.kind === 'guardrail_budget';
-    const isGuardrail = isBudgetGuardrail || item.kind === 'guardrail_wakes';
-    const isStandardApproval = !isWorkflowApproval && !isGuardrail;
+    const isGuardrail = isBudgetGuardrail;
+    const isStandardApproval = !isWorkflowApproval && !isWorkflowProposal && !isGuardrail;
     const isGitHubRequester = requesterName.toLowerCase() === 'github';
     const isBusy = decidingId === item.id;
     const isDisabled = isBusy || batchApproving;
@@ -333,13 +337,13 @@ export function InboxView({
                   </div>
                 )}
               </div>
-            ) : item.kind === 'guardrail_wakes' ? (
+            ) : isWorkflowProposal ? (
               <div className="approval-handoff-inline">
                 <span className="approval-handoff-label">
                   On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 </span>
                 <span className="approval-handoff-prompt">
-                  Resets consecutive wake counter to 0 and resumes the Task Orchestrator.
+                  Starts the proposed workflow immediately on this task.
                 </span>
               </div>
             ) : (
@@ -376,17 +380,21 @@ export function InboxView({
               />
               <div className="approval-decision-footer">
                 <span className="approval-decision-hint">
-                  {isWorkflowApproval
+                  {isWorkflowProposal
                     ? hasNote
-                      ? `Send Back to Revise re-runs this step with your feedback.`
-                      : 'Approve to continue, Skip Step to move on, Dismiss to pause, or add feedback to revise.'
-                    : isStandardApproval
-                      ? isGitHubRequester
-                        ? 'Dismiss closes this alert silently, or Approve & Continue.'
-                        : hasNote
-                          ? `Note will wake @${requesterName} to revise if requesting changes.`
-                          : 'Dismiss closes silently, or add a note to request changes.'
-                      : 'Reject to keep paused, or Approve & Continue.'}
+                      ? `Reject sends your feedback back to @${requesterName}; Approve starts the workflow.`
+                      : 'Approve to start this workflow, or Reject (with optional feedback note).'
+                    : isWorkflowApproval
+                      ? hasNote
+                        ? `Send Back to Revise re-runs this step with your feedback.`
+                        : 'Approve to continue, Skip Step to move on, Dismiss to pause, or add feedback to revise.'
+                      : isStandardApproval
+                        ? isGitHubRequester
+                          ? 'Dismiss closes this alert silently, or Approve & Continue.'
+                          : hasNote
+                            ? `Note will wake @${requesterName} to revise if requesting changes.`
+                            : 'Dismiss closes silently, or add a note to request changes.'
+                        : 'Reject to keep paused, or Approve & Continue.'}
                 </span>
                 <div className="approval-decision-actions">
                   {isWorkflowApproval ? (
@@ -489,7 +497,7 @@ export function InboxView({
                     ) : (
                       <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
                     )}
-                    Approve & Continue
+                    {isWorkflowProposal ? 'Approve & Start Workflow' : 'Approve & Continue'}
                   </button>
                 </div>
               </div>

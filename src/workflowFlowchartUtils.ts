@@ -17,12 +17,11 @@ export const ACTIVE_WORKFLOW_STATUSES: ReadonlySet<TaskWorkflowStatus> =
     'running',
     'paused',
     'waiting_approval',
-    'waiting_orchestrator',
   ]);
 
 export interface FlowchartNode {
   id: string;
-  kind: 'start' | 'step' | 'review' | 'end';
+  kind: 'start' | 'step' | 'end';
   label: string;
   status: TaskWorkflowStepStatus | TaskWorkflowStatus;
   isCurrent: boolean;
@@ -82,11 +81,7 @@ function edgeStateForStatus(
   if (status === 'failed') {
     return 'failed';
   }
-  if (
-    status === 'running' ||
-    status === 'waiting_approval' ||
-    status === 'waiting_orchestrator'
-  ) {
+  if (status === 'running' || status === 'waiting_approval') {
     return 'active';
   }
   return 'pending';
@@ -107,14 +102,6 @@ function endNodeLabel(status: TaskWorkflowStatus): string {
 
 export function buildWorkflowFlowchart(workflow: TaskWorkflow): WorkflowFlowchartModel {
   const isTerminal = TERMINAL_WORKFLOW_STATUSES.has(workflow.status);
-  const allStepsFinished = workflow.steps.every(
-    (step) => step.status === 'completed' || step.status === 'skipped'
-  );
-  const isWaitingReview =
-    workflow.final_orchestrator_review &&
-    workflow.status === 'waiting_orchestrator' &&
-    allStepsFinished;
-
   const isQueued = workflow.status === 'queued';
   const nodes: FlowchartNode[] = [
     {
@@ -130,7 +117,6 @@ export function buildWorkflowFlowchart(workflow: TaskWorkflow): WorkflowFlowchar
     const step = workflow.steps[i];
     const isCurrent =
       !isQueued &&
-      !isWaitingReview &&
       i === workflow.current_step_index &&
       workflow.status !== 'completed' &&
       workflow.status !== 'cancelled';
@@ -143,22 +129,6 @@ export function buildWorkflowFlowchart(workflow: TaskWorkflow): WorkflowFlowchar
       isCurrent,
       stepIndex: i,
       step,
-    });
-  }
-
-  if (workflow.final_orchestrator_review) {
-    const reviewStatus: TaskWorkflowStepStatus = isWaitingReview
-      ? 'waiting_orchestrator'
-      : workflow.status === 'completed'
-        ? 'completed'
-        : 'pending';
-
-    nodes.push({
-      id: 'review',
-      kind: 'review',
-      label: 'Orchestrator Review',
-      status: reviewStatus,
-      isCurrent: isWaitingReview,
     });
   }
 
@@ -199,9 +169,7 @@ export function buildWorkflowFlowchart(workflow: TaskWorkflow): WorkflowFlowchar
           enabled: true,
           loopCount: workflow.loop_count,
           maxLoops: workflow.max_loops,
-          fromNodeId: workflow.final_orchestrator_review
-            ? 'review'
-            : `step-${workflow.steps.length - 1}`,
+          fromNodeId: `step-${workflow.steps.length - 1}`,
           toNodeId: 'step-0',
         }
       : null;
@@ -391,13 +359,15 @@ export function buildRestartWorkflowInput(
 
   return {
     name: workflow.name,
-    final_orchestrator_review: workflow.final_orchestrator_review,
     max_loops: workflow.max_loops,
     max_cost_usd: workflow.max_cost_usd,
     steps: workflow.steps.map((s) => ({
       agent: s.agent,
       gate: s.gate,
       ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
+      ...(s.ephemeral ? { ephemeral: true } : {}),
+      ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
+      ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
     })),
     ...runFlags,
   };

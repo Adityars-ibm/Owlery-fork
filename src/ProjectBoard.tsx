@@ -40,7 +40,12 @@ import {
 } from './api';
 import { BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
 import { SelectDropdown } from './SelectDropdown';
-import { getPendingCiLabel, hasUnaddressedChangesRequested } from './prStatusUtils';
+import {
+  getPendingCiLabel,
+  hasReReviewRequested,
+  hasUnaddressedChangesRequested,
+  isExternalPrTask,
+} from './prStatusUtils';
 import './project-board.css';
 
 interface ProjectBoardProps {
@@ -429,11 +434,19 @@ export function ProjectBoard({
       }
       const pending = pendingApprovalsByTaskId.get(task.id) ?? 0;
       const prStatus = prStatusByTaskId[task.id] ?? null;
-      const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
-      const ciFailing = prStatus?.ciSummary === 'failing';
+      const isExternalPr = isExternalPrTask(task, prStatus);
+      const unaddressedCount = isExternalPr ? 0 : (prStatus?.unaddressedCommentCount ?? 0);
+      const ciFailing = !isExternalPr && prStatus?.ciSummary === 'failing';
       const unaddressedChangesRequested = hasUnaddressedChangesRequested(task, prStatus);
+      const reReviewRequested = hasReReviewRequested(task, prStatus);
 
-      if (pending > 0 || unaddressedCount > 0 || ciFailing || unaddressedChangesRequested) {
+      if (
+        pending > 0 ||
+        unaddressedCount > 0 ||
+        ciFailing ||
+        unaddressedChangesRequested ||
+        reReviewRequested
+      ) {
         needsYou.push(task);
       } else {
         inProgress.push(task);
@@ -545,7 +558,7 @@ export function ProjectBoard({
           `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
           pr.author ? `Author: @${pr.author}` : '',
           !shouldAddress
-            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or delegate builder to modify this PR.'
+            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or modify this PR.'
             : '',
           pr.body.trim() ? `\n${pr.body.trim()}` : '',
         ].filter(Boolean);
@@ -1234,10 +1247,13 @@ export function ProjectBoard({
                   {needsYouTasks.map((task) => {
                   const pending = pendingApprovalsByTaskId.get(task.id) ?? 0;
                   const prStatus = prStatusByTaskId[task.id] ?? null;
-                  const unaddressedCount = prStatus?.unaddressedCommentCount ?? 0;
+                  const isExternalPr = isExternalPrTask(task, prStatus);
+                  const unaddressedCount = isExternalPr ? 0 : (prStatus?.unaddressedCommentCount ?? 0);
                   const latestComment = latestCommentFromStatus(prStatus);
                   const changesRequested =
+                    !isExternalPr &&
                     prStatus?.reviewDecision?.toUpperCase() === 'CHANGES_REQUESTED';
+                  const reReviewRequested = hasReReviewRequested(task, prStatus);
                   const isBusy = busyCommentTaskId === task.id;
                   const wfSummary = workflowStepSummary(task.workflow);
 
@@ -1274,6 +1290,9 @@ export function ProjectBoard({
                         {renderCiBadge(prStatus)}
                         {changesRequested && (
                           <span className="pb-pill danger">Changes Requested</span>
+                        )}
+                        {reReviewRequested && (
+                          <span className="pb-pill accent">Re-review Requested</span>
                         )}
                       </div>
 
@@ -1377,7 +1396,7 @@ export function ProjectBoard({
                   const actorLabel = activeRun
                     ? activeRun.actor_name ||
                       (activeRun.agent_id ? agentNameById.get(activeRun.agent_id) : null) ||
-                      (activeRun.actor_type === 'orchestrator' ? 'Orchestrator' : 'Agent')
+                      'Agent'
                     : null;
                   const liveActivity = activeRun ? runActivityByRunId[activeRun.id] : null;
 

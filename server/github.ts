@@ -89,6 +89,9 @@ export interface PrStatusSnapshot {
   headRefOid: string | null
   author?: string
   isOwnPr?: boolean | null
+  requestedReviewers?: string[]
+  reviewRequestedFromMe?: boolean
+  reReviewRequested?: boolean
   ciSummary: CiSummary
   checks: PrCheck[]
   failedChecks: PrCheck[]
@@ -545,6 +548,33 @@ function parseComments(raw: unknown): PrComment[] {
     }))
 }
 
+function parseReviewRequestLogins(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const logins: string[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const nested =
+      rec.requestedReviewer && typeof rec.requestedReviewer === 'object'
+        ? (rec.requestedReviewer as Record<string, unknown>)
+        : null
+    const rawLogin =
+      typeof rec.login === 'string'
+        ? rec.login
+        : typeof nested?.login === 'string'
+          ? nested.login
+          : ''
+    const login = rawLogin.trim()
+    if (!login) continue
+    const key = login.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    logins.push(login)
+  }
+  return logins
+}
+
 function findLatestChangesRequestedReview(reviews: PrReview[]): PrReview | null {
   const matches = reviews.filter((r) => r.state.toUpperCase() === 'CHANGES_REQUESTED')
   if (matches.length === 0) return null
@@ -948,7 +978,7 @@ export async function fetchPrStatus(
     'view',
     prUrlOrNumber,
     '--json',
-    'number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,headRefOid,author,statusCheckRollup,reviews,comments',
+    'number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,headRefOid,author,reviewRequests,statusCheckRollup,reviews,comments',
   ]
 
   const { stdout } = await execFn(ghBin, args, { cwd: repoPath, timeout: DEFAULT_TIMEOUT_MS })
@@ -1029,6 +1059,7 @@ export async function fetchPrStatus(
     baseRefName: typeof raw.baseRefName === 'string' ? raw.baseRefName : '',
     headRefOid: headSha,
     author: extractAuthor(raw.author),
+    requestedReviewers: parseReviewRequestLogins(raw.reviewRequests),
     ciSummary,
     checks,
     failedChecks,
@@ -1051,12 +1082,13 @@ interface PrFingerprint {
   reviewDecision: string | null
   latestChangesRequestedReviewId: string | null
   unaddressedKey: string
+  reviewRequestedFromMe: boolean
 }
 
 function buildFingerprintKey(
   fp: Omit<PrFingerprint, 'key'>,
 ): string {
-  return `${fp.state}|${fp.failedKey}|${fp.reviewDecision ?? ''}|${fp.latestChangesRequestedReviewId ?? ''}|${fp.unaddressedKey}`
+  return `${fp.state}|${fp.failedKey}|${fp.reviewDecision ?? ''}|${fp.latestChangesRequestedReviewId ?? ''}|${fp.unaddressedKey}|${fp.reviewRequestedFromMe ? '1' : '0'}`
 }
 
 function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprint | null {
@@ -1071,6 +1103,7 @@ function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprin
       reviewDecision,
       latestChangesRequestedReviewId,
       unaddressedKey,
+      reviewRequestedFromMe,
     } = rec
     if (typeof state !== 'string') return null
     if (typeof failedKey !== 'string') return null
@@ -1088,6 +1121,7 @@ function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprin
       reviewDecision,
       latestChangesRequestedReviewId,
       unaddressedKey,
+      reviewRequestedFromMe: reviewRequestedFromMe === true,
     }
     return {
       ...base,
@@ -1105,6 +1139,7 @@ function serializeFingerprint(fp: PrFingerprint): string {
     reviewDecision: fp.reviewDecision,
     latestChangesRequestedReviewId: fp.latestChangesRequestedReviewId,
     unaddressedKey: fp.unaddressedKey,
+    reviewRequestedFromMe: fp.reviewRequestedFromMe,
   })
 }
 
@@ -1125,17 +1160,37 @@ function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
     .map((c) => `${c.kind}:${c.id || c.createdAt}`)
     .sort()
     .join(',')
+  const reviewRequestedFromMe = Boolean(snapshot.reviewRequestedFromMe)
   const base = {
     state,
     failedKey,
     reviewDecision,
     latestChangesRequestedReviewId,
     unaddressedKey,
+    reviewRequestedFromMe,
   }
   return {
     ...base,
     key: buildFingerprintKey(base),
   }
+}
+
+function resolveReviewRequestFlags(
+  snapshot: PrStatusSnapshot,
+  currentUser: string | null,
+): { reviewRequestedFromMe: boolean; reReviewRequested: boolean } {
+  const userNorm = typeof currentUser === 'string' ? currentUser.trim().toLowerCase() : ''
+  const reviewRequestedFromMe = Array.isArray(snapshot.requestedReviewers)
+    ? userNorm !== '' && snapshot.requestedReviewers.some((l) => l.trim().toLowerCase() === userNorm)
+    : Boolean(snapshot.reviewRequestedFromMe)
+  const hasMyPriorReview =
+    userNorm !== '' &&
+    (snapshot.reviews ?? []).some((r) => r.author.trim().toLowerCase() === userNorm)
+  const reReviewRequested =
+    typeof snapshot.reReviewRequested === 'boolean'
+      ? snapshot.reReviewRequested
+      : reviewRequestedFromMe && hasMyPriorReview
+  return { reviewRequestedFromMe, reReviewRequested }
 }
 
 function resolveIsOwnPr(
@@ -1556,6 +1611,35 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         }),
       })
     }
+
+    // 5. Re-review requested on external PR
+    const isNewReReviewRequested =
+      isExternalPr &&
+      isOpenPr &&
+      Boolean(snapshot.reReviewRequested) &&
+      !(prev?.reviewRequestedFromMe ?? false)
+    if (isNewReReviewRequested) {
+      const title = `Re-review requested on ${prLabel}`
+      const authorLabel = snapshot.author ? `@${snapshot.author}` : 'PR author'
+      postTaskSystemMessage(
+        projectId,
+        taskId,
+        `${authorLabel} requested your re-review on ${prLabel}${snapshot.headRefOid ? ` (head \`${snapshot.headRefOid.slice(0, 7)}\`)` : ''}.`,
+      )
+      emitNotification({
+        project_id: projectId,
+        task_id: taskId,
+        kind: 'pr_review_requested',
+        title,
+        body: `${authorLabel} asked you to re-review ${prLabel}.`,
+        dedupe_key: `pr_review_requested:${taskId}:${snapshot.headRefOid ?? snapshot.reviews.length}`,
+        metadata_json: JSON.stringify({
+          pr_number: snapshot.number,
+          pr_url: snapshot.url,
+          task_title: taskTitle,
+        }),
+      })
+    }
   }
 
   async function refreshTask(taskId: string): Promise<PrStatusSnapshot | null> {
@@ -1581,9 +1665,15 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
       }
       const seenCutoff = currentTask.pr_comments_seen_at ?? currentTask.created_at
       const isOwnPr = resolveIsOwnPr(rawSnapshot.author, currentUser)
+      const { reviewRequestedFromMe, reReviewRequested } = resolveReviewRequestFlags(
+        rawSnapshot,
+        currentUser,
+      )
       const snapshot: PrStatusSnapshot = {
         ...applyUnaddressedToSnapshot(rawSnapshot, seenCutoff, currentUser),
         isOwnPr,
+        reviewRequestedFromMe,
+        reReviewRequested,
       }
       cache.set(task.id, snapshot)
       emit({

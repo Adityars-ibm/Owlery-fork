@@ -145,7 +145,6 @@
 }
 
 .task-header-wf-pill.status-waiting_approval,
-.task-header-wf-pill.status-waiting_orchestrator,
 .task-header-wf-pill.status-paused {
   border-color: var(--warning-border);
   background: var(--warning-soft);
@@ -154,8 +153,6 @@
 
 .task-header-wf-pill.status-waiting_approval .task-header-wf-name,
 .task-header-wf-pill.status-waiting_approval .task-header-wf-meta,
-.task-header-wf-pill.status-waiting_orchestrator .task-header-wf-name,
-.task-header-wf-pill.status-waiting_orchestrator .task-header-wf-meta,
 .task-header-wf-pill.status-paused .task-header-wf-name,
 .task-header-wf-pill.status-paused .task-header-wf-meta {
   color: var(--warning);

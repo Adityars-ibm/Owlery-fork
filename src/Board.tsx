@@ -20,7 +20,6 @@ import {
   Inbox,
   Loader2,
   MessageSquare,
-  MessagesSquare,
   RotateCcw,
   Send,
   SkipForward,
@@ -37,21 +36,18 @@ import {
   type Agent,
   type Approval,
   type Message,
-  type MessageChannel,
   type Run,
   type Task,
 } from './api';
 import { Markdown } from './Markdown';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
 import './ux-enhancements.css';
-import './orchestrator-chat.css';
 
 interface BoardProps {
   projectId: string;
   projectPath?: string;
   task: Task;
   taskCostUsd?: number;
-  channel: MessageChannel;
   messages: Message[];
   agents: Agent[];
   taskRuns: Run[];
@@ -62,7 +58,6 @@ interface BoardProps {
   focusComposerToken?: number;
   reopeningTask?: boolean;
   onReopenTask?: () => void;
-  onSwitchToUserChat?: () => void;
   onCancelRun: (runId: string) => void | Promise<void>;
   onRetryRun?: (runId: string) => void | Promise<void>;
   onDecideApproval?: (
@@ -177,8 +172,63 @@ function extractFailedAgentName(body: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-function isOrchestratorFailureMessage(body: string): boolean {
-  return /^Orchestrator paused due to error:/i.test(body);
+function parseMentions(body: string): string[] {
+  const stripped = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ');
+  const mentions: string[] = [];
+  const seen = new Set<string>();
+  const regex = /(?:^|[\s([{"'.,;:!?])@([a-zA-Z0-9_-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(stripped)) !== null) {
+    const name = match[1].toLowerCase();
+    if (!seen.has(name)) {
+      seen.add(name);
+      mentions.push(name);
+    }
+  }
+  return mentions;
+}
+
+interface MentionQueryState {
+  start: number;
+  end: number;
+  query: string;
+}
+
+const MENTION_TRIGGER_RE = /(?:^|\s)@([a-zA-Z0-9_-]*)$/;
+
+function detectMentionQuery(value: string, cursorPos: number): MentionQueryState | null {
+  const beforeCursor = value.slice(0, cursorPos);
+  const match = MENTION_TRIGGER_RE.exec(beforeCursor);
+  if (!match) return null;
+  const query = match[1];
+  const start = cursorPos - query.length - 1;
+  if (start < 0 || value[start] !== '@') return null;
+  return { start, end: cursorPos, query };
+}
+
+function formatAgentMentionHint(agent: Agent, isDefault: boolean): string {
+  const parts: string[] = [];
+  if (isDefault) parts.push('default');
+  if (agent.subscriptions && agent.subscriptions.length > 0) {
+    parts.push(agent.subscriptions.slice(0, 2).join(', '));
+  } else {
+    parts.push(agent.status);
+  }
+  return parts.join(' · ');
+}
+
+function pickPrimaryAgent(agents: Agent[]): Agent | null {
+  return (
+    agents.find((a) => a.name.toLowerCase() === 'engineer' && a.status !== 'paused') ??
+    agents.find((a) => a.name.toLowerCase() === 'builder' && a.status !== 'paused') ??
+    agents.find((a) => a.status !== 'paused') ??
+    agents.find((a) => a.name.toLowerCase() === 'engineer') ??
+    agents.find((a) => a.name.toLowerCase() === 'builder') ??
+    agents[0] ??
+    null
+  );
 }
 
 export function Board({
@@ -186,7 +236,6 @@ export function Board({
   projectPath,
   task,
   taskCostUsd,
-  channel,
   messages,
   agents,
   taskRuns,
@@ -197,7 +246,6 @@ export function Board({
   focusComposerToken,
   reopeningTask = false,
   onReopenTask,
-  onSwitchToUserChat,
   onCancelRun,
   onRetryRun,
   onDecideApproval,
@@ -205,12 +253,18 @@ export function Board({
   onRefresh,
   onError,
 }: BoardProps) {
-  const isAgentBoard = channel === 'agents';
   const isTaskDone = task.status === 'done';
-  const draftKey = `${task.id}:${channel}`;
+  const draftKey = task.id;
+  const primaryAgent = useMemo(() => pickPrimaryAgent(agents), [agents]);
+  const hasReviewer = useMemo(
+    () => agents.some((a) => a.name.toLowerCase() === 'reviewer'),
+    [agents]
+  );
 
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState<MentionQueryState | null>(null);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -239,6 +293,136 @@ export function Board({
     } else {
       draftsRef.current.set(activeDraftKeyRef.current, nextBody);
     }
+  };
+
+  const activeAgents = useMemo(
+    () => agents.filter((a) => a.status !== 'paused'),
+    [agents]
+  );
+
+  const defaultTarget = useMemo(
+    () => (primaryAgent && primaryAgent.status !== 'paused' ? primaryAgent : null),
+    [primaryAgent]
+  );
+
+  const mentionedNames = useMemo(() => parseMentions(body), [body]);
+  const mentionedNameSet = useMemo(() => new Set(mentionedNames), [mentionedNames]);
+
+  const routingInfo = useMemo(() => {
+    const mentionedProjectAgents = agents.filter((a) =>
+      mentionedNameSet.has(a.name.toLowerCase())
+    );
+    if (mentionedProjectAgents.length > 0) {
+      return {
+        hasExplicitMention: true,
+        activeTargets: mentionedProjectAgents.filter((a) => a.status !== 'paused'),
+        pausedTargets: mentionedProjectAgents.filter((a) => a.status === 'paused'),
+      };
+    }
+    return {
+      hasExplicitMention: false,
+      activeTargets: defaultTarget ? [defaultTarget] : [],
+      pausedTargets: [] as Agent[],
+    };
+  }, [agents, mentionedNameSet, defaultTarget]);
+
+  const otherActiveAgents = useMemo(
+    () => activeAgents.filter((a) => a.id !== defaultTarget?.id),
+    [activeAgents, defaultTarget]
+  );
+
+  const mentionSuggestions = useMemo(() => {
+    if (!mentionQuery) return [];
+    const q = mentionQuery.query.toLowerCase();
+    if (!q) return activeAgents;
+    const prefixMatches: Agent[] = [];
+    const substringMatches: Agent[] = [];
+    for (const agent of activeAgents) {
+      const lower = agent.name.toLowerCase();
+      if (lower.startsWith(q)) {
+        prefixMatches.push(agent);
+      } else if (lower.includes(q)) {
+        substringMatches.push(agent);
+      }
+    }
+    return [...prefixMatches, ...substringMatches];
+  }, [activeAgents, mentionQuery]);
+
+  const isMentionMenuOpen = mentionQuery !== null && mentionSuggestions.length > 0;
+
+  useEffect(() => {
+    setMentionActiveIndex((prev) => {
+      if (mentionSuggestions.length === 0) return 0;
+      return prev >= mentionSuggestions.length ? 0 : prev;
+    });
+  }, [mentionSuggestions.length]);
+
+  useEffect(() => {
+    setMentionQuery(null);
+    setMentionActiveIndex(0);
+  }, [draftKey]);
+
+  const updateMentionQueryFromInput = (value: string, cursorPos: number | null) => {
+    if (cursorPos === null) {
+      setMentionQuery(null);
+      return;
+    }
+    const next = detectMentionQuery(value, cursorPos);
+    setMentionQuery((prev) => {
+      if (!next && !prev) return prev;
+      if (next && prev && next.start === prev.start && next.end === prev.end && next.query === prev.query) {
+        return prev;
+      }
+      setMentionActiveIndex(0);
+      return next;
+    });
+  };
+
+  const applyMentionSuggestion = (agent: Agent) => {
+    if (!mentionQuery) return;
+    const before = body.slice(0, mentionQuery.start);
+    const after = body.slice(mentionQuery.end);
+    const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+    const inserted = `@${agent.name}${needsTrailingSpace ? ' ' : ''}`;
+    const nextBody = `${before}${inserted}${after}`;
+    const nextCursor = before.length + inserted.length;
+    setDraftBody(nextBody);
+    setMentionQuery(null);
+    setMentionActiveIndex(0);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const insertMentionPill = (agentName: string) => {
+    const el = textareaRef.current;
+    if (mentionedNameSet.has(agentName.toLowerCase())) {
+      window.requestAnimationFrame(() => el?.focus());
+      return;
+    }
+    const rawStart = el ? el.selectionStart : body.length;
+    const rawEnd = el ? el.selectionEnd : body.length;
+    const start = Math.max(0, Math.min(rawStart, body.length));
+    const end = Math.max(start, Math.min(rawEnd, body.length));
+    const before = body.slice(0, start);
+    const after = body.slice(end);
+    const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+    const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+    const inserted = `${needsLeadingSpace ? ' ' : ''}@${agentName}${needsTrailingSpace ? ' ' : ''}`;
+    const nextBody = `${before}${inserted}${after}`;
+    const nextCursor = before.length + inserted.length;
+    setDraftBody(nextBody);
+    setMentionQuery(null);
+    setMentionActiveIndex(0);
+    window.requestAnimationFrame(() => {
+      const target = textareaRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCursor, nextCursor);
+    });
   };
 
   const agentById = useMemo(() => {
@@ -271,8 +455,6 @@ export function Board({
     if (isTaskDone) return [];
     return taskRuns.filter((r) => {
       if (r.status !== 'running') return false;
-      // Suppress raw Orchestrator JSON streaming bubbles in Chat
-      if (r.actor_type === 'orchestrator' || (!r.actor_type && !r.agent_id)) return false;
       const hasText = Boolean(streamingTextByRunId?.[r.id]?.trim());
       const hasSteps = (activityLogByRunId?.[r.id]?.length ?? 0) > 0;
       return hasText || hasSteps;
@@ -360,7 +542,7 @@ export function Board({
     const legacyMessages: Message[] = [];
     const usedRunIds = new Set<string>();
 
-    // Fast O(1) lookup via msg.run_id when present (supports both agents & orchestrator)
+    // Fast O(1) lookup via msg.run_id when present
     for (const msg of sortedMessages) {
       if (msg.author_type !== 'system') continue;
       if (msg.run_id) {
@@ -384,23 +566,17 @@ export function Board({
       const msgTime = new Date(msg.created_at).getTime();
       if (Number.isNaN(msgTime)) continue;
 
-      const isOrchErr = isOrchestratorFailureMessage(msg.body);
-      const agentLower = isOrchErr ? null : extractFailedAgentName(msg.body);
-      if (!isOrchErr && !agentLower) continue;
+      const agentLower = extractFailedAgentName(msg.body);
+      if (!agentLower) continue;
 
       for (const run of failedRuns) {
-        if (isOrchErr) {
-          if (run.actor_type !== 'orchestrator' && run.agent_id) continue;
-          if (run.actor_type === 'agent' && !run.agent_id) continue;
-        } else {
-          if (!run.agent_id) {
-            if (run.actor_type !== 'agent' || !run.actor_name || run.actor_name.toLowerCase() !== agentLower) {
-              continue;
-            }
-          } else {
-            const agent = agentById.get(run.agent_id);
-            if (!agent || agent.name.toLowerCase() !== agentLower) continue;
+        if (!run.agent_id) {
+          if (!run.actor_name || run.actor_name.toLowerCase() !== agentLower) {
+            continue;
           }
+        } else {
+          const agent = agentById.get(run.agent_id);
+          if (!agent || agent.name.toLowerCase() !== agentLower) continue;
         }
         const refIso = run.finished_at ?? run.started_at;
         const refTime = new Date(refIso).getTime();
@@ -424,11 +600,11 @@ export function Board({
   }, [taskRuns, sortedMessages, agentById, runById]);
 
   const visiblePendingApprovals = useMemo(() => {
-    if (isAgentBoard || isTaskDone || !pendingApprovals || pendingApprovals.length === 0) {
+    if (isTaskDone || !pendingApprovals || pendingApprovals.length === 0) {
       return [];
     }
     return pendingApprovals;
-  }, [isAgentBoard, isTaskDone, pendingApprovals]);
+  }, [isTaskDone, pendingApprovals]);
 
   const streamingFingerprint = useMemo(() => {
     if (streamingRuns.length === 0) return '';
@@ -487,12 +663,12 @@ export function Board({
   }, [projectId, draftKey]);
 
   useEffect(() => {
-    if (!focusComposerToken || isAgentBoard || isTaskDone) return;
+    if (!focusComposerToken || isTaskDone) return;
     const rafId = window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [focusComposerToken, isAgentBoard, isTaskDone]);
+  }, [focusComposerToken, isTaskDone]);
 
   const handleScroll = () => {
     const el = feedRef.current;
@@ -604,9 +780,9 @@ export function Board({
     });
   };
 
-  const handleSend = async () => {
+  const handleSend = async (interrupt = false) => {
     const trimmed = body.trim();
-    if (!trimmed || sending || isTaskDone || isAgentBoard) return;
+    if (!trimmed || sending || isTaskDone) return;
 
     const sendDraftKey = activeDraftKeyRef.current;
 
@@ -619,10 +795,13 @@ export function Board({
         author_type: 'user',
         author_name: 'user',
         event_type: null,
+        ...(interrupt ? { interrupt: true } : {}),
       });
       draftsRef.current.delete(sendDraftKey);
       if (activeDraftKeyRef.current === sendDraftKey) {
         setBody('');
+        setMentionQuery(null);
+        setMentionActiveIndex(0);
       }
       isNearBottomRef.current = true;
       onRefresh();
@@ -634,6 +813,34 @@ export function Board({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isMentionMenuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionActiveIndex((prev) => (prev + 1) % mentionSuggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionActiveIndex(
+          (prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length
+        );
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        const selected = mentionSuggestions[mentionActiveIndex] ?? mentionSuggestions[0];
+        if (selected) {
+          applyMentionSuggestion(selected);
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionQuery(null);
+        setMentionActiveIndex(0);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
@@ -641,16 +848,13 @@ export function Board({
   };
 
   return (
-    <div className={`board-layout board-channel-${channel}`}>
+    <div className="board-layout board-channel-user">
       {activeRuns.length > 0 && !isTaskDone && (
         <div className="working-bar" role="status" aria-live="polite">
           <span className="working-bar-label">Currently working:</span>
           {activeRuns.map((run) => {
-            const isOrchestrator = run.actor_type === 'orchestrator' || (!run.actor_type && !run.agent_id);
             const agent = run.agent_id ? agentById.get(run.agent_id) : undefined;
-            const label = isOrchestrator
-              ? run.actor_name || 'orchestrator'
-              : agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
+            const label = agent?.name ?? (run.actor_name || run.agent_id?.slice(0, 8) || 'agent');
             const isCancelling = cancellingRunId === run.id;
             const liveActivity = runActivityByRunId[run.id];
             return (
@@ -660,7 +864,7 @@ export function Board({
                 ) : (
                   <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 )}
-                <span>{isOrchestrator ? label : `@${label}`}</span>
+                <span>@{label}</span>
                 {run.status === 'running' && liveActivity ? (
                   <span className="working-pill-activity" title={liveActivity}>
                     · {liveActivity}
@@ -699,19 +903,17 @@ export function Board({
           {sortedMessages.length === 0 && streamingRuns.length === 0 ? (
             <div className="empty-state">
               <div className="empty-state-icon">
-                {isAgentBoard ? (
-                  <MessagesSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
-                ) : (
-                  <MessageSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
-                )}
+                <MessageSquare size={ICON_SIZE.lg} strokeWidth={ICON_STROKE} />
               </div>
-              <h3>{isAgentBoard ? 'No specialist activity yet' : 'No messages yet'}</h3>
+              <h3>No messages yet</h3>
               <p>
-                {isAgentBoard
-                  ? 'Internal specialist logs, Orchestrator delegations, and worker completion reports for this task appear here.'
-                  : 'Write naturally to the Task Orchestrator — no @tags needed. It plans work, delegates to specialists automatically, and posts summaries here.'}
+                {primaryAgent
+                  ? `Message @${primaryAgent.name} directly — no @tag needed. Use @reviewer${
+                      hasReviewer ? '' : ' or another @agent'
+                    } when you want a fresh-eyes review or targeted handoff.`
+                  : 'Add an agent (like @engineer) to start chatting in this task room.'}
               </p>
-              {!isAgentBoard && !isTaskDone && (
+              {!isTaskDone && (
                 <div className="starter-chips">
                   {TASK_STARTERS.map((starter) => (
                     <button
@@ -733,8 +935,6 @@ export function Board({
                 const matchedFailedRun = failedRunByMsgId.get(msg.id);
                 const isCopied = copiedMsgId === msg.id;
                 const isRetrying = matchedFailedRun ? retryingRunId === matchedFailedRun.id : false;
-                const isOrchestratorMsg =
-                  msg.author_type === 'agent' && msg.author_name.toLowerCase() === 'orchestrator';
 
                 const messageContents = (
                   <>
@@ -806,9 +1006,7 @@ export function Board({
                 return (
                   <article
                     key={msg.id}
-                    className={`message-card author-${msg.author_type}${
-                      isOrchestratorMsg ? ' author-orchestrator' : ''
-                    }`}
+                    className={`message-card author-${msg.author_type}`}
                   >
                     <div className="message-meta">
                       <span className={`message-author ${msg.author_type}`}>
@@ -855,11 +1053,7 @@ export function Board({
                       </button>
                     </div>
 
-                    {isOrchestratorMsg ? (
-                      <div className="message-orchestrator-body">{messageContents}</div>
-                    ) : (
-                      messageContents
-                    )}
+                    {messageContents}
                   </article>
                 );
               })}
@@ -992,10 +1186,11 @@ export function Board({
             const note = approvalNotes[approval.id] ?? '';
             const hasNote = note.trim().length > 0;
             const requesterName = approval.agent_name.replace(/^@+/, '').trim();
-            const isWorkflowApproval = approval.workflow_step_index != null;
+            const isWorkflowProposal = approval.kind === 'workflow_proposal';
+            const isWorkflowApproval = !isWorkflowProposal && approval.workflow_step_index != null;
             const isBudgetGuardrail = approval.kind === 'guardrail_budget';
-            const isGuardrail = isBudgetGuardrail || approval.kind === 'guardrail_wakes';
-            const isStandardApproval = !isWorkflowApproval && !isGuardrail;
+            const isGuardrail = isBudgetGuardrail;
+            const isStandardApproval = !isWorkflowApproval && !isWorkflowProposal && !isGuardrail;
             const isGitHubRequester = requesterName.toLowerCase() === 'github';
             const isUnlimited = Boolean(approvalUnlimited[approval.id]);
             const budgetStats = isBudgetGuardrail
@@ -1079,6 +1274,17 @@ export function Board({
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {isWorkflowProposal && (
+                  <div className="approval-handoff-inline">
+                    <span className="approval-handoff-label">
+                      On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                    </span>
+                    <span className="approval-handoff-prompt">
+                      Starts the proposed workflow immediately on this task.
+                    </span>
                   </div>
                 )}
 
@@ -1200,7 +1406,7 @@ export function Board({
                       ) : (
                         <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                       )}
-                      Approve &amp; Continue
+                      {isWorkflowProposal ? 'Approve & Start Workflow' : <>Approve &amp; Continue</>}
                     </button>
                   </div>
                 </div>
@@ -1235,47 +1441,160 @@ export function Board({
           )}
           </div>
         </div>
-      ) : isAgentBoard ? (
-        <div className="composer composer-readonly agent-chat-footer" role="status">
-          <div className="composer-inner composer-readonly-inner">
-          <div className="composer-readonly-info">
-            <MessagesSquare size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-            <span>Agent Chat shows internal specialist delegations and reports.</span>
-          </div>
-          {onSwitchToUserChat && (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={onSwitchToUserChat}
-            >
-              <MessageSquare size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              Message Orchestrator in User Chat
-            </button>
-          )}
-          </div>
-        </div>
       ) : (
         <div className="composer">
           <div className="composer-inner">
           <div className="composer-top-row">
             <div className="composer-mentions">
               <span className="composer-label">Routed to:</span>
-              <span className="badge badge-info badge-mono">
-                <AgentIcon name="orchestrator" size={ICON_SIZE.xs} /> orchestrator
-              </span>
-              <span className="field-hint">
-                Delegates to specialists automatically — no @tag needed.
-              </span>
+              {routingInfo.hasExplicitMention ? (
+                <>
+                  {routingInfo.activeTargets.map((agent) => (
+                    <span key={agent.id} className="badge badge-info badge-mono">
+                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} /> @{agent.name}
+                    </span>
+                  ))}
+                  {routingInfo.pausedTargets.map((agent) => (
+                    <span
+                      key={agent.id}
+                      className="badge badge-warning badge-mono"
+                      title={`@${agent.name} is paused and will not be routed`}
+                    >
+                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} /> @{agent.name} (paused)
+                    </span>
+                  ))}
+                  {routingInfo.activeTargets.length === 0 && (
+                    <span className="field-hint composer-paused-hint">
+                      Mentioned agent is paused — unpause it or pick another agent.
+                    </span>
+                  )}
+                </>
+              ) : defaultTarget ? (
+                <>
+                  <span className="badge badge-info badge-mono">
+                    <AgentIcon name={defaultTarget.name} size={ICON_SIZE.xs} /> @{defaultTarget.name}
+                  </span>
+                  {otherActiveAgents.length === 0 && (
+                    <span className="field-hint">
+                      {hasReviewer
+                        ? 'Direct session — type @ to mention an agent.'
+                        : 'Direct session.'}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="badge badge-warning badge-mono">No active agent</span>
+              )}
             </div>
+
+            {otherActiveAgents.length > 0 && (
+              <div className="composer-quick-mentions" aria-label="Mention another agent">
+                <span className="composer-label">Mention:</span>
+                {otherActiveAgents.map((agent) => {
+                  const isMentioned = mentionedNameSet.has(agent.name.toLowerCase());
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      className={`composer-mention-pill${isMentioned ? ' is-mentioned' : ''}`}
+                      title={
+                        isMentioned
+                          ? `@${agent.name} is already mentioned`
+                          : `Insert @${agent.name}`
+                      }
+                      aria-pressed={isMentioned}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertMentionPill(agent.name)}
+                    >
+                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} />
+                      <span>@{agent.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="composer-textarea-wrap">
+            {isMentionMenuOpen && (
+              <div
+                id={`mention-listbox-${task.id}`}
+                className="mention-autocomplete"
+                role="listbox"
+                aria-label="Mention an agent"
+              >
+                {mentionSuggestions.map((agent, idx) => {
+                  const isActive = idx === mentionActiveIndex;
+                  const isDefault = defaultTarget?.id === agent.id;
+                  return (
+                    <button
+                      key={agent.id}
+                      id={`mention-option-${task.id}-${agent.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`mention-autocomplete-item${isActive ? ' active' : ''}`}
+                      onMouseEnter={() => setMentionActiveIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSuggestion(agent);
+                      }}
+                    >
+                      <span className="mention-autocomplete-name">
+                        <AgentIcon name={agent.name} size={ICON_SIZE.xs} />
+                        <span>@{agent.name}</span>
+                      </span>
+                      <span className="mention-autocomplete-hint">
+                        {formatAgentMentionHint(agent, isDefault)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               className="textarea composer-textarea"
-              placeholder="Ask the Task Orchestrator anything — e.g. Investigate OAuth login and check PR #14"
+              placeholder={
+                defaultTarget
+                  ? `Message @${defaultTarget.name} directly — type @ to mention another agent`
+                  : 'Add an active agent to this project to start messaging...'
+              }
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded={isMentionMenuOpen}
+              aria-controls={isMentionMenuOpen ? `mention-listbox-${task.id}` : undefined}
+              aria-activedescendant={
+                isMentionMenuOpen && mentionSuggestions[mentionActiveIndex]
+                  ? `mention-option-${task.id}-${mentionSuggestions[mentionActiveIndex].id}`
+                  : undefined
+              }
               value={body}
-              onChange={(e) => setDraftBody(e.target.value)}
+              onChange={(e) => {
+                setDraftBody(e.target.value);
+                updateMentionQueryFromInput(e.target.value, e.target.selectionStart);
+              }}
+              onClick={(e) => {
+                const target = e.currentTarget;
+                updateMentionQueryFromInput(target.value, target.selectionStart);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key === 'ArrowDown' ||
+                  e.key === 'ArrowUp' ||
+                  e.key === 'Enter' ||
+                  e.key === 'Tab' ||
+                  e.key === 'Escape'
+                ) {
+                  return;
+                }
+                const target = e.currentTarget;
+                updateMentionQueryFromInput(target.value, target.selectionStart);
+              }}
+              onBlur={() => {
+                setMentionQuery(null);
+                setMentionActiveIndex(0);
+              }}
               onKeyDown={handleKeyDown}
             />
           </div>
@@ -1285,19 +1604,33 @@ export function Board({
               <span className="composer-hint">Enter to send · Shift+Enter for new line</span>
             </div>
 
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void handleSend()}
-              disabled={sending || !body.trim()}
-            >
-              {sending ? (
-                <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-              ) : (
-                <Send size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+            <div className="composer-footer-actions">
+              {activeRuns.some((r) => r.status === 'running') && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="Cancel active run and send this message immediately"
+                  onClick={() => void handleSend(true)}
+                  disabled={sending || !body.trim()}
+                >
+                  <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  Interrupt &amp; Send
+                </button>
               )}
-              {sending ? 'Sending...' : 'Send'}
-            </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleSend(false)}
+                disabled={sending || !body.trim()}
+              >
+                {sending ? (
+                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
+                ) : (
+                  <Send size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                )}
+                {sending ? 'Sending...' : 'Send'}
+              </button>
+            </div>
           </div>
           </div>
         </div>

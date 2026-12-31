@@ -27,7 +27,14 @@ function parseArgs(argv) {
       arg === '--media-type' ||
       arg === '--id' ||
       arg === '--content' ||
-      arg === '--html'
+      arg === '--html' ||
+      arg === '--template' ||
+      arg === '--name' ||
+      arg === '--steps' ||
+      arg === '--steps-file' ||
+      arg === '--prompt' ||
+      arg === '--max-loops' ||
+      arg === '--max-cost'
     ) {
       const next = argv[i + 1]
       if (next === undefined) {
@@ -42,7 +49,13 @@ function parseArgs(argv) {
               ? 'briefFile'
               : arg === '--media-type'
                 ? 'mediaType'
-                : arg.slice(2)
+                : arg === '--steps-file'
+                  ? 'stepsFile'
+                  : arg === '--max-loops'
+                    ? 'maxLoops'
+                    : arg === '--max-cost'
+                      ? 'maxCost'
+                      : arg.slice(2)
       flags[key] = next
       i += 1
     } else if (arg === '--shared') {
@@ -51,8 +64,8 @@ function parseArgs(argv) {
       flags.mine = true
     } else if (arg === '--all') {
       flags.all = true
-    } else if (arg === '--task-memory') {
-      flags.taskMemory = true
+    } else if (arg === '--save-template') {
+      flags.saveTemplate = true
     } else if (arg.startsWith('--event=')) {
       flags.event = arg.slice('--event='.length)
     } else if (arg.startsWith('--thread=')) {
@@ -81,6 +94,20 @@ function parseArgs(argv) {
       flags.content = arg.slice('--content='.length)
     } else if (arg.startsWith('--html=')) {
       flags.html = arg.slice('--html='.length)
+    } else if (arg.startsWith('--template=')) {
+      flags.template = arg.slice('--template='.length)
+    } else if (arg.startsWith('--name=')) {
+      flags.name = arg.slice('--name='.length)
+    } else if (arg.startsWith('--steps=')) {
+      flags.steps = arg.slice('--steps='.length)
+    } else if (arg.startsWith('--steps-file=')) {
+      flags.stepsFile = arg.slice('--steps-file='.length)
+    } else if (arg.startsWith('--prompt=')) {
+      flags.prompt = arg.slice('--prompt='.length)
+    } else if (arg.startsWith('--max-loops=')) {
+      flags.maxLoops = arg.slice('--max-loops='.length)
+    } else if (arg.startsWith('--max-cost=')) {
+      flags.maxCost = arg.slice('--max-cost='.length)
     } else {
       positionals.push(arg)
     }
@@ -250,31 +277,22 @@ async function main() {
   }
 
   if (command === 'remember') {
+    const unknownFlag = Object.keys(flags).find((k) => k !== 'shared')
+    if (unknownFlag) {
+      fail(`Unknown option "--${unknownFlag}". Usage: owlery remember "<key>" "<content>" [--shared]`)
+    }
+    const unknownPositionalFlag = positionals.find((p) => /^--[a-zA-Z0-9-]+(?:=.*)?$/.test(p))
+    if (unknownPositionalFlag) {
+      fail(`Unknown option "${unknownPositionalFlag}". Usage: owlery remember "<key>" "<content>" [--shared]`)
+    }
     const [key, ...contentParts] = positionals
     const content = contentParts.join(' ')
     if (!key || !content) {
-      fail('Usage: owlery remember "<key>" "<content>" [--shared|--task-memory [--task <id>]]')
-    }
-    if (flags.taskMemory) {
-      const taskId =
-        flags.task !== undefined
-          ? String(flags.task).trim() || null
-          : (process.env.OWLERY_TASK_ID || '').trim() || null
-      if (!taskId) {
-        fail('Missing OWLERY_TASK_ID environment variable (or pass --task <id>)')
-      }
-      const result = await postJson(`${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/memories`, {
-        key,
-        content,
-        source_type: 'worker',
-        source_name: agentName || 'worker',
-      })
-      console.log(JSON.stringify(result))
-      return
+      fail('Usage: owlery remember "<key>" "<content>" [--shared]')
     }
     const isShared = Boolean(flags.shared)
     if (!isShared && !agentId) {
-      fail('Missing OWLERY_AGENT_ID environment variable (or pass --shared or --task-memory)')
+      fail('Missing OWLERY_AGENT_ID environment variable (or pass --shared)')
     }
 
     const result = await postJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/memories`, {
@@ -373,6 +391,13 @@ async function main() {
 
   if (command === 'workflow') {
     const [sub] = positionals
+
+    if (sub === 'list') {
+      const result = await getJson(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/workflows`)
+      console.log(JSON.stringify(result))
+      return
+    }
+
     const taskId =
       flags.task !== undefined
         ? String(flags.task).trim() || null
@@ -389,7 +414,85 @@ async function main() {
       return
     }
 
-    fail('Usage: owlery workflow status [--task <id>] (workflow transitions are controlled by the Task Orchestrator)')
+    if (sub === 'propose') {
+      const template = flags.template !== undefined ? String(flags.template).trim() : ''
+      const name = flags.name !== undefined ? String(flags.name).trim() : ''
+      const hasStepsInline = flags.steps !== undefined
+      const hasStepsFile = flags.stepsFile !== undefined
+
+      if (hasStepsInline && hasStepsFile) {
+        fail('Specify only one of --steps or --steps-file')
+      }
+      if (template && (name || hasStepsInline || hasStepsFile)) {
+        fail('Specify either --template or --name with --steps/--steps-file, not both')
+      }
+      if (!template && (!name || (!hasStepsInline && !hasStepsFile))) {
+        fail('Usage: owlery workflow propose (--template <id-or-name> | --name "<name>" (--steps \'<json>\' | --steps-file <path>)) [--prompt "<msg>"] [--description "<desc>"] [--save-template] [--max-loops <n>] [--max-cost <usd>] [--task <id>]')
+      }
+
+      const payload = {}
+      if (template) {
+        payload.template = template
+      } else {
+        let rawSteps = ''
+        if (hasStepsFile) {
+          try {
+            rawSteps = fs.readFileSync(String(flags.stepsFile), 'utf8')
+          } catch (err) {
+            fail(`Failed to read --steps-file "${flags.stepsFile}": ${err instanceof Error ? err.message : String(err)}`)
+          }
+        } else {
+          rawSteps = String(flags.steps)
+        }
+        let parsedSteps
+        try {
+          parsedSteps = JSON.parse(rawSteps)
+        } catch (err) {
+          fail(`Invalid JSON for workflow steps: ${err instanceof Error ? err.message : String(err)}`)
+        }
+        if (!Array.isArray(parsedSteps) || parsedSteps.length === 0) {
+          fail('Workflow steps must be a non-empty JSON array')
+        }
+        payload.name = name
+        payload.steps = parsedSteps
+      }
+
+      if (flags.prompt !== undefined && String(flags.prompt).trim()) {
+        payload.prompt = String(flags.prompt).trim()
+      }
+      if (flags.description !== undefined) {
+        payload.description = String(flags.description).trim()
+      }
+      if (flags.saveTemplate) {
+        payload.save_as_template = true
+      }
+      if (flags.maxLoops !== undefined) {
+        const maxLoops = Number(flags.maxLoops)
+        if (!Number.isInteger(maxLoops) || maxLoops < 0) {
+          fail('Invalid --max-loops value (must be a non-negative integer)')
+        }
+        payload.max_loops = maxLoops
+      }
+      if (flags.maxCost !== undefined) {
+        const maxCost = Number(flags.maxCost)
+        if (!Number.isFinite(maxCost) || maxCost < 0) {
+          fail('Invalid --max-cost value (must be a non-negative number)')
+        }
+        payload.max_cost_usd = maxCost
+      }
+      if (agentName) {
+        payload.agent_name = agentName
+      }
+      if (agentId) {
+        payload.agent_id = agentId
+      }
+
+      const result = await postJson(`${base}/propose`, payload)
+      console.log(JSON.stringify(result))
+      return
+    }
+
+    fail('Usage: owlery workflow <list|status|propose> ...')
   }
 
   if (command === 'artifact') {

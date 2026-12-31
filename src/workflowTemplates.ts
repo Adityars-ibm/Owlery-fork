@@ -4,7 +4,6 @@ export interface WorkflowTemplate {
   id: string;
   name: string;
   description: string;
-  final_orchestrator_review: boolean;
   max_loops: number;
   max_cost_usd: number | null;
   steps: WorkflowStepDef[];
@@ -15,30 +14,27 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     id: 'feature-end-to-end',
     name: 'Feature End-to-End',
     description:
-      'Research the codebase, approve the architectural design, implement the feature, and finish with an Orchestrator-gated review.',
-    final_orchestrator_review: true,
+      'Research and plan the change for approval, implement with tests and a draft PR, then get an independent review.',
     max_loops: 2,
     max_cost_usd: null,
     steps: [
       {
-        agent: 'researcher',
-        instruction: 'Explore relevant code, constraints, and options. Post concise evidence-backed findings.',
-        gate: 'auto',
-      },
-      {
-        agent: 'architect',
-        instruction: 'Draft the implementation spec and boundaries for user approval before coding.',
+        agent: 'engineer',
+        instruction:
+          'Explore the relevant code and constraints, then present a concise implementation plan for user approval before coding.',
         gate: 'approval',
       },
       {
-        agent: 'builder',
-        instruction: 'Implement the approved spec with tests and run verification checks.',
+        agent: 'engineer',
+        instruction:
+          'Implement the approved plan with tests, run verification checks, and open/update a draft PR.',
         gate: 'auto',
       },
       {
         agent: 'reviewer',
-        instruction: 'Review the diff for bugs, edge cases, and test coverage, then report to the Orchestrator.',
-        gate: 'orchestrator',
+        instruction:
+          'Perform an independent read-only review of the diff for bugs, edge cases, and test coverage, and share your verdict for user approval.',
+        gate: 'approval',
       },
     ],
   },
@@ -46,25 +42,21 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     id: 'bug-fix-pipeline',
     name: 'Bug Fix Pipeline',
     description:
-      'Investigate root cause, apply a minimal targeted fix with regression tests, and review before closing.',
-    final_orchestrator_review: true,
+      'Find the root cause, apply a minimal fix with regression tests, and run an independent review.',
     max_loops: 2,
     max_cost_usd: null,
     steps: [
       {
-        agent: 'researcher',
-        instruction: 'Reproduce and locate the root cause with exact file paths and evidence.',
-        gate: 'auto',
-      },
-      {
-        agent: 'builder',
-        instruction: 'Apply a minimal fix, add or update regression tests, and verify they pass.',
+        agent: 'engineer',
+        instruction:
+          'Reproduce and locate the root cause, apply a minimal targeted fix with regression tests, and verify they pass.',
         gate: 'auto',
       },
       {
         agent: 'reviewer',
-        instruction: 'Verify the fix addresses the root cause without regressions and report to the Orchestrator.',
-        gate: 'orchestrator',
+        instruction:
+          'Verify the fix addresses the root cause without regressions or missing edge cases.',
+        gate: 'auto',
       },
     ],
   },
@@ -72,8 +64,7 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     id: 'pr-review',
     name: 'PR Review',
     description:
-      "Review someone else's pull request (read-only) and summarize findings by severity in User Chat.",
-    final_orchestrator_review: false,
+      "Review someone else's pull request (read-only) and summarize findings by severity in Chat.",
     max_loops: 1,
     max_cost_usd: null,
     steps: [
@@ -89,35 +80,28 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     id: 'address-pr-comments',
     name: 'Address PR Comments',
     description:
-      'Read review comments and CI failures on your own PR, approve a fix plan, then have Builder address them.',
-    final_orchestrator_review: true,
+      'Triage PR review comments and CI failures into a fix plan for approval, then apply and push the approved fixes.',
     max_loops: 2,
     max_cost_usd: null,
     steps: [
       {
-        agent: 'reviewer',
+        agent: 'engineer',
         instruction:
           'Fetch all PR review comments, inline threads, and CI failures. Triage them into actionable fixes vs. discussion points and present a concise fix plan for user approval.',
         gate: 'approval',
       },
       {
-        agent: 'builder',
+        agent: 'engineer',
         instruction:
-          'Implement the approved fixes for the PR comments on the PR branch, run tests, and push updates.',
+          'Apply the approved fixes on the PR branch, run relevant tests, and push updates.',
         gate: 'auto',
-      },
-      {
-        agent: 'reviewer',
-        instruction:
-          'Verify every addressed PR comment is resolved cleanly with no regressions and report to the Orchestrator.',
-        gate: 'orchestrator',
       },
     ],
   },
 ];
 
 export function findMissingWorkflowAgents(
-  steps: ReadonlyArray<{ agent: string }>,
+  steps: ReadonlyArray<{ agent: string; ephemeral?: boolean }>,
   agents: ReadonlyArray<{ name: string }>
 ): string[] {
   const existing = new Set(agents.map((a) => a.name.trim().toLowerCase()).filter(Boolean));
@@ -125,6 +109,7 @@ export function findMissingWorkflowAgents(
   const missing: string[] = [];
 
   for (const step of steps) {
+    if (step.ephemeral) continue;
     const trimmed = step.agent.trim();
     if (!trimmed) continue;
     const key = trimmed.toLowerCase();

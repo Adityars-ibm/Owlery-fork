@@ -134,17 +134,15 @@ describe('Workflows DB & Migrations', () => {
           project_id: project.id,
           name: 'Feature Flow',
           description: 'Full pipeline',
-          final_orchestrator_review: true,
           max_loops: 3,
           max_cost_usd: 2.5,
           steps: [
-            { agent: 'researcher', instruction: 'Explore codebase', gate: 'auto' },
-            { agent: '@builder', gate: 'orchestrator' },
+            { agent: 'engineer', instruction: 'Explore codebase', gate: 'auto' },
+            { agent: '@reviewer', gate: 'approval' },
           ],
         })
-        assert.equal(wf.final_orchestrator_review, true)
-        assert.equal(wf.steps[1].agent, 'builder')
-        assert.equal(wf.steps[1].gate, 'orchestrator')
+        assert.equal(wf.steps[1].agent, 'reviewer')
+        assert.equal(wf.steps[1].gate, 'approval')
         assert.equal(wf.max_loops, 3)
         assert.equal(wf.max_cost_usd, 2.5)
         assert.equal(db.listWorkflows(project.id).length, 1)
@@ -155,7 +153,7 @@ describe('Workflows DB & Migrations', () => {
             db.createWorkflow({
               project_id: project.id,
               name: 'feature flow',
-              steps: [{ agent: 'builder', gate: 'auto' }],
+              steps: [{ agent: 'engineer', gate: 'auto' }],
             }),
           (err) => err.statusCode === 409,
         )
@@ -170,7 +168,6 @@ describe('Workflows DB & Migrations', () => {
           task_id: task.id,
           workflow_id: wf.id,
           name: wf.name,
-          final_orchestrator_review: wf.final_orchestrator_review,
           max_loops: wf.max_loops,
           max_cost_usd: wf.max_cost_usd,
           steps: wf.steps,
@@ -345,7 +342,7 @@ describe('Workflows DB & Migrations', () => {
         })
 
         // Every active status blocks creating another workflow with 409
-        for (const activeStatus of ['idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator']) {
+        for (const activeStatus of ['idle', 'running', 'paused', 'waiting_approval']) {
           db.updateTaskWorkflow(wf1.id, { status: activeStatus })
           assert.throws(
             () =>
@@ -438,13 +435,11 @@ describe('Prompt Injection & Runner Env', () => {
       workflowName: 'Feature E2E',
       stepIndex: 1,
       totalSteps: 3,
-      stepAgent: 'builder',
-      gate: 'orchestrator',
-      finalOrchestratorReview: true,
-      isFinalReview: false,
+      stepAgent: 'engineer',
+      gate: 'approval',
       loopCount: 1,
       maxLoops: 2,
-      stepsSummary: '0. researcher [auto] (completed)\n1. builder [orchestrator] (waiting_orchestrator)',
+      stepsSummary: '0. engineer [approval] (completed)\n1. engineer [auto] (running)',
       status: 'running',
     }
 
@@ -459,11 +454,9 @@ describe('Prompt Injection & Runner Env', () => {
     })
     assert.match(full, /## Task Scope\nTouch only server\/auth\.ts/)
     assert.match(full, /## Active Workflow/)
-    assert.match(full, /Final Orchestrator Review: yes/)
-    assert.match(full, /Do NOT `@mention` other agents/)
-    assert.match(full, /Output posts to \*\*Agent Chat\*\*/)
-    assert.match(full, /## Report/)
+    assert.match(full, /Automated pipeline/)
     assert.match(full, /Missing details guard/)
+    assert.doesNotMatch(full, /Final Orchestrator Review/)
     assert.doesNotMatch(full, /owlery workflow advance/)
     assert.doesNotMatch(full, /owlery workflow send-back/)
     assert.doesNotMatch(full, /owlery workflow complete/)
@@ -481,23 +474,7 @@ describe('Prompt Injection & Runner Env', () => {
     assert.doesNotMatch(cont, /## Task Scope/)
     assert.match(cont, /## Active Workflow/)
     assert.match(cont, /Write unit tests/)
-    assert.match(cont, /Do NOT `@mention` other agents/)
-    assert.match(cont, /Output posts to \*\*Agent Chat\*\*/)
-
-    const finalNoOrchPrompt = buildContinuationPrompt({
-      project,
-      agent,
-      projectMemories: [],
-      agentMemories: [],
-      recentMessages: [],
-      task,
-      workflowContext: {
-        ...wfCtx,
-        finalOrchestratorReview: false,
-        stepIndex: wfCtx.totalSteps - 1,
-      },
-    })
-    assert.match(finalNoOrchPrompt, /Final Orchestrator Review: no/)
+    assert.match(cont, /Automated pipeline/)
   })
 
   it('passes OWLERY_WORKFLOW_ID and OWLERY_WORKFLOW_STEP env vars when workflowContext is set', async () => {
@@ -564,7 +541,6 @@ describe('Workflow Engine & REST API', () => {
         project_id: project.id,
         task_id: task.id,
         name: 'Six Step',
-        final_orchestrator_review: false,
         max_loops: 1,
         steps: stepAgents.map((agent) => ({ agent, gate: 'auto' })),
       })
@@ -614,23 +590,17 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(wf?.steps.every((s) => s.status === 'completed' && s.attempts === 1))
         assert.ok(events.some((e) => e.type === 'task_workflow.updated'))
 
-        // All Task Room worker outputs & handoff notices go to 'agents'; User Chat gets concise completion notice.
-        const agentMsgs = db.listMessages(project.id, undefined, 'agents', task.id)
+        // All Task Room outputs & handoff notices stream directly to 'user'.
         const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
         for (const stepName of stepAgents) {
           assert.ok(
-            agentMsgs.some((m) => m.author_type === 'agent' && m.author_name === stepName),
-            `expected ${stepName} output on agents board`,
-          )
-          assert.ok(
-            !userMsgs.some((m) => m.author_type === 'agent' && m.author_name === stepName),
-            `expected ${stepName} output NOT on user board`,
+            userMsgs.some((m) => m.author_type === 'agent' && m.author_name === stepName),
+            `expected ${stepName} output on user board`,
           )
         }
         assert.ok(userMsgs.some((m) => m.author_type === 'system' && m.body.includes('Workflow "Six Step" completed')))
-        const handoffsOnAgents = agentMsgs.filter((m) => m.author_type === 'system' && m.body.includes('→ Step'))
-        assert.equal(handoffsOnAgents.length, 5)
-        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Step')))
+        const handoffs = userMsgs.filter((m) => m.author_type === 'system' && m.body.includes('→ Step'))
+        assert.equal(handoffs.length, 5)
       } finally {
         db.close()
       }
@@ -727,10 +697,10 @@ describe('Workflow Engine & REST API', () => {
     })
   })
 
-  it('handles approval gate, send-back loop, max_loops, save_as_template, auto_start, Orchestrator typed actions, and read-only workflow CLI', async () => {
+  it('handles deterministic approval/auto gates, send-back loop, max_loops, save_as_template, same-session engineer continuation, and read-only workflow CLI', async () => {
     await withTempDir(async (dir) => {
       const runLog = []
-      let orchestratorCallCount = 0
+      let engineerCalls = 0
       let appUrl = ''
       let capturedProjectId = ''
       let capturedTaskId = ''
@@ -740,69 +710,40 @@ describe('Workflow Engine & REST API', () => {
         worktreeRoot: path.join(dir, 'wt'),
         spawnFn: makeFakeSpawn(async (_cmd, args, options) => {
           const prompt = args[args.length - 1]
-          const isOrch = prompt.startsWith('# Task Orchestrator')
-          const agentName = isOrch ? 'orchestrator' : options.env.OWLERY_AGENT_NAME
+          const agentName = options.env.OWLERY_AGENT_NAME
+          const resumeIdx = args.indexOf('--resume')
+          const resumeId = resumeIdx >= 0 ? args[resumeIdx + 1] : null
           runLog.push({
             agentName,
-            isOrch,
             args,
+            resumeId,
             wfId: options.env.OWLERY_WORKFLOW_ID || null,
             wfStep: options.env.OWLERY_WORKFLOW_STEP || null,
             prompt,
           })
 
-          if (isOrch) {
-            orchestratorCallCount += 1
-            const cliEnv = {
-              OWLERY_API_URL: appUrl,
-              OWLERY_PROJECT_ID: capturedProjectId,
-              OWLERY_TASK_ID: capturedTaskId,
-              OWLERY_AGENT_NAME: 'reviewer',
-            }
-            if (orchestratorCallCount === 1) {
-              // Verify read-only `owlery workflow status` succeeds and mutation subcommands are removed
+          if (agentName === 'engineer') {
+            engineerCalls += 1
+            if (engineerCalls === 1) {
+              const cliEnv = {
+                OWLERY_API_URL: appUrl,
+                OWLERY_PROJECT_ID: capturedProjectId,
+                OWLERY_TASK_ID: capturedTaskId,
+                OWLERY_AGENT_NAME: 'engineer',
+              }
               const statusRes = await runCli(['workflow', 'status'], cliEnv)
               assert.equal(statusRes.code, 0)
-              assert.equal(JSON.parse(statusRes.stdout).status, 'waiting_orchestrator')
+              assert.equal(JSON.parse(statusRes.stdout).status, 'running')
 
               for (const removed of [
                 ['workflow', 'advance'],
-                ['workflow', 'send-back', 'builder', 'nope'],
+                ['workflow', 'send-back', 'engineer', 'nope'],
                 ['workflow', 'complete', 'nope'],
                 ['workflow', 'pause', 'nope'],
               ]) {
                 const blockedRes = await runCli(removed, cliEnv)
                 assert.notEqual(blockedRes.code, 0, `expected ${removed.join(' ')} to fail`)
-                assert.match(blockedRes.stderr, /Task Orchestrator/)
               }
-
-              return {
-                stdout:
-                  JSON.stringify({
-                    type: 'result',
-                    status: 'success',
-                    last_message: JSON.stringify({
-                      actions: [
-                        { type: 'workflow_send_back', target: 'builder', feedback: 'Add error handling' },
-                      ],
-                    }),
-                    stats: { session_costs: 0.01 },
-                  }) + '\n',
-                code: 0,
-              }
-            }
-            // Second Orchestrator review (after builder retry): complete workflow
-            return {
-              stdout:
-                JSON.stringify({
-                  type: 'result',
-                  status: 'success',
-                  last_message: JSON.stringify({
-                    actions: [{ type: 'workflow_complete', summary: 'All checks passed' }],
-                  }),
-                  stats: { session_costs: 0.01 },
-                }) + '\n',
-              code: 0,
             }
           }
 
@@ -812,7 +753,7 @@ describe('Workflow Engine & REST API', () => {
                 type: 'result',
                 status: 'success',
                 last_message: `${agentName} completed step (mentioning @reviewer should not double-wake)`,
-                stats: { session_costs: 0.02 },
+                stats: { session_costs: 0.02, task_id: `sess-${agentName}` },
               }) + '\n',
             code: 0,
           }
@@ -822,13 +763,12 @@ describe('Workflow Engine & REST API', () => {
       appUrl = `http://127.0.0.1:${addr.port}`
 
       try {
-        // Setup project + agents (no lead agent needed)
         const pRes = await apiJson(appUrl, 'POST', '/api/projects', { name: 'E2E', path: dir })
         assert.equal(pRes.status, 201)
         const projectId = pRes.json.id
         capturedProjectId = projectId
 
-        for (const name of ['builder', 'reviewer']) {
+        for (const name of ['engineer', 'reviewer']) {
           const aRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
             name,
             role_prompt: `You are ${name}`,
@@ -836,7 +776,6 @@ describe('Workflow Engine & REST API', () => {
           assert.equal(aRes.status, 201)
         }
 
-        // Create task with scope
         const tRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
           title: 'Workflow task',
           scope: 'Only modify src/widget.ts',
@@ -848,34 +787,31 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(tRes.json.scope, 'Only modify src/widget.ts')
         assert.equal(tRes.json.workflow, null)
 
-        // Attach workflow with save_as_template: true and auto_start: true
+        // Attach workflow with consecutive engineer steps: plan [approval] -> implement [auto] -> reviewer [auto]
         const attachRes = await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
           name: 'Review Pipeline',
-          description: 'Build, approve, review',
-          final_orchestrator_review: true,
+          description: 'Plan, approve, implement, review',
           max_loops: 1,
           save_as_template: true,
           auto_start: true,
           initial_prompt: 'Build the widget',
           steps: [
-            { agent: 'builder', gate: 'approval' },
-            { agent: 'reviewer', gate: 'orchestrator' },
+            { agent: 'engineer', instruction: 'Plan widget', gate: 'approval' },
+            { agent: 'engineer', instruction: 'Implement widget', gate: 'auto' },
+            { agent: 'reviewer', instruction: 'Review widget', gate: 'auto' },
           ],
         })
         assert.equal(attachRes.status, 201)
         assert.ok(attachRes.json.workflow_id)
-        assert.equal(attachRes.json.final_orchestrator_review, true)
 
-        // Template was saved
         const templatesRes = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/workflows`)
         assert.equal(templatesRes.status, 200)
         assert.equal(templatesRes.json.length, 1)
         assert.equal(templatesRes.json[0].name, 'Review Pipeline')
-        assert.equal(templatesRes.json[0].final_orchestrator_review, true)
 
         await app.bus.waitForIdle()
 
-        // Step 0 (builder) finished and created an approval with workflow_step_index=0
+        // Step 0 (engineer plan) finished and paused at approval gate
         let wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
         assert.equal(wfRes.json.status, 'waiting_approval')
         assert.equal(wfRes.json.steps[0].status, 'waiting_approval')
@@ -884,7 +820,7 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(approvalsRes.json.length, 1)
         assert.equal(approvalsRes.json[0].workflow_step_index, 0)
 
-        // Reject with note -> sends back to builder (loop 1/1)
+        // Reject with note -> sends back to engineer (loop 1/1)
         const rejectRes = await apiJson(appUrl, 'POST', `/api/approvals/${approvalsRes.json[0].id}/decide`, {
           decision: 'rejected',
           note: 'Handle empty array',
@@ -897,7 +833,7 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(wfRes.json.status, 'waiting_approval')
         assert.equal(wfRes.json.steps[0].attempts, 2)
 
-        // Reject again -> max_loops (1) reached -> workflow pauses!
+        // Reject again -> max_loops (1) reached -> workflow pauses
         const approvals2 = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
         assert.equal(approvals2.json.length, 1)
         const reject2 = await apiJson(appUrl, 'POST', `/api/approvals/${approvals2.json[0].id}/decide`, {
@@ -909,55 +845,36 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(wfRes.json.status, 'paused')
         assert.match(wfRes.json.last_error, /max loops/i)
 
-        // Increase max_loops, advance past step 0 -> reviewer -> Orchestrator gate -> send-back -> builder
+        // Increase max_loops, advance past step 0 -> runs engineer step 1 (same session!) -> auto-advances to reviewer -> completes
         app.db.updateTaskWorkflow(wfRes.json.id, { max_loops: 3 })
         const advRes = await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow/advance`, { note: 'Proceed' })
         assert.equal(advRes.status, 200)
         await app.bus.waitForIdle()
 
         wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
-        assert.equal(wfRes.json.status, 'waiting_approval')
-        assert.equal(wfRes.json.loop_count, 2)
-
-        // Approve step 0 -> advances to reviewer -> Orchestrator runs 2nd time -> workflow_complete!
-        const approvals3 = await apiJson(appUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
-        assert.equal(approvals3.json.length, 1)
-        const approveRes = await apiJson(appUrl, 'POST', `/api/approvals/${approvals3.json[0].id}/decide`, {
-          decision: 'approved',
-          note: 'Looks good',
-        })
-        assert.equal(approveRes.status, 200)
-        await app.bus.waitForIdle()
-
-        wfRes = await apiJson(appUrl, 'GET', `/api/tasks/${taskId}/workflow`)
         assert.equal(wfRes.json.status, 'completed')
         assert.ok(wfRes.json.completed_at)
 
-        // Verify reviewer was NOT double-woken by builder's @reviewer mention
+        // Verify consecutive engineer steps resumed the SAME bob_session_id
+        const engRuns = runLog.filter((r) => r.agentName === 'engineer')
+        assert.equal(engRuns.length, 3)
+        assert.equal(engRuns[0].resumeId, null)
+        assert.equal(engRuns[1].resumeId, 'sess-engineer')
+        assert.equal(engRuns[2].resumeId, 'sess-engineer')
+        assert.equal(engRuns[2].wfStep, '1')
+
+        // Verify reviewer was NOT double-woken by engineer's @reviewer mention
         const reviewerRuns = runLog.filter((r) => r.agentName === 'reviewer')
-        assert.equal(reviewerRuns.length, 2)
+        assert.equal(reviewerRuns.length, 1)
 
-        // Verify worker prompts include Task Scope and Orchestrator runs have zero-tool flags
-        const workerRuns = runLog.filter((r) => !r.isOrch)
-        assert.ok(workerRuns.every((r) => r.prompt.includes('## Task Scope')))
-        assert.ok(workerRuns.every((r) => r.prompt.includes('Only modify src/widget.ts')))
-        const orchRuns = runLog.filter((r) => r.isOrch)
-        assert.equal(orchRuns.length, 2)
-        assert.ok(orchRuns.every((r) => r.args.includes('--disable-tool-groups')))
-        assert.ok(orchRuns.every((r) => r.args.includes('--disable-mcp')))
-        assert.ok(orchRuns.every((r) => r.args.includes('--disable-subagents')))
+        // Verify fresh prompt includes Task Scope
+        assert.ok(engRuns[0].prompt.includes('## Task Scope'))
+        assert.ok(engRuns[0].prompt.includes('Only modify src/widget.ts'))
 
-        // Verify message routing: handoffs, send-backs, and Orchestrator review notices stay on 'agents'; User Chat gets concise completion notice.
-        const agentMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?channel=agents&taskId=${taskId}`)).json
+        // Verify completion notice posted to user chat
         const userMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)).json
-        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('sent back to step')))
-        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('sent back to step')))
-        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Orchestrator review')))
-        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Orchestrator review')))
-        assert.ok(!userMsgs.some((m) => m.author_type === 'agent'), 'expected no raw step agent replies in user chat')
         const completionMsgs = userMsgs.filter((m) => m.author_type === 'system' && m.body.includes('Workflow "Review Pipeline" completed'))
         assert.equal(completionMsgs.length, 1)
-        assert.ok(completionMsgs[0].body.includes('All checks passed'))
 
         // Detach workflow
         const delRes = await apiJson(appUrl, 'DELETE', `/api/tasks/${taskId}/workflow`)
@@ -967,148 +884,6 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(afterDel.json, null)
       } finally {
         await app.close()
-      }
-    })
-  })
-
-  it('supports Orchestrator workflow_advance, workflow_pause, and mid-workflow user steering', async () => {
-    await withTempDir(async (dir) => {
-      const db = createDb(path.join(dir, 'orch-actions.sqlite'))
-      const project = db.createProject({ name: 'OrchActions', path: dir })
-      db.createAgent({ project_id: project.id, name: 'researcher', role_prompt: 'Research' })
-      db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
-      const task = db.createTask({ project_id: project.id, title: 'Orch Steering Task' })
-      db.createTaskWorkflow({
-        project_id: project.id,
-        task_id: task.id,
-        name: 'Gated Flow',
-        final_orchestrator_review: true,
-        steps: [
-          { agent: 'researcher', gate: 'orchestrator' },
-          { agent: 'builder', gate: 'orchestrator' },
-        ],
-      })
-
-      let orchCalls = 0
-      const orchPrompts = []
-      const workerCalls = []
-      let releaseBuilder = null
-
-      const bus = createEventBus({
-        db,
-        apiUrl: 'http://127.0.0.1:8787',
-        runner: {
-          run: async (input) => {
-            workerCalls.push(input.agent.name)
-            if (input.agent.name === 'builder') {
-              await new Promise((resolve) => {
-                releaseBuilder = resolve
-              })
-              return { status: 'cancelled', output: '', error: 'Cancelled', costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
-            }
-            return {
-              status: 'completed',
-              output: 'Findings ready.\n\n## Report\nFound root cause.',
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: null,
-            }
-          },
-          runOrchestrator: async (input) => {
-            orchCalls += 1
-            orchPrompts.push(input.prompt)
-            if (orchCalls === 1) {
-              // Step 0 orchestrator gate -> advance to step 1 (builder)
-              return {
-                status: 'completed',
-                output: JSON.stringify({
-                  actions: [{ type: 'workflow_advance', note: 'Proceed to build' }],
-                }),
-                error: null,
-                costUsd: 0.01,
-                sessionCostUsd: 0.01,
-                sessionId: 'orch-s1',
-              }
-            }
-            // Mid-workflow user steering while builder is running -> pause workflow & reply to user
-            return {
-              status: 'completed',
-              output: JSON.stringify({
-                actions: [
-                  { type: 'reply_user', message: 'Pausing workflow as requested.' },
-                  { type: 'workflow_pause', reason: 'User steering requested pause' },
-                ],
-              }),
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: 'orch-s1',
-            }
-          },
-          cancelRun: () => {
-            if (releaseBuilder) {
-              const fn = releaseBuilder
-              releaseBuilder = null
-              fn()
-            }
-            return true
-          },
-          cancelRunAndWait: async () => {
-            if (releaseBuilder) {
-              const fn = releaseBuilder
-              releaseBuilder = null
-              fn()
-            }
-            return true
-          },
-          getActiveRunIds: () => [],
-        },
-      })
-
-      try {
-        bus.startTaskWorkflow(task.id)
-        // Wait until researcher finished, Orchestrator called workflow_advance, and builder is running
-        const deadline = Date.now() + 2000
-        while (!releaseBuilder && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 10))
-        }
-        assert.ok(releaseBuilder, 'expected builder step to be actively running')
-        assert.equal(db.getTaskWorkflow(task.id)?.status, 'running')
-        assert.equal(db.getTaskWorkflow(task.id)?.current_step_index, 1)
-
-        // Mid-workflow user steering message wakes Orchestrator without waiting for builder to finish
-        bus.enqueueTaskOrchestratorNotice(
-          task.id,
-          'user_message',
-          { messageId: 'm1', body: 'Hold on — pause the workflow and wait for new requirements' },
-          { resetConsecutiveWakes: true },
-        )
-        await bus.waitForIdle()
-
-        assert.equal(orchCalls, 2)
-        assert.match(orchPrompts[1], /## Active Workflow/)
-        assert.match(orchPrompts[1], /builder/)
-        assert.deepEqual(workerCalls, ['researcher', 'builder'])
-        const wfAfter = db.getTaskWorkflow(task.id)
-        assert.equal(wfAfter?.status, 'paused')
-        assert.match(wfAfter?.last_error ?? '', /User steering requested pause/)
-
-        const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
-        assert.ok(
-          userMsgs.some((m) => m.author_type === 'agent' && m.author_name === 'orchestrator' && m.body === 'Pausing workflow as requested.'),
-        )
-        const runs = db.listRuns(project.id, task.id)
-        const orchRuns = runs.filter((r) => r.actor_type === 'orchestrator')
-        assert.equal(orchRuns.length, 2)
-        assert.ok(orchRuns.every((r) => r.agent_id === null))
-      } finally {
-        if (releaseBuilder) {
-          const fn = releaseBuilder
-          releaseBuilder = null
-          fn()
-        }
-        db.close()
       }
     })
   })
@@ -1379,142 +1154,6 @@ describe('Workflow Engine & REST API', () => {
     })
   })
 
-  it('runs final_orchestrator_review via Task Orchestrator workflow_complete and keeps worker outputs on agents', async () => {
-    await withTempDir(async (dir) => {
-      const app = await startServer({
-        dbPath: path.join(dir, 'orch-final-complete.sqlite'),
-        port: 0,
-        worktreeRoot: path.join(dir, 'wt1'),
-        spawnFn: makeFakeSpawn(async (_cmd, args, options) => {
-          const prompt = args[args.length - 1]
-          const isOrch = prompt.startsWith('# Task Orchestrator')
-          if (isOrch) {
-            assert.match(prompt, /Final Review:\s*yes/i)
-            return {
-              stdout:
-                JSON.stringify({
-                  type: 'result',
-                  status: 'success',
-                  last_message: JSON.stringify({
-                    actions: [{ type: 'workflow_complete', summary: 'Shipped cleanly' }],
-                  }),
-                  stats: { session_costs: 0.01 },
-                }) + '\n',
-              code: 0,
-            }
-          }
-          const agentName = options.env.OWLERY_AGENT_NAME
-          return {
-            stdout:
-              JSON.stringify({
-                type: 'result',
-                status: 'success',
-                last_message: `${agentName} internal step output`,
-                stats: { session_costs: 0.01 },
-              }) + '\n',
-            code: 0,
-          }
-        }),
-      })
-      const appUrl = `http://127.0.0.1:${app.server.address().port}`
-      try {
-        const pRes = await apiJson(appUrl, 'POST', '/api/projects', { name: 'Routing', path: dir })
-        const projectId = pRes.json.id
-        await apiJson(appUrl, 'POST', `/api/projects/${projectId}/agents`, {
-          name: 'builder',
-          role_prompt: 'You are builder',
-        })
-        const tRes = await apiJson(appUrl, 'POST', `/api/projects/${projectId}/tasks`, {
-          title: 'Final Orchestrator Complete',
-          createWorktree: false,
-        })
-        const taskId = tRes.json.id
-        await apiJson(appUrl, 'POST', `/api/tasks/${taskId}/workflow`, {
-          name: 'Final Review Flow',
-          final_orchestrator_review: true,
-          auto_start: true,
-          steps: [{ agent: 'builder', gate: 'auto' }],
-        })
-        await app.bus.waitForIdle()
-
-        const wf = app.db.getTaskWorkflow(taskId)
-        assert.equal(wf?.status, 'completed')
-
-        const userMsgs = app.db.listMessages(projectId, undefined, 'user', taskId)
-        const agentMsgs = app.db.listMessages(projectId, undefined, 'agents', taskId)
-        const completions = userMsgs.filter(
-          (m) => m.author_type === 'system' && m.body === 'Workflow "Final Review Flow" completed — Shipped cleanly',
-        )
-        assert.equal(completions.length, 1)
-        assert.ok(!userMsgs.some((m) => m.author_type === 'agent'))
-        assert.ok(agentMsgs.some((m) => m.author_name === 'builder' && m.body.includes('internal step output')))
-        assert.ok(agentMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Orchestrator final review')))
-        assert.ok(!userMsgs.some((m) => m.author_type === 'system' && m.body.includes('→ Orchestrator final review')))
-
-        const runs = app.db.listRuns(projectId, taskId)
-        assert.ok(runs.some((r) => r.actor_type === 'orchestrator' && r.agent_id === null))
-      } finally {
-        await app.close()
-      }
-
-      // Case 2: Orchestrator gate pauses workflow cleanly when Orchestrator returns workflow_pause
-      const db = createDb(path.join(dir, 'orch-final-pause.sqlite'))
-      try {
-        const project = db.createProject({ name: 'Final Pause', path: dir })
-        db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
-        const task = db.createTask({ project_id: project.id, title: 'Final pause task' })
-        db.createTaskWorkflow({
-          project_id: project.id,
-          task_id: task.id,
-          name: 'Final Pause Flow',
-          final_orchestrator_review: true,
-          steps: [{ agent: 'builder', gate: 'auto' }],
-        })
-        const bus = createEventBus({
-          db,
-          apiUrl: 'http://127.0.0.1:8787',
-          runner: {
-            run: async () => ({
-              status: 'completed',
-              output: 'Builder intermediate output',
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: null,
-            }),
-            runOrchestrator: async () => ({
-              status: 'completed',
-              output: JSON.stringify({
-                actions: [
-                  { type: 'reply_user', message: 'Holding release for verification.' },
-                  { type: 'workflow_pause', reason: 'Awaiting manual check' },
-                ],
-              }),
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: null,
-            }),
-            cancelRun: () => false,
-            cancelRunAndWait: async () => false,
-            getActiveRunIds: () => [],
-          },
-        })
-        bus.startTaskWorkflow(task.id)
-        await bus.waitForIdle()
-
-        assert.equal(db.getTaskWorkflow(task.id)?.status, 'paused')
-        const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
-        const agentMsgs = db.listMessages(project.id, undefined, 'agents', task.id)
-        assert.ok(userMsgs.some((m) => m.author_name === 'orchestrator' && m.body === 'Holding release for verification.'))
-        assert.ok(!userMsgs.some((m) => m.author_name === 'builder'))
-        assert.ok(agentMsgs.some((m) => m.author_name === 'builder' && m.body === 'Builder intermediate output'))
-      } finally {
-        db.close()
-      }
-    })
-  })
-
   it('runs a second workflow (PR Review & Fix) after the first completes while preserving history', async () => {
     await withTempDir(async (dir) => {
       const db = createDb(path.join(dir, 'sequential-wf.sqlite'))
@@ -1709,89 +1348,6 @@ describe('Workflow Engine & REST API', () => {
     })
   })
 
-  it('pauses workflow when orchestrator gate fails, is cancelled, or returns non-transitioning actions', async () => {
-    await withTempDir(async (dir) => {
-      const db = createDb(path.join(dir, 'gate-deadlock.sqlite'))
-      const project = db.createProject({ name: 'GateDeadlock', path: dir })
-      db.createAgent({ project_id: project.id, name: 'builder', role_prompt: 'Build' })
-
-      const modes = ['noop', 'failed', 'cancelled']
-      try {
-        for (const mode of modes) {
-          const task = db.createTask({ project_id: project.id, title: `Gate ${mode}` })
-          const wf = db.createTaskWorkflow({
-            project_id: project.id,
-            task_id: task.id,
-            name: `Flow ${mode}`,
-            steps: [{ agent: 'builder', gate: 'orchestrator' }],
-          })
-          const emitted = []
-          const bus = createEventBus({
-            db,
-            apiUrl: 'http://127.0.0.1:8787',
-            emit: (ev) => emitted.push(ev),
-            runner: {
-              run: async () => ({
-                status: 'completed',
-                output: 'step done',
-                error: null,
-                costUsd: 0.01,
-                sessionCostUsd: 0.01,
-                sessionId: null,
-              }),
-              runOrchestrator: async () => {
-                if (mode === 'noop') {
-                  return {
-                    status: 'completed',
-                    output: JSON.stringify({ actions: [{ type: 'reply_user', message: 'Still thinking' }] }),
-                    error: null,
-                    costUsd: 0.01,
-                    sessionCostUsd: 0.01,
-                    sessionId: 'o1',
-                  }
-                }
-                if (mode === 'failed') {
-                  return {
-                    status: 'failed',
-                    output: '',
-                    error: 'rate limited',
-                    costUsd: 0,
-                    sessionCostUsd: 0,
-                    sessionId: null,
-                  }
-                }
-                return {
-                  status: 'cancelled',
-                  output: '',
-                  error: null,
-                  costUsd: 0,
-                  sessionCostUsd: 0,
-                  sessionId: null,
-                }
-              },
-              cancelRun: () => false,
-              cancelRunAndWait: async () => false,
-              cancelAllRunsAndWait: async () => {},
-              getActiveRunIds: () => [],
-            },
-          })
-
-          bus.startTaskWorkflow(task.id)
-          await bus.waitForIdle()
-
-          const afterWf = db.getTaskWorkflowById(wf.id)
-          assert.equal(afterWf?.status, 'paused', `expected paused for mode=${mode}`)
-          assert.ok(afterWf?.last_error, `expected last_error for mode=${mode}`)
-          assert.ok(
-            emitted.some((e) => e.type === 'task_workflow.updated' && e.payload?.id === wf.id && e.payload?.status === 'paused'),
-          )
-        }
-      } finally {
-        db.close()
-      }
-    })
-  })
-
   it('resumeTaskWorkflow rejects waiting_approval with 409 and advances past a completed step instead of re-running it', async () => {
     await withTempDir(async (dir) => {
       const db = createDb(path.join(dir, 'resume-guard.sqlite'))
@@ -1858,7 +1414,7 @@ describe('Workflow Engine & REST API', () => {
     })
   })
 
-  it('rejects forward workflow_send_back, resolves repeated agents backwards, clears target summary, and enters final_orchestrator_review from paused/running', async () => {
+  it('rejects forward send-back, resolves repeated agents backwards, clears target summary, and completes on advancing final step', async () => {
     await withTempDir(async (dir) => {
       const db = createDb(path.join(dir, 'sendback-safety.sqlite'))
       const project = db.createProject({ name: 'SendBackSafety', path: dir })
@@ -1869,7 +1425,6 @@ describe('Workflow Engine & REST API', () => {
         project_id: project.id,
         task_id: task.id,
         name: 'Repeated dev',
-        final_orchestrator_review: true,
         max_loops: 3,
         steps: [
           { agent: 'dev', gate: 'auto' },
@@ -1886,14 +1441,6 @@ describe('Workflow Engine & REST API', () => {
             executed.push(input.agent.name)
             return { status: 'completed', output: 'done dev', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
           },
-          runOrchestrator: async () => ({
-            status: 'completed',
-            output: '{"actions":[{"type":"workflow_complete","summary":"Final OK"}]}',
-            error: null,
-            costUsd: 0,
-            sessionCostUsd: 0,
-            sessionId: null,
-          }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           cancelAllRunsAndWait: async () => {},
@@ -1928,14 +1475,12 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(afterSendBack.steps[2].summary, null)
         await bus.waitForIdle()
 
-        // Advancing final step from paused with final_orchestrator_review enters waiting_orchestrator
+        // Advancing final step from paused completes workflow deterministically
         db.updateTaskWorkflow(wf.id, { status: 'paused', current_step_index: 2 })
         bus.advanceTaskWorkflow(task.id, 'Manual advance from paused')
         const afterAdvance = db.getTaskWorkflowById(wf.id)
-        assert.equal(afterAdvance.status, 'waiting_orchestrator')
+        assert.equal(afterAdvance.status, 'completed')
         assert.ok(executed.length >= 1)
-        await bus.waitForIdle()
-        assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
       } finally {
         await bus.shutdown()
         db.close()
@@ -1943,147 +1488,7 @@ describe('Workflow Engine & REST API', () => {
     })
   })
 
-  it('wakes Task Orchestrator to post a User Chat summary when an auto workflow (final_orchestrator_review=false) completes, without double-waking final_orchestrator_review=true', async () => {
-    await withTempDir(async (dir) => {
-      // Case 1: final_orchestrator_review = false (e.g., 1-step PR Review workflow)
-      const db1 = createDb(path.join(dir, 'auto-complete-summary.sqlite'))
-      const project1 = db1.createProject({ name: 'PRReviewProj', path: dir })
-      db1.createAgent({ project_id: project1.id, name: 'reviewer', role_prompt: 'Review PRs' })
-      const task1 = db1.createTask({ project_id: project1.id, title: 'Review PR #42' })
-      db1.createTaskWorkflow({
-        project_id: project1.id,
-        task_id: task1.id,
-        name: 'PR Review',
-        final_orchestrator_review: false,
-        steps: [{ agent: 'reviewer', instruction: 'Review PR diff', gate: 'auto' }],
-      })
-
-      const orchPrompts1 = []
-      const bus1 = createEventBus({
-        db: db1,
-        apiUrl: 'http://127.0.0.1:8787',
-        runner: {
-          run: async () => ({
-            status: 'completed',
-            output: '## Report\nVerdict: Request Changes\n- High: Missing auth check on PATCH /api/projects',
-            error: null,
-            costUsd: 0.02,
-            sessionCostUsd: 0.02,
-            sessionId: null,
-          }),
-          runOrchestrator: async (input) => {
-            orchPrompts1.push(input.prompt)
-            return {
-              status: 'completed',
-              output: JSON.stringify({
-                actions: [
-                  {
-                    type: 'reply_user',
-                    message: 'PR #42 Review Summary — Verdict: Request Changes. High: missing auth check.',
-                  },
-                ],
-              }),
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: null,
-            }
-          },
-          cancelRun: () => false,
-          cancelRunAndWait: async () => false,
-          cancelAllRunsAndWait: async () => {},
-          getActiveRunIds: () => [],
-        },
-      })
-
-      try {
-        bus1.startTaskWorkflow(task1.id)
-        await bus1.waitForIdle()
-
-        assert.equal(db1.getTaskWorkflow(task1.id)?.status, 'completed')
-        assert.equal(orchPrompts1.length, 1)
-        assert.match(orchPrompts1[0], /workflow_completed/)
-        assert.match(orchPrompts1[0], /PR Review/)
-        assert.match(orchPrompts1[0], /reply_user/)
-        assert.match(orchPrompts1[0], /worker:reviewer:latest/)
-
-        const userMsgs = db1.listMessages(project1.id, undefined, 'user', task1.id)
-        assert.ok(
-          userMsgs.some(
-            (m) =>
-              m.author_type === 'agent' &&
-              m.author_name === 'orchestrator' &&
-              m.body.includes('PR #42 Review Summary'),
-          ),
-        )
-      } finally {
-        await bus1.shutdown()
-        db1.close()
-      }
-
-      // Case 2: final_orchestrator_review = true must NOT double-wake after workflow_complete
-      const db2 = createDb(path.join(dir, 'final-review-no-double-wake.sqlite'))
-      const project2 = db2.createProject({ name: 'FinalReviewProj', path: dir })
-      db2.createAgent({ project_id: project2.id, name: 'builder', role_prompt: 'Build' })
-      const task2 = db2.createTask({ project_id: project2.id, title: 'Feature work' })
-      db2.createTaskWorkflow({
-        project_id: project2.id,
-        task_id: task2.id,
-        name: 'Build & Review',
-        final_orchestrator_review: true,
-        steps: [{ agent: 'builder', gate: 'auto' }],
-      })
-
-      let orchWakeCount2 = 0
-      const bus2 = createEventBus({
-        db: db2,
-        apiUrl: 'http://127.0.0.1:8787',
-        runner: {
-          run: async () => ({
-            status: 'completed',
-            output: 'Implemented feature',
-            error: null,
-            costUsd: 0.01,
-            sessionCostUsd: 0.01,
-            sessionId: null,
-          }),
-          runOrchestrator: async () => {
-            orchWakeCount2 += 1
-            return {
-              status: 'completed',
-              output: JSON.stringify({
-                actions: [
-                  { type: 'reply_user', message: 'Feature shipped cleanly.' },
-                  { type: 'workflow_complete', summary: 'Shipped' },
-                ],
-              }),
-              error: null,
-              costUsd: 0.01,
-              sessionCostUsd: 0.01,
-              sessionId: null,
-            }
-          },
-          cancelRun: () => false,
-          cancelRunAndWait: async () => false,
-          cancelAllRunsAndWait: async () => {},
-          getActiveRunIds: () => [],
-        },
-      })
-
-      try {
-        bus2.startTaskWorkflow(task2.id)
-        await bus2.waitForIdle()
-
-        assert.equal(db2.getTaskWorkflow(task2.id)?.status, 'completed')
-        assert.equal(orchWakeCount2, 1)
-      } finally {
-        await bus2.shutdown()
-        db2.close()
-      }
-    })
-  })
-
-  it('cleans up worktree/sessions/notices on PATCH status=done, serves linked-pr & auto-links on create, and supports action=skip|dismiss on approvals', async () => {
+  it('cleans up worktree/sessions on PATCH status=done, serves linked-pr & auto-links on create, and supports action=skip|dismiss on approvals', async () => {
     await withTempDir(async (dir) => {
       const repoDir = path.join(dir, 'repo')
       const wtRoot = path.join(dir, 'wt')
@@ -2164,19 +1569,9 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(createStatus, 201)
         assert.equal(linkedTask.pr_url, 'https://github.com/acme/repo/pull/448')
 
-        // PATCH status=done cleans up sessions, notices, and orchestrator state
+        // PATCH status=done cleans up sessions
         const builderAgent = app.db.getAgentByName(project.id, 'builder')
         app.db.upsertTaskSession(linkedTask.id, builderAgent.id, 'sess-cleanup', 0.5)
-        app.db.updateTask(linkedTask.id, {
-          orchestrator_session_id: 'orch-cleanup',
-          orchestrator_cumulative_cost_usd: 0.25,
-        })
-        app.db.enqueueOrchestratorNotice({
-          project_id: project.id,
-          task_id: linkedTask.id,
-          kind: 'worker_finished',
-          payload: { agent: 'builder' },
-        })
         const { status: patchStatus, json: doneTask } = await apiJson(
           baseUrl,
           'PATCH',
@@ -2186,11 +1581,8 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(patchStatus, 200)
         assert.equal(doneTask.status, 'done')
         assert.equal(doneTask.worktree_path, null)
-        assert.equal(doneTask.orchestrator_session_id, null)
-        assert.equal(doneTask.orchestrator_cumulative_cost_usd, 0)
         assert.ok(doneTask.closed_at)
         assert.deepEqual(app.db.listTaskSessions(linkedTask.id), [])
-        assert.deepEqual(app.db.listUnconsumedOrchestratorNotices(linkedTask.id), [])
 
         // Workflow approval action: 'skip'
         const { json: skipTask } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
@@ -2258,12 +1650,12 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(app.db.getTaskWorkflow(dismissWfTask.id).status, 'paused')
         assert.equal(app.db.listRuns(project.id, dismissWfTask.id).length, runsBeforeDismiss)
 
-        // Non-workflow task approval action: 'dismiss' marks rejected without waking orchestrator
-        const orchBefore = orchCalls
+        // Non-workflow task approval action: 'dismiss' marks rejected without waking any agent
+        const runsBefore = orchCalls
         const taskAp = app.db.createApproval({
           project_id: project.id,
           task_id: dismissWfTask.id,
-          agent_name: 'orchestrator',
+          agent_name: 'builder',
           title: 'Optional question',
           brief: 'Ignore me',
         })
@@ -2277,8 +1669,209 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(dismissTaskApRes.json.approval.decision_note, 'dismissed note')
         assert.match(dismissTaskApRes.json.message.body, /Dismissed "Optional question"/)
         await app.bus.waitForIdle()
-        assert.equal(orchCalls, orchBefore)
-        assert.deepEqual(app.db.listUnconsumedOrchestratorNotices(dismissWfTask.id), [])
+        assert.equal(orchCalls, runsBefore)
+      } finally {
+        await app.close()
+      }
+    })
+  })
+
+  it('executes ephemeral zero-context steps and fresh_session steps without polluting task_sessions', async () => {
+    await withTempDir(async (dir) => {
+      const db = createDb(path.join(dir, 'ephemeral-wf.sqlite'))
+      const project = db.createProject({ name: 'EphemeralWf', path: dir })
+      const engineer = db.createAgent({ project_id: project.id, name: 'engineer', role_prompt: 'Build' })
+      const task = db.createTask({ project_id: project.id, title: 'Audit & Fix' })
+
+      // Seed prior chat history and an existing engineer session
+      db.createMessage({
+        project_id: project.id,
+        task_id: task.id,
+        channel: 'user',
+        author_type: 'user',
+        author_name: 'user',
+        body: 'SECRET_PRIOR_CHAT_MUST_NOT_LEAK_TO_EPHEMERAL',
+        mentions: [],
+        hop_count: 0,
+      })
+      db.upsertTaskSession(task.id, engineer.id, 'existing-eng-sess', 0.1)
+
+      const calls = []
+      const bus = createEventBus({
+        db,
+        apiUrl: 'http://127.0.0.1:8787',
+        runner: {
+          run: async (input) => {
+            calls.push({
+              agentName: input.agent.name,
+              resumeSessionId: input.resumeSessionId ?? null,
+              prompt: input.prompt,
+              allowMcp: input.agent.allow_mcp,
+              rolePrompt: input.agent.role_prompt,
+            })
+            return {
+              status: 'completed',
+              output: `${input.agent.name} finished cleanly.`,
+              error: null,
+              costUsd: 0.02,
+              sessionCostUsd: 0.02,
+              sessionId: `new-sess-${calls.length}`,
+            }
+          },
+          cancelRun: () => false,
+          cancelRunAndWait: async () => false,
+          cancelAllRunsAndWait: async () => {},
+          getActiveRunIds: () => [],
+        },
+      })
+
+      try {
+        const wf = db.createTaskWorkflow({
+          project_id: project.id,
+          task_id: task.id,
+          name: 'Ephemeral Flow',
+          steps: [
+            {
+              agent: 'security-audit',
+              ephemeral: true,
+              role_prompt: 'Strict auditor.',
+              instruction: 'Audit auth module',
+              gate: 'auto',
+            },
+            {
+              agent: 'engineer',
+              fresh_session: true,
+              instruction: 'Apply minimal fix',
+              gate: 'auto',
+            },
+            {
+              agent: 'engineer',
+              instruction: 'Verify existing session still intact',
+              gate: 'auto',
+            },
+          ],
+        })
+
+        bus.startTaskWorkflow(task.id, 'Overall audit goal')
+        await bus.waitForIdle()
+
+        assert.equal(db.getTaskWorkflowById(wf.id)?.status, 'completed')
+        assert.equal(calls.length, 3)
+
+        // Step 0: ephemeral zero-context step (no agents row, no session, no prior chat)
+        assert.equal(calls[0].agentName, 'security-audit')
+        assert.equal(calls[0].resumeSessionId, null)
+        assert.equal(calls[0].allowMcp, false)
+        assert.equal(calls[0].rolePrompt, 'Strict auditor.')
+        assert.match(calls[0].prompt, /Audit auth module/)
+        assert.match(calls[0].prompt, /Overall audit goal/)
+        assert.doesNotMatch(calls[0].prompt, /SECRET_PRIOR_CHAT_MUST_NOT_LEAK_TO_EPHEMERAL/)
+        assert.doesNotMatch(calls[0].prompt, /## Recent Board Messages/)
+        assert.equal(db.getAgentByName(project.id, 'security-audit'), null)
+
+        // Ephemeral step posted summary straight to Chat and recorded agent_id=null run
+        const userMsgs = db.listMessages(project.id, 20, 'user', task.id)
+        assert.ok(userMsgs.some((m) => m.author_name === 'security-audit' && m.body.includes('security-audit finished cleanly.')))
+        const ephRun = db.listRuns(project.id, task.id).find((r) => r.actor_name === 'security-audit')
+        assert.ok(ephRun)
+        assert.equal(ephRun.agent_id, null)
+
+        // Step 1: fresh_session=true skipped resume and did NOT overwrite existing-eng-sess
+        assert.equal(calls[1].agentName, 'engineer')
+        assert.equal(calls[1].resumeSessionId, null)
+
+        // Step 2: normal engineer step still resumed existing-eng-sess!
+        assert.equal(calls[2].agentName, 'engineer')
+        assert.equal(calls[2].resumeSessionId, 'existing-eng-sess')
+        assert.equal(db.getTaskSession(task.id, engineer.id)?.bob_session_id, 'new-sess-3')
+      } finally {
+        await bus.shutdown()
+        db.close()
+      }
+    })
+  })
+
+  it('supports POST /api/tasks/:taskId/workflow/propose (template & custom), approve start, reject delete, and manual start auto-resolve', async () => {
+    await withTempDir(async (dir) => {
+      const woken = []
+      const app = await startServer({
+        dbPath: path.join(dir, 'propose.sqlite'),
+        port: 0,
+        worktreeRoot: path.join(dir, 'wt'),
+        enablePrWatcher: false,
+        spawnFn: makeFakeSpawn(async (_cmd, args, options) => {
+          woken.push({ agent: options.env.OWLERY_AGENT_NAME, prompt: args[args.length - 1] })
+          return {
+            stdout: JSON.stringify({ type: 'result', status: 'success', last_message: 'ok', stats: { session_costs: 0.01 } }) + '\n',
+            code: 0,
+          }
+        }),
+      })
+      const baseUrl = `http://127.0.0.1:${app.server.address().port}`
+
+      try {
+        const { json: project } = await apiJson(baseUrl, 'POST', '/api/projects', { name: 'Propose', path: dir })
+        await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/agents`, { name: 'engineer', role_prompt: 'Build' })
+        await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/workflows`, {
+          name: 'Bug Fix',
+          steps: [{ agent: 'engineer', gate: 'auto' }],
+        })
+
+        // 1. Propose from template -> idle workflow + workflow_proposal approval -> approve starts it
+        const { json: t1 } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, { title: 'T1', createWorktree: false })
+        const prop1 = await apiJson(baseUrl, 'POST', `/api/tasks/${t1.id}/workflow/propose`, {
+          template: 'bug fix',
+          prompt: 'Fix the crash',
+          agent_name: 'engineer',
+        })
+        assert.equal(prop1.status, 201)
+        assert.equal(prop1.json.workflow.status, 'idle')
+        assert.equal(prop1.json.approval.kind, 'workflow_proposal')
+        assert.match(prop1.json.approval.title, /Approve workflow: Bug Fix/)
+        assert.equal(woken.length, 0)
+
+        const approve1 = await apiJson(baseUrl, 'POST', `/api/approvals/${prop1.json.approval.id}/decide`, {
+          decision: 'approved',
+        })
+        assert.equal(approve1.status, 200)
+        await app.bus.waitForIdle()
+        assert.equal(app.db.getTaskWorkflowById(prop1.json.workflow.id)?.status, 'completed')
+        assert.ok(woken.some((w) => w.agent === 'engineer' && w.prompt.includes('Fix the crash')))
+
+        // 2. Propose custom workflow with ephemeral step -> reject with feedback deletes idle workflow & wakes agent
+        const { json: t2 } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, { title: 'T2', createWorktree: false })
+        const prop2 = await apiJson(baseUrl, 'POST', `/api/tasks/${t2.id}/workflow/propose`, {
+          name: 'Custom Audit',
+          prompt: 'Check routes',
+          agent_name: 'engineer',
+          steps: [
+            { agent: 'auditor', ephemeral: true, role_prompt: 'Security auditor', instruction: 'Inspect', gate: 'auto' },
+            { agent: 'engineer', gate: 'approval' },
+          ],
+        })
+        assert.equal(prop2.status, 201)
+        assert.match(prop2.json.approval.brief, /0-context|ephemeral/i)
+        const reject2 = await apiJson(baseUrl, 'POST', `/api/approvals/${prop2.json.approval.id}/decide`, {
+          decision: 'rejected',
+          note: 'Skip the auditor step',
+        })
+        assert.equal(reject2.status, 200)
+        await app.bus.waitForIdle()
+        assert.equal(app.db.getTaskWorkflow(t2.id), null)
+        assert.ok(woken.some((w) => w.agent === 'engineer' && w.prompt.includes('Skip the auditor step')))
+
+        // 3. Manual start auto-resolves pending workflow_proposal approval
+        const { json: t3 } = await apiJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, { title: 'T3', createWorktree: false })
+        const prop3 = await apiJson(baseUrl, 'POST', `/api/tasks/${t3.id}/workflow/propose`, {
+          template: 'Bug Fix',
+          agent_name: 'engineer',
+        })
+        assert.equal(prop3.status, 201)
+        assert.equal(app.db.getApproval(prop3.json.approval.id)?.status, 'pending')
+        const start3 = await apiJson(baseUrl, 'POST', `/api/tasks/${t3.id}/workflow/start`, {})
+        assert.equal(start3.status, 200)
+        await app.bus.waitForIdle()
+        assert.notEqual(app.db.getApproval(prop3.json.approval.id)?.status, 'pending')
       } finally {
         await app.close()
       }

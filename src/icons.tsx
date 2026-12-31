@@ -1,4 +1,4 @@
-import { Bot, Compass, Hammer, Search, ShieldCheck, Users } from 'lucide-react';
+import { Bot, Compass, Hammer, Search, ShieldCheck, Wrench } from 'lucide-react';
 
 export const ICON_STROKE = 1.75;
 
@@ -84,13 +84,12 @@ export function AgentIcon({ name, size = ICON_SIZE.sm, className }: AgentIconPro
       return <Search size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
     case 'architect':
       return <Compass size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
+    case 'engineer':
+      return <Wrench size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
     case 'builder':
       return <Hammer size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
     case 'reviewer':
       return <ShieldCheck size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
-    case 'orchestrator':
-    case 'lead':
-      return <Users size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
     default:
       return <Bot size={size} strokeWidth={ICON_STROKE} className={className} aria-hidden="true" />;
   }

@@ -134,8 +134,8 @@ describe('Security, Contracts & API optimizations', () => {
       const createdRun = app.db.createRun({
         project_id: proj.json.id,
         task_id: task.json.id,
-        actor_type: 'orchestrator',
-        actor_name: 'orchestrator',
+        actor_type: 'agent',
+        actor_name: 'engineer',
         status: 'completed',
         prompt: 'VERY_LONG_PROMPT_PAYLOAD',
         output: 'VERY_LONG_OUTPUT_PAYLOAD',
@@ -191,7 +191,7 @@ describe('Security, Contracts & API optimizations', () => {
     })
   })
 
-  it('wakes builder directly when approving a PR-watcher approval during an active workflow and forwards deferred_delegations on guardrail_budget approve', async () => {
+  it('wakes builder directly when approving a PR-watcher approval during an active workflow and resumes guardrail_budget', async () => {
     const prompts = []
     await withApp(
       async ({ app, port }) => {
@@ -202,8 +202,8 @@ describe('Security, Contracts & API optimizations', () => {
           project_id: proj.id,
           task_id: task.id,
           name: 'CI pipeline',
-          status: 'waiting_orchestrator',
-          steps: [{ agent: 'builder', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 }],
+          status: 'paused',
+          steps: [{ agent: 'builder', gate: 'auto', status: 'pending', attempts: 1 }],
         })
         const prApproval = app.db.createApproval({
           project_id: proj.id,
@@ -224,18 +224,15 @@ describe('Security, Contracts & API optimizations', () => {
         await app.bus.waitForIdle()
         assert.ok(prompts.some((p) => p.includes('Fix unit-tests on PR #9')))
 
-        // deferred_delegations forwarded on guardrail_budget approval notice
-        const task2 = app.db.createTask({ project_id: proj.id, title: 'Deferred', max_cost_usd: 0.5 })
+        // guardrail_budget approval raises max_cost_usd cleanly
+        const task2 = app.db.createTask({ project_id: proj.id, title: 'Budget raise', max_cost_usd: 0.5 })
         const budgetAp = app.db.createApproval({
           project_id: proj.id,
           task_id: task2.id,
-          agent_name: 'orchestrator',
+          agent_name: 'owlery',
           kind: 'guardrail_budget',
           title: 'Budget reached',
           brief: 'Raise cap',
-          payload_json: JSON.stringify({
-            deferred_delegations: [{ type: 'delegate', agent: 'builder', prompt: 'Deferred work payload' }],
-          }),
         })
         const decideBudget = await rawRequest(port, {
           method: 'POST',
@@ -244,16 +241,16 @@ describe('Security, Contracts & API optimizations', () => {
           body: JSON.stringify({ decision: 'approved', new_max_cost_usd: 5.0 }),
         })
         assert.equal(decideBudget.status, 200)
+        assert.equal(app.db.getTask(task2.id)?.max_cost_usd, 5.0)
         await app.bus.waitForIdle()
-        assert.ok(prompts.some((p) => p.includes('Deferred work payload')))
 
         // PR-watcher approval with active workflow and exhausted budget still returns 200 + system notice
         const task3 = app.db.createTask({ project_id: proj.id, title: 'PR exhausted', max_cost_usd: 0.1 })
         app.db.createRun({
           project_id: proj.id,
           task_id: task3.id,
-          actor_type: 'orchestrator',
-          actor_name: 'orchestrator',
+          actor_type: 'agent',
+          actor_name: 'builder',
           status: 'completed',
           prompt: 'prior',
           cost_usd: 0.5,
@@ -262,8 +259,8 @@ describe('Security, Contracts & API optimizations', () => {
           project_id: proj.id,
           task_id: task3.id,
           name: 'Active wf',
-          status: 'waiting_orchestrator',
-          steps: [{ agent: 'builder', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 }],
+          status: 'paused',
+          steps: [{ agent: 'builder', gate: 'auto', status: 'pending', attempts: 1 }],
         })
         const prApExhausted = app.db.createApproval({
           project_id: proj.id,
@@ -289,11 +286,7 @@ describe('Security, Contracts & API optimizations', () => {
         spawnFn: (_cmd, args) => {
           const prompt = String(args[args.length - 1] ?? '')
           prompts.push(prompt)
-          return createFakeChild(() =>
-            prompt.includes('# Task Orchestrator')
-              ? JSON.stringify({ actions: [{ type: 'reply_user', message: 'Noted deferred.' }] })
-              : 'Fixed PR #9',
-          )
+          return createFakeChild(() => 'Fixed PR #9')
         },
       },
     )

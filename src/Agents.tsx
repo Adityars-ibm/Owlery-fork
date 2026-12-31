@@ -298,7 +298,7 @@ export function Agents({
     <div className="view-scroll">
       <div className="view-toolbar">
         <div className="view-subheading">
-          Specialist agents delegated automatically by the Task Orchestrator, or woken manually.
+          Task agents you can message directly, mention in Task Rooms, or wire into workflows.
         </div>
         <button type="button" className="btn btn-primary" onClick={() => openCreateForm()}>
           <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -359,7 +359,7 @@ export function Agents({
               <input
                 id="agent-name"
                 className="input input-mono"
-                placeholder="e.g. builder or reviewer"
+                placeholder="e.g. engineer or reviewer"
                 value={form.name}
                 onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                 required

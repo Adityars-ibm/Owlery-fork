@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { Agent, PrStatusSnapshot, Task, Workflow } from './api';
 import { ICON_SIZE, ICON_STROKE } from './icons';
-import { getPendingCiLabel, isApprovalRequiredCheck } from './prStatusUtils';
+import { getPendingCiLabel, isApprovalRequiredCheck, isExternalPrTask } from './prStatusUtils';
 
 interface PrStatusBarProps {
   task: Task;
@@ -143,14 +143,17 @@ export function PrStatusBar({
   const stateMeta = prStateMeta(status);
   const ciMeta = ciBadgeMeta(status);
   const revMeta = reviewBadgeMeta(status?.reviewDecision);
-  const hasBuilder = agents.some((a) => a.name.toLowerCase() === 'builder');
+  const fixAgent =
+    agents.find((a) => a.name.toLowerCase() === 'engineer') ??
+    agents.find((a) => a.name.toLowerCase() === 'builder') ??
+    null;
+  const hasBuilder = Boolean(fixAgent);
   const prCommentsWorkflow =
     workflows.find((w) => /address\s*pr\s*comments/i.test(w.name)) ??
     workflows.find((w) => /pr\s*review\s*(&|and)\s*fix/i.test(w.name));
   const hasAddressPrCommentsTemplate = Boolean(prCommentsWorkflow);
   const isOpenTask = task.status === 'open';
-  const isExternalPr =
-    status?.isOwnPr === false || /Review Mode:\s*External PR review/i.test(task.scope ?? '');
+  const isExternalPr = isExternalPrTask(task, status);
 
   const buildFixPrompt = (): string => {
     const parts: string[] = [`Please fix the issues on ${task.pr_url}.`];
@@ -401,7 +404,7 @@ export function PrStatusBar({
                     ) : (
                       <Wrench size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                     )}
-                    Wake @builder to fix
+                    Wake @{fixAgent?.name ?? 'engineer'} to fix
                   </button>
                 )}
                 {!hasActiveWorkflow && hasAddressPrCommentsTemplate && (

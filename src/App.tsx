@@ -18,7 +18,6 @@ import {
   ArrowUp,
   Bell,
   BellOff,
-  BookOpen,
   Bot,
   Brain,
   Check,
@@ -45,7 +44,6 @@ import {
   Loader2,
   Menu,
   MessageSquare,
-  MessagesSquare,
   Monitor,
   Moon,
   Pencil,
@@ -90,7 +88,6 @@ import {
   listProjectPrStatuses,
   listProjects,
   listRuns,
-  listTaskMemories,
   listTaskWorkflows,
   listTasks,
   listWorkflows,
@@ -101,7 +98,6 @@ import {
   postMessage,
   refreshGitHubQueue,
   refreshTaskPrStatus,
-  resetOrchestratorSession,
   resetTaskSession,
   retryRun,
   subscribeEvents,
@@ -125,7 +121,6 @@ import {
   type Task,
   type TaskArtifactSummary,
   type TaskGitStatus,
-  type TaskMemory,
   type TaskWorkflow,
   type TaskWorkflowStatus,
   type Workflow,
@@ -142,7 +137,6 @@ import { ProjectBoard } from './ProjectBoard';
 import { Runs, type RunsScope } from './Runs';
 import { SelectDropdown } from './SelectDropdown';
 import { TaskArtifactsTab } from './TaskArtifactsTab';
-import { TaskMemoryPanel } from './TaskMemoryPanel';
 import { TaskWorkflowsTab } from './TaskWorkflowsTab';
 import { useModalFocusTrap } from './useModalFocusTrap';
 import { WorkflowStepper } from './WorkflowStepper';
@@ -166,8 +160,6 @@ type ThemeMode = 'system' | 'dark' | 'light';
 const THEME_STORAGE_KEY = 'owlery.theme';
 const TASK_TAB_ORDER: readonly TaskTabKey[] = [
   'chat',
-  'agent-chat',
-  'task-memory',
   'workflows',
   'artifacts',
   'inbox',
@@ -198,8 +190,6 @@ function ViewLoadingFallback() {
 type MainMode = 'board' | 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
 type TaskTabKey =
   | 'chat'
-  | 'agent-chat'
-  | 'task-memory'
   | 'workflows'
   | 'artifacts'
   | 'inbox'
@@ -244,7 +234,6 @@ function workflowDotColor(status: TaskWorkflowStatus): string | null {
     case 'running':
       return 'var(--info)';
     case 'waiting_approval':
-    case 'waiting_orchestrator':
       return 'var(--accent)';
     case 'paused':
       return 'var(--warning)';
@@ -385,7 +374,6 @@ const ACTIVE_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
   'running',
   'paused',
   'waiting_approval',
-  'waiting_orchestrator',
 ]);
 
 export function App() {
@@ -435,7 +423,6 @@ export function App() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
-  const [taskMemories, setTaskMemories] = useState<TaskMemory[]>([]);
   const [taskArtifacts, setTaskArtifacts] = useState<TaskArtifactSummary[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
@@ -486,7 +473,6 @@ export function App() {
   const [taskAutoStartWorkflow, setTaskAutoStartWorkflow] = useState(false);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
   const [customWfSteps, setCustomWfSteps] = useState<DraftWorkflowStep[]>([]);
-  const [customWfFinalReview, setCustomWfFinalReview] = useState(false);
   const [customWfMaxLoops, setCustomWfMaxLoops] = useState('2');
   const [customWfMaxCost, setCustomWfMaxCost] = useState('');
   const [customWfSaveAsTemplate, setCustomWfSaveAsTemplate] = useState(false);
@@ -532,7 +518,6 @@ export function App() {
   const [completingTask, setCompletingTask] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [resettingSessionKey, setResettingSessionKey] = useState<string | null>(null);
-  const [resettingOrchestratorSession, setResettingOrchestratorSession] = useState(false);
 
   const browseReqIdRef = useRef(0);
   const gitStatusReqIdRef = useRef(0);
@@ -816,7 +801,6 @@ export function App() {
     setApprovals([]);
     setMessages([]);
     setMemories([]);
-    setTaskMemories([]);
     setTaskArtifacts([]);
     setRuns([]);
     setRunActivityByRunId({});
@@ -875,28 +859,8 @@ export function App() {
     setWorkflowAttachRequestSeq(0);
     setShowHeaderDetails(false);
     setWorkflowHistory([]);
-    setTaskMemories([]);
     setTaskArtifacts([]);
   }, [activeTaskId]);
-
-  const refreshTaskMemories = useCallback(async (taskId: string) => {
-    try {
-      const list = await listTaskMemories(taskId);
-      if (activeTaskIdRef.current === taskId) {
-        setTaskMemories(list);
-      }
-    } catch {
-      // Ignore task memory fetch errors so main UI stays responsive.
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!activeTaskId) {
-      setTaskMemories([]);
-      return;
-    }
-    void refreshTaskMemories(activeTaskId);
-  }, [activeTaskId, refreshTaskMemories]);
 
   const refreshTaskArtifacts = useCallback(async (taskId: string) => {
     try {
@@ -1061,21 +1025,6 @@ export function App() {
       );
     };
 
-    const isTaskMemoryForProject = (
-      payload: unknown,
-      projectId: string
-    ): payload is TaskMemory => {
-      if (!payload || typeof payload !== 'object') return false;
-      const candidate = payload as Partial<TaskMemory>;
-      return (
-        typeof candidate.id === 'string' &&
-        typeof candidate.task_id === 'string' &&
-        typeof candidate.key === 'string' &&
-        typeof candidate.content === 'string' &&
-        (candidate.project_id === undefined || candidate.project_id === projectId)
-      );
-    };
-
     const isTaskArtifactSummary = (
       candidate: unknown,
       projectId: string
@@ -1190,7 +1139,6 @@ export function App() {
       void refreshActiveProjectData(pid);
       const tid = activeTaskIdRef.current;
       if (tid) {
-        void refreshTaskMemories(tid);
         void refreshTaskArtifacts(tid);
         void refreshTaskWorkflowHistory(tid);
       }
@@ -1307,12 +1255,8 @@ export function App() {
             Notification.permission === 'granted' &&
             document.hidden
           ) {
-            const isOrchestrator = p.actor_type === 'orchestrator' || (!p.actor_type && p.agent_id === null);
-            const actorLabel = isOrchestrator
-              ? typeof p.actor_name === 'string' && p.actor_name
-                ? p.actor_name
-                : 'orchestrator'
-              : typeof p.agent_id === 'string'
+            const actorLabel =
+              typeof p.agent_id === 'string'
                 ? `@${agentsRef.current.find((a) => a.id === p.agent_id)?.name ?? 'Agent'}`
                 : typeof p.actor_name === 'string' && p.actor_name
                   ? `@${p.actor_name}`
@@ -1440,7 +1384,6 @@ export function App() {
           void refreshNotifications();
           if (pid && ev.projectId === pid) {
             setActiveTaskId(null);
-            setTaskMemories([]);
             setTaskArtifacts([]);
             setWorkflowHistory([]);
             setRunActivityByRunId({});
@@ -1521,41 +1464,6 @@ export function App() {
           }
           pending.add('tasks');
           schedule();
-          return;
-        }
-
-        if (type === 'task_memory.updated') {
-          if (isTaskMemoryForProject(ev.payload, pid)) {
-            const incoming = ev.payload;
-            if (activeTaskIdRef.current === incoming.task_id) {
-              setTaskMemories((prev) => {
-                const idx = prev.findIndex((m) => m.id === incoming.id || m.key === incoming.key);
-                if (idx >= 0) {
-                  const next = prev.slice();
-                  next[idx] = incoming;
-                  return next;
-                }
-                return [incoming, ...prev];
-              });
-            }
-          } else if (activeTaskIdRef.current) {
-            void refreshTaskMemories(activeTaskIdRef.current);
-          }
-          return;
-        }
-
-        if (type === 'task_memory.deleted') {
-          if (ev.payload && typeof ev.payload === 'object') {
-            const p = ev.payload as { task_id?: unknown; key?: unknown };
-            if (typeof p.task_id === 'string' && typeof p.key === 'string') {
-              if (activeTaskIdRef.current === p.task_id) {
-                const deletedKey = p.key;
-                setTaskMemories((prev) => prev.filter((m) => m.key !== deletedKey));
-              }
-            } else if (activeTaskIdRef.current) {
-              void refreshTaskMemories(activeTaskIdRef.current);
-            }
-          }
           return;
         }
 
@@ -1850,7 +1758,6 @@ export function App() {
     refreshProfile,
     refreshProjects,
     refreshRuns,
-    refreshTaskMemories,
     refreshTaskArtifacts,
     refreshTaskWorkflowHistory,
   ]);
@@ -1925,11 +1832,6 @@ export function App() {
     [taskMessages]
   );
 
-  const taskAgentMessages = useMemo(
-    () => taskMessages.filter((m) => m.channel === 'agents'),
-    [taskMessages]
-  );
-
   const taskApprovals = useMemo(() => {
     if (!activeProject || !activeTask) return [];
     return approvals.filter(
@@ -1972,7 +1874,6 @@ export function App() {
     void refreshActiveProjectData(pid);
     const tid = activeTaskIdRef.current;
     if (tid) {
-      void refreshTaskMemories(tid);
       void refreshTaskArtifacts(tid);
       void refreshTaskWorkflowHistory(tid);
     }
@@ -1980,7 +1881,6 @@ export function App() {
     refreshHealth,
     refreshProjects,
     refreshActiveProjectData,
-    refreshTaskMemories,
     refreshTaskArtifacts,
     refreshTaskWorkflowHistory,
   ]);
@@ -2271,7 +2171,6 @@ export function App() {
             await createWorkflow(created.id, {
               name: wfTpl.name,
               description: wfTpl.description,
-              final_orchestrator_review: wfTpl.final_orchestrator_review,
               max_loops: wfTpl.max_loops,
               max_cost_usd: wfTpl.max_cost_usd,
               steps: wfTpl.steps.map((s) => ({ ...s })),
@@ -2313,7 +2212,6 @@ export function App() {
     setTaskAutoStartWorkflow(false);
     setSelectedWorkflowId('');
     setCustomWfSteps([]);
-    setCustomWfFinalReview(false);
     setCustomWfMaxLoops('2');
     setCustomWfMaxCost('');
     setCustomWfSaveAsTemplate(false);
@@ -2441,7 +2339,6 @@ export function App() {
         : null;
     const saveAsTemplate = customWfSaveAsTemplate;
     const wfName = customWfName.trim() || `${title} workflow`;
-    const wfFinalReview = customWfFinalReview;
 
     if (wfMode === 'saved' && !chosenWorkflowId) {
       reportError('Please select a saved workflow or switch to None / Custom.');
@@ -2493,7 +2390,6 @@ export function App() {
         try {
           const wf = await attachTaskWorkflow(created.id, {
             name: wfName,
-            final_orchestrator_review: wfFinalReview,
             max_loops: maxLoops,
             max_cost_usd: maxCostUsd,
             steps: validCustomSteps,
@@ -3058,8 +2954,7 @@ export function App() {
       if (
         activeTask &&
         activeTask.id === taskId &&
-        (activeTask.sessions?.length ?? 0) <= 1 &&
-        !activeTask.orchestrator_session_id
+        (activeTask.sessions?.length ?? 0) <= 1
       ) {
         setShowSessionsPopover(false);
       }
@@ -3068,20 +2963,6 @@ export function App() {
       reportError(err);
     } finally {
       setResettingSessionKey(null);
-    }
-  };
-
-  const handleResetOrchestratorSession = async (taskId: string) => {
-    if (!activeProject || resettingOrchestratorSession) return;
-    setResettingOrchestratorSession(true);
-    try {
-      const result = await resetOrchestratorSession(taskId);
-      handleTaskUpdated(result.task);
-      void refreshRuns(activeProject.id);
-    } catch (err) {
-      reportError(err);
-    } finally {
-      setResettingOrchestratorSession(false);
     }
   };
 
@@ -3323,13 +3204,15 @@ export function App() {
   const handleWakeBuilderForPr = useCallback(
     async (prompt: string) => {
       if (!activeProject || !activeTask) return;
-      const builder = agents.find((a) => a.name.toLowerCase() === 'builder');
-      if (!builder) {
-        reportError('No @builder agent found in this project.');
+      const fixAgent =
+        agents.find((a) => a.name.toLowerCase() === 'engineer') ??
+        agents.find((a) => a.name.toLowerCase() === 'builder');
+      if (!fixAgent) {
+        reportError('No @engineer or @builder agent found in this project.');
         return;
       }
       try {
-        await wakeAgent(builder.id, prompt, activeTask.id);
+        await wakeAgent(fixAgent.id, prompt, activeTask.id);
         void refreshRuns(activeProject.id);
         void refreshAgents(activeProject.id);
       } catch (err) {
@@ -4108,7 +3991,6 @@ export function App() {
                   }}
                   onProjectReset={() => {
                     setActiveTaskId(null);
-                    setTaskMemories([]);
                     setWorkflowHistory([]);
                     setRunActivityByRunId({});
                     setActivityLogByRunId({});
@@ -4340,13 +4222,6 @@ export function App() {
                                 <strong className="bobcoin-amount">
                                   <BobcoinIcon size={ICON_SIZE.xs} />
                                   {activeTaskCostUsd.toFixed(2)}
-                                </strong>
-                              </span>
-                              <span>
-                                Wakes:{' '}
-                                <strong>
-                                  {activeTask.consecutive_wakes ?? 0} /{' '}
-                                  {activeTask.max_consecutive_wakes ?? 12}
                                 </strong>
                               </span>
                             </div>
@@ -4597,8 +4472,7 @@ export function App() {
                         </div>
                       )}
                     </div>
-                    {(activeTaskSessions.length > 0 ||
-                      Boolean(activeTask.orchestrator_session_id)) && (
+                    {activeTaskSessions.length > 0 && (
                       <div className="git-changes-wrap" ref={sessionsPopoverRef}>
                         <button
                           type="button"
@@ -4608,10 +4482,7 @@ export function App() {
                           onClick={handleToggleSessionsPopover}
                         >
                           <Radio size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          Sessions (
-                          {activeTaskSessions.length +
-                            (activeTask.orchestrator_session_id ? 1 : 0)}
-                          )
+                          Sessions ({activeTaskSessions.length})
                           <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         </button>
                         {showSessionsPopover && (
@@ -4623,10 +4494,7 @@ export function App() {
                             <div className="git-changes-header">
                               <span className="git-changes-title">
                                 <Radio size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                                Attached Sessions (
-                                {activeTaskSessions.length +
-                                  (activeTask.orchestrator_session_id ? 1 : 0)}
-                                )
+                                Attached Sessions ({activeTaskSessions.length})
                               </span>
                               <button
                                 type="button"
@@ -4640,37 +4508,6 @@ export function App() {
                             </div>
                             <div className="git-changes-body">
                               <div className="sessions-popover-list">
-                                {activeTask.orchestrator_session_id && (
-                                  <span
-                                    className="task-session-pill task-session-orchestrator"
-                                    title={activeTask.orchestrator_session_id}
-                                  >
-                                    orchestrator
-                                    <button
-                                      type="button"
-                                      className="task-session-reset"
-                                      title="Reset the Task Orchestrator session on this task"
-                                      aria-label="Reset session for orchestrator"
-                                      disabled={resettingOrchestratorSession}
-                                      onClick={() =>
-                                        void handleResetOrchestratorSession(activeTask.id)
-                                      }
-                                    >
-                                      {resettingOrchestratorSession ? (
-                                        <Loader2
-                                          size={ICON_SIZE.xs}
-                                          strokeWidth={ICON_STROKE}
-                                          className="spin"
-                                        />
-                                      ) : (
-                                        <RotateCcw
-                                          size={ICON_SIZE.xs}
-                                          strokeWidth={ICON_STROKE}
-                                        />
-                                      )}
-                                    </button>
-                                  </span>
-                                )}
                                 {activeTaskSessions.map((session) => {
                                   const agent = agentMap.get(session.agent_id);
                                   const sKey = `${activeTask.id}:${session.agent_id}`;
@@ -4970,42 +4807,6 @@ export function App() {
                 </button>
                 <button
                   ref={(el) => {
-                    tabButtonRefs.current['agent-chat'] = el;
-                  }}
-                  id="task-tab-agent-chat"
-                  type="button"
-                  role="tab"
-                  aria-selected={taskTab === 'agent-chat'}
-                  aria-controls="task-tabpanel"
-                  tabIndex={taskTab === 'agent-chat' ? 0 : -1}
-                  className={`tab-btn${taskTab === 'agent-chat' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('agent-chat')}
-                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'agent-chat')}
-                >
-                  <MessagesSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  Agent Chat
-                  <span className="tab-count">{taskAgentMessages.length}</span>
-                </button>
-                <button
-                  ref={(el) => {
-                    tabButtonRefs.current['task-memory'] = el;
-                  }}
-                  id="task-tab-task-memory"
-                  type="button"
-                  role="tab"
-                  aria-selected={taskTab === 'task-memory'}
-                  aria-controls="task-tabpanel"
-                  tabIndex={taskTab === 'task-memory' ? 0 : -1}
-                  className={`tab-btn${taskTab === 'task-memory' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('task-memory')}
-                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'task-memory')}
-                >
-                  <BookOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  Task Memory
-                  <span className="tab-count">{taskMemories.length}</span>
-                </button>
-                <button
-                  ref={(el) => {
                     tabButtonRefs.current.workflows = el;
                   }}
                   id="task-tab-workflows"
@@ -5099,7 +4900,6 @@ export function App() {
                   projectPath={activeProject.path}
                   task={activeTask}
                   taskCostUsd={activeTaskCostUsd}
-                  channel="user"
                   messages={taskChatMessages}
                   agents={agents}
                   taskRuns={taskRuns}
@@ -5115,42 +4915,6 @@ export function App() {
                   onDecideApproval={handleDecideApprovalInline}
                   onOpenRuns={() => setTaskTab('runs')}
                   onRefresh={() => void refreshMessages(activeProject.id)}
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'agent-chat' && (
-                <Board
-                  projectId={activeProject.id}
-                  projectPath={activeProject.path}
-                  task={activeTask}
-                  taskCostUsd={activeTaskCostUsd}
-                  channel="agents"
-                  messages={taskAgentMessages}
-                  agents={agents}
-                  taskRuns={taskRuns}
-                  pendingApprovals={taskPendingApprovals}
-                  runActivityByRunId={runActivityByRunId}
-                  activityLogByRunId={activityLogByRunId}
-                  streamingTextByRunId={streamingTextByRunId}
-                  reopeningTask={reopeningTask}
-                  onReopenTask={() => void handleReopenActiveTask()}
-                  onSwitchToUserChat={() => {
-                    setTaskTab('chat');
-                    setFocusComposerToken((n) => n + 1);
-                  }}
-                  onCancelRun={handleCancelRun}
-                  onRetryRun={handleRetryRun}
-                  onDecideApproval={handleDecideApprovalInline}
-                  onOpenRuns={() => setTaskTab('runs')}
-                  onRefresh={() => void refreshMessages(activeProject.id)}
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'task-memory' && (
-                <TaskMemoryPanel
-                  taskId={activeTask.id}
-                  memories={taskMemories}
-                  onRefresh={() => void refreshTaskMemories(activeTask.id)}
                   onError={reportError}
                 />
               )}
@@ -5448,7 +5212,7 @@ export function App() {
                   checked={includeStarterTeam}
                   onChange={(e) => setIncludeStarterTeam(e.target.checked)}
                 />
-                <span>Include starter team (Researcher, Architect, Builder, Reviewer)</span>
+                <span>Include starter team (Engineer, Reviewer)</span>
               </label>
             </div>
             <div className="modal-footer">
@@ -5625,9 +5389,7 @@ export function App() {
                                 >
                                   <span className="mention-chip">
                                     @{step.agent}
-                                    {step.gate !== 'auto'
-                                      ? ` · ${step.gate === 'approval' ? 'Needs You' : 'Orchestrator'}`
-                                      : ''}
+                                    {step.gate === 'approval' ? ' · Needs You' : ''}
                                   </span>
                                   {idx < selectedSavedWorkflow.steps.length - 1 && (
                                     <ArrowRight
@@ -5640,10 +5402,7 @@ export function App() {
                               ))}
                             </div>
                             <div className="field-hint">
-                              {selectedSavedWorkflow.final_orchestrator_review
-                                ? 'Final Orchestrator review'
-                                : 'No final review'}
-                              {` · Max loops: ${selectedSavedWorkflow.max_loops}`}
+                              {`Max loops: ${selectedSavedWorkflow.max_loops}`}
                               {selectedSavedWorkflow.max_cost_usd !== null ? (
                                 <>
                                   {' · Budget: '}
@@ -5696,7 +5455,6 @@ export function App() {
                             options={[
                               { value: 'auto', label: 'Auto' },
                               { value: 'approval', label: 'Needs You' },
-                              { value: 'orchestrator', label: 'Orchestrator' },
                             ]}
                             onChange={(nextGate) =>
                               handleUpdateCustomStep(step.id, {
@@ -5762,15 +5520,6 @@ export function App() {
                     </div>
 
                     <div className="new-task-wf-custom-footer">
-                      <label className="checkbox-row" htmlFor="custom-wf-final-review">
-                        <input
-                          id="custom-wf-final-review"
-                          type="checkbox"
-                          checked={customWfFinalReview}
-                          onChange={(e) => setCustomWfFinalReview(e.target.checked)}
-                        />
-                        <span>Final Orchestrator review</span>
-                      </label>
                       <div className="field">
                         <label className="field-label" htmlFor="custom-wf-loops">
                           Max loops
@@ -5883,7 +5632,7 @@ export function App() {
                   <span>Create isolated git worktree</span>
                 </label>
                 <span className="field-hint">
-                  Builder lazily creates a worktree when coding.
+                  Engineer lazily creates a worktree when coding.
                 </span>
               </div>
             </div>

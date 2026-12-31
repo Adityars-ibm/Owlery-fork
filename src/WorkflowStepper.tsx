@@ -22,7 +22,6 @@ import {
   Trash2,
   Unlink,
   UserCheck,
-  Users,
   X,
   XCircle,
   Zap,
@@ -31,7 +30,6 @@ import {
   advanceTaskWorkflow,
   attachTaskWorkflow,
   cancelTaskWorkflow,
-  completeTaskWorkflow,
   detachTaskWorkflow,
   pauseTaskWorkflow,
   resumeTaskWorkflow,
@@ -87,6 +85,9 @@ function makeCustomStep(agent: string): CustomStepDraft {
     agent,
     instruction: '',
     gate: 'auto',
+    ephemeral: false,
+    role_prompt: '',
+    fresh_session: false,
   };
 }
 
@@ -94,8 +95,6 @@ function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
       return 'Needs You';
-    case 'orchestrator':
-      return 'Orchestrator';
     default:
       return 'Auto';
   }
@@ -105,8 +104,6 @@ function statusLabel(status: TaskWorkflowStatus): string {
   switch (status) {
     case 'waiting_approval':
       return 'Waiting Approval';
-    case 'waiting_orchestrator':
-      return 'Waiting Orchestrator';
     default:
       return status.charAt(0).toUpperCase() + status.slice(1);
   }
@@ -118,7 +115,6 @@ function statusBadgeClass(status: TaskWorkflowStatus): string {
       return 'badge-running';
     case 'paused':
     case 'waiting_approval':
-    case 'waiting_orchestrator':
       return 'badge-warning';
     case 'completed':
       return 'badge-completed';
@@ -141,8 +137,6 @@ function StepStatusIcon({ status }: { status: TaskWorkflowStepStatus }) {
       return <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'waiting_approval':
       return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
-    case 'waiting_orchestrator':
-      return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     case 'skipped':
       return <FastForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     default:
@@ -154,8 +148,6 @@ function GateIcon({ gate }: { gate: WorkflowStepGate }) {
   switch (gate) {
     case 'approval':
       return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
-    case 'orchestrator':
-      return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     default:
       return <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
   }
@@ -219,12 +211,11 @@ export function WorkflowStepper({
   );
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>(workflows[0]?.id ?? '');
   const [customName, setCustomName] = useState('');
-  const [customFinalReview, setCustomFinalReview] = useState(false);
   const [customMaxLoops, setCustomMaxLoops] = useState('2');
   const [customMaxCost, setCustomMaxCost] = useState('');
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
   const [customSteps, setCustomSteps] = useState<CustomStepDraft[]>(() => [
-    makeCustomStep(agents[0]?.name ?? 'builder'),
+    makeCustomStep(agents[0]?.name ?? 'engineer'),
   ]);
   const [attaching, setAttaching] = useState(false);
 
@@ -259,11 +250,10 @@ export function WorkflowStepper({
     setAttachMode(workflows.length > 0 ? 'saved' : 'custom');
     setSelectedWorkflowId(workflows[0]?.id ?? '');
     setCustomName('');
-    setCustomFinalReview(false);
     setCustomMaxLoops('2');
     setCustomMaxCost('');
     setSaveAsTemplate(false);
-    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'builder')]);
+    setCustomSteps([makeCustomStep(agents[0]?.name ?? 'engineer')]);
   }, [showAttachPanel, task.id]);
 
   useEffect(() => {
@@ -345,7 +335,7 @@ export function WorkflowStepper({
   };
 
   const handleAddCustomStep = () => {
-    setCustomSteps((prev) => [...prev, makeCustomStep(agents[0]?.name ?? 'builder')]);
+    setCustomSteps((prev) => [...prev, makeCustomStep(agents[0]?.name ?? 'engineer')]);
   };
 
   const handleUpdateCustomStep = (stepId: string, patch: Partial<WorkflowStepDef>) => {
@@ -389,6 +379,9 @@ export function WorkflowStepper({
             agent: s.agent.trim(),
             gate: s.gate,
             ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
+            ...(s.ephemeral ? { ephemeral: true } : {}),
+            ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
+            ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
           }))
           .filter((s) => s.agent.length > 0);
         if (cleanSteps.length === 0) return;
@@ -401,7 +394,6 @@ export function WorkflowStepper({
 
         wf = await attachTaskWorkflow(task.id, {
           name: trimmedName || 'Custom Workflow',
-          final_orchestrator_review: customFinalReview,
           max_loops: parseMaxLoops(customMaxLoops),
           max_cost_usd: parseOptionalFloat(customMaxCost),
           steps: cleanSteps,
@@ -494,7 +486,7 @@ export function WorkflowStepper({
       );
     }
 
-    if (workflow.status === 'waiting_approval' || workflow.status === 'waiting_orchestrator') {
+    if (workflow.status === 'waiting_approval') {
       return (
         <button
           type="button"
@@ -532,8 +524,7 @@ export function WorkflowStepper({
               >
                 {workflow.status === 'running' ? (
                   <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                ) : workflow.status === 'waiting_approval' ||
-                  workflow.status === 'waiting_orchestrator' ? (
+                ) : workflow.status === 'waiting_approval' ? (
                   <Clock size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 ) : (
                   <span className="dot" />
@@ -582,6 +573,15 @@ export function WorkflowStepper({
                         </span>
                         <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
                         <span className="wf-step-chip-agent">{step.agent}</span>
+                        {step.ephemeral ? (
+                          <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
+                            0-context
+                          </span>
+                        ) : step.fresh_session ? (
+                          <span className="wf-ephemeral-badge" title="Runs in a fresh session">
+                            fresh
+                          </span>
+                        ) : null}
                         {showGateBadge && (
                           <span className={`wf-step-chip-gate gate-${step.gate}`}>
                             <GateIcon gate={step.gate} />
@@ -604,7 +604,6 @@ export function WorkflowStepper({
                 !isDone &&
                 (workflow.status === 'running' ||
                   workflow.status === 'waiting_approval' ||
-                  workflow.status === 'waiting_orchestrator' ||
                   workflow.status === 'paused') && (
                   <button
                     type="button"
@@ -756,12 +755,6 @@ export function WorkflowStepper({
             <div className="wf-stepper-details">
               <div className="wf-details-top">
                 <div className="wf-details-meta">
-                  {workflow.final_orchestrator_review && (
-                    <span className="wf-lead-badge">
-                      <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      Orchestrator Review
-                    </span>
-                  )}
                   <span className="hop-badge">
                     loops {workflow.loop_count}/{workflow.max_loops}
                   </span>
@@ -795,7 +788,6 @@ export function WorkflowStepper({
 
                     {(workflow.status === 'running' ||
                       workflow.status === 'waiting_approval' ||
-                      workflow.status === 'waiting_orchestrator' ||
                       workflow.status === 'paused') && (
                       <button
                         type="button"
@@ -811,24 +803,6 @@ export function WorkflowStepper({
                           <SkipForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                         )}
                         Skip
-                      </button>
-                    )}
-
-                    {workflow.status === 'waiting_orchestrator' && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busyAction !== null}
-                        onClick={() =>
-                          void runWorkflowAction('complete', () => completeTaskWorkflow(task.id))
-                        }
-                      >
-                        {busyAction === 'complete' ? (
-                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                        ) : (
-                          <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        )}
-                        Complete
                       </button>
                     )}
 
@@ -873,6 +847,15 @@ export function WorkflowStepper({
                       <span className="wf-detail-step-num">{idx + 1}.</span>
                       <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
                       <span className="wf-detail-step-agent">@{step.agent}</span>
+                      {step.ephemeral ? (
+                        <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
+                          0-context
+                        </span>
+                      ) : step.fresh_session ? (
+                        <span className="wf-ephemeral-badge" title="Runs in a fresh session">
+                          fresh session
+                        </span>
+                      ) : null}
                       <span className={`wf-gate-badge gate-${step.gate}`}>
                         <GateIcon gate={step.gate} />
                         {gateLabel(step.gate)}
@@ -883,6 +866,12 @@ export function WorkflowStepper({
                         </span>
                       )}
                     </div>
+                    {step.ephemeral && step.role_prompt && (
+                      <div className="wf-detail-step-text">
+                        <span className="wf-detail-step-label">Role Prompt:</span>{' '}
+                        {step.role_prompt}
+                      </div>
+                    )}
                     {step.instruction && (
                       <div className="wf-detail-step-text">
                         <span className="wf-detail-step-label">Instruction:</span>{' '}
@@ -972,12 +961,6 @@ export function WorkflowStepper({
                       ))}
                     </div>
                     <div className="wf-card-badges">
-                      {selectedWorkflow.final_orchestrator_review && (
-                        <span className="wf-lead-badge">
-                          <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          Orchestrator Review
-                        </span>
-                      )}
                       <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
                       {selectedWorkflow.max_cost_usd !== null && (
                         <span className="hop-badge bobcoin-amount" title="Max cost (Bobcoins)">
@@ -1000,34 +983,36 @@ export function WorkflowStepper({
               </div>
             ) : (
               <div className="wf-attach-body">
-                <div className="form-row-2">
-                  <input
-                    className="input"
-                    placeholder={
-                      saveAsTemplate
-                        ? 'Workflow name (required to save)'
-                        : 'Workflow name (e.g. Quick Bugfix)'
-                    }
-                    aria-invalid={missingTemplateName}
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                  />
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={customFinalReview}
-                      onChange={(e) => setCustomFinalReview(e.target.checked)}
-                    />
-                    <span>Final Orchestrator Review</span>
-                  </label>
-                </div>
+                <input
+                  className="input"
+                  placeholder={
+                    saveAsTemplate
+                      ? 'Workflow name (required to save)'
+                      : 'Workflow name (e.g. Quick Bugfix)'
+                  }
+                  aria-invalid={missingTemplateName}
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                />
 
                 <div className="wf-step-rows">
                   {customSteps.map((step, idx) => (
                     <div key={step.id} className="wf-step-row compact">
                       <div className="wf-step-row-top">
                         <span className="wf-step-index">{idx + 1}</span>
-                        {agents.length > 0 ? (
+                        {step.ephemeral || agents.length === 0 ? (
+                          <input
+                            className="input input-mono wf-step-agent-field"
+                            aria-label={`Custom step ${idx + 1} agent name`}
+                            placeholder={
+                              step.ephemeral ? 'e.g. research-pass / security-audit' : 'Agent name'
+                            }
+                            value={step.agent}
+                            onChange={(e) =>
+                              handleUpdateCustomStep(step.id, { agent: e.target.value })
+                            }
+                          />
+                        ) : (
                           <SelectDropdown
                             className="wf-step-agent-field"
                             ariaLabel={`Custom step ${idx + 1} agent`}
@@ -1035,16 +1020,6 @@ export function WorkflowStepper({
                             options={agents.map((a) => ({ value: a.name, label: `@${a.name}` }))}
                             onChange={(nextAgent) =>
                               handleUpdateCustomStep(step.id, { agent: nextAgent })
-                            }
-                          />
-                        ) : (
-                          <input
-                            className="input input-mono wf-step-agent-field"
-                            aria-label={`Custom step ${idx + 1} agent name`}
-                            placeholder="Agent name"
-                            value={step.agent}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { agent: e.target.value })
                             }
                           />
                         )}
@@ -1055,7 +1030,6 @@ export function WorkflowStepper({
                           options={[
                             { value: 'auto', label: 'Auto' },
                             { value: 'approval', label: 'Needs You' },
-                            { value: 'orchestrator', label: 'Orchestrator' },
                           ]}
                           onChange={(nextGate) =>
                             handleUpdateCustomStep(step.id, {
@@ -1101,6 +1075,46 @@ export function WorkflowStepper({
                           handleUpdateCustomStep(step.id, { instruction: e.target.value })
                         }
                       />
+                      <div className="wf-step-options-row">
+                        <label className="checkbox-row wf-step-option-toggle">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(step.ephemeral)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              handleUpdateCustomStep(step.id, {
+                                ephemeral: checked,
+                                ...(checked ? { fresh_session: false } : {}),
+                              });
+                            }}
+                          />
+                          <span>Fresh (0-context)</span>
+                        </label>
+                        {!step.ephemeral && (
+                          <label className="checkbox-row wf-step-option-toggle">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(step.fresh_session)}
+                              onChange={(e) =>
+                                handleUpdateCustomStep(step.id, { fresh_session: e.target.checked })
+                              }
+                            />
+                            <span>Fresh session</span>
+                          </label>
+                        )}
+                      </div>
+                      {step.ephemeral && (
+                        <textarea
+                          className="textarea wf-step-role-prompt-input"
+                          rows={2}
+                          aria-label={`Custom step ${idx + 1} ephemeral role prompt`}
+                          placeholder="Optional role prompt for this zero-context session..."
+                          value={step.role_prompt ?? ''}
+                          onChange={(e) =>
+                            handleUpdateCustomStep(step.id, { role_prompt: e.target.value })
+                          }
+                        />
+                      )}
                     </div>
                   ))}
                 </div>

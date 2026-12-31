@@ -10,14 +10,13 @@ export type MessageChannel = 'user' | 'agents'
 export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 export type TaskStatus = 'open' | 'done'
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
-export type WorkflowStepGate = 'auto' | 'approval' | 'orchestrator'
+export type WorkflowStepGate = 'auto' | 'approval'
 export type TaskWorkflowStatus =
   | 'idle'
   | 'queued'
   | 'running'
   | 'paused'
   | 'waiting_approval'
-  | 'waiting_orchestrator'
   | 'completed'
   | 'failed'
   | 'cancelled'
@@ -25,19 +24,11 @@ export type TaskWorkflowStepStatus =
   | 'pending'
   | 'running'
   | 'waiting_approval'
-  | 'waiting_orchestrator'
   | 'completed'
   | 'failed'
   | 'skipped'
-export type RunActorType = 'agent' | 'orchestrator'
-export type TaskMemorySourceType = 'orchestrator' | 'worker' | 'user'
-export type ApprovalKind = 'standard' | 'guardrail_budget' | 'guardrail_wakes'
-export type OrchestratorNoticeKind =
-  | 'user_message'
-  | 'worker_finished'
-  | 'workflow_gate'
-  | 'workflow_completed'
-  | 'approval_decided'
+export type RunActorType = 'agent'
+export type ApprovalKind = 'standard' | 'guardrail_budget' | 'workflow_proposal'
 
 export type NotificationKind =
   | 'pr_merged'
@@ -45,6 +36,7 @@ export type NotificationKind =
   | 'pr_ci_failed'
   | 'pr_changes_requested'
   | 'pr_comment'
+  | 'pr_review_requested'
   | 'approval_requested'
   | 'run_completed'
   | 'run_failed'
@@ -85,6 +77,9 @@ export interface WorkflowStepDef {
   agent: string
   instruction?: string
   gate: WorkflowStepGate
+  ephemeral?: boolean
+  role_prompt?: string
+  fresh_session?: boolean
 }
 
 export interface Workflow {
@@ -92,7 +87,6 @@ export interface Workflow {
   project_id: string
   name: string
   description: string
-  final_orchestrator_review: boolean
   max_loops: number
   max_cost_usd: number | null
   steps: WorkflowStepDef[]
@@ -104,7 +98,6 @@ export interface CreateWorkflowInput {
   project_id: string
   name: string
   description?: string
-  final_orchestrator_review?: boolean
   max_loops?: number
   max_cost_usd?: number | null
   steps: WorkflowStepDef[]
@@ -113,7 +106,6 @@ export interface CreateWorkflowInput {
 export interface UpdateWorkflowInput {
   name?: string
   description?: string
-  final_orchestrator_review?: boolean
   max_loops?: number
   max_cost_usd?: number | null
   steps?: WorkflowStepDef[]
@@ -123,6 +115,9 @@ export interface TaskWorkflowStepState {
   agent: string
   instruction?: string
   gate: WorkflowStepGate
+  ephemeral?: boolean
+  role_prompt?: string
+  fresh_session?: boolean
   status: TaskWorkflowStepStatus
   run_id?: string | null
   summary?: string | null
@@ -135,7 +130,6 @@ export interface TaskWorkflow {
   task_id: string
   workflow_id: string | null
   name: string
-  final_orchestrator_review: boolean
   status: TaskWorkflowStatus
   current_step_index: number
   loop_count: number
@@ -153,7 +147,6 @@ export interface CreateTaskWorkflowInput {
   task_id: string
   workflow_id?: string | null
   name: string
-  final_orchestrator_review?: boolean
   status?: TaskWorkflowStatus
   current_step_index?: number
   loop_count?: number
@@ -166,7 +159,6 @@ export interface CreateTaskWorkflowInput {
 
 export interface UpdateTaskWorkflowInput {
   name?: string
-  final_orchestrator_review?: boolean
   status?: TaskWorkflowStatus
   current_step_index?: number
   loop_count?: number
@@ -243,7 +235,6 @@ export interface Run {
   cost_usd: number
   max_turns_override: number | null
   max_cost_override_usd: number | null
-  notice_ids_json: string | null
   started_at: string
   finished_at: string | null
 }
@@ -261,11 +252,7 @@ export interface Task {
   pr_comments_seen_at: string | null
   pr_watcher_state_json: string | null
   source_url: string | null
-  orchestrator_session_id: string | null
-  orchestrator_cumulative_cost_usd: number
   max_cost_usd: number | null
-  max_consecutive_wakes: number
-  consecutive_wakes: number
   created_at: string
   closed_at: string | null
 }
@@ -276,17 +263,6 @@ export interface TaskSession {
   bob_session_id: string
   cumulative_cost_usd: number
   last_pr_head_sha: string | null
-  updated_at: string
-}
-
-export interface TaskMemory {
-  id: string
-  project_id: string
-  task_id: string
-  key: string
-  content: string
-  source_type: TaskMemorySourceType
-  source_name: string
   updated_at: string
 }
 
@@ -323,16 +299,6 @@ export interface CreateTaskArtifactInput {
   run_id?: string | null
 }
 
-export interface OrchestratorNotice {
-  id: string
-  project_id: string
-  task_id: string
-  kind: OrchestratorNoticeKind
-  payload: Record<string, unknown>
-  created_at: string
-  consumed_at: string | null
-}
-
 export interface CreateTaskInput {
   project_id: string
   title: string
@@ -345,11 +311,7 @@ export interface CreateTaskInput {
   pr_comments_seen_at?: string | null
   pr_watcher_state_json?: string | null
   source_url?: string | null
-  orchestrator_session_id?: string | null
-  orchestrator_cumulative_cost_usd?: number
   max_cost_usd?: number | null
-  max_consecutive_wakes?: number
-  consecutive_wakes?: number
 }
 
 export interface UpdateTaskInput {
@@ -363,11 +325,7 @@ export interface UpdateTaskInput {
   pr_comments_seen_at?: string | null
   pr_watcher_state_json?: string | null
   source_url?: string | null
-  orchestrator_session_id?: string | null
-  orchestrator_cumulative_cost_usd?: number
   max_cost_usd?: number | null
-  max_consecutive_wakes?: number
-  consecutive_wakes?: number
   closed_at?: string | null
 }
 
@@ -436,8 +394,6 @@ export interface ResetProjectDeletedCounts {
   tasks: number
   task_workflows: number
   task_sessions: number
-  task_memories: number
-  orchestrator_notices: number
   messages: number
   runs: number
   approvals: number
@@ -512,7 +468,6 @@ export interface CreateRunInput {
   cost_usd?: number
   max_turns_override?: number | null
   max_cost_override_usd?: number | null
-  notice_ids_json?: string | null
   started_at?: string
   finished_at?: string | null
 }
@@ -525,7 +480,6 @@ export interface UpdateRunInput {
   cost_usd?: number
   max_turns_override?: number | null
   max_cost_override_usd?: number | null
-  notice_ids_json?: string | null
   started_at?: string
   finished_at?: string | null
 }
@@ -744,8 +698,7 @@ function toRun(row: Record<string, unknown>): Run {
     rawStatus === 'cancelled'
       ? rawStatus
       : 'queued'
-  const rawActorType = String(row.actor_type ?? 'agent')
-  const actor_type: RunActorType = rawActorType === 'orchestrator' ? 'orchestrator' : 'agent'
+  const actor_type: RunActorType = 'agent'
   const agent_id =
     row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id)
   return {
@@ -754,12 +707,7 @@ function toRun(row: Record<string, unknown>): Run {
     task_id: row.task_id === null || row.task_id === undefined ? null : String(row.task_id),
     agent_id,
     actor_type,
-    actor_name:
-      typeof row.actor_name === 'string' && row.actor_name
-        ? row.actor_name
-        : actor_type === 'orchestrator'
-          ? 'orchestrator'
-          : '',
+    actor_name: typeof row.actor_name === 'string' ? row.actor_name : '',
     trigger_message_id:
       row.trigger_message_id === null || row.trigger_message_id === undefined
         ? null
@@ -777,24 +725,19 @@ function toRun(row: Record<string, unknown>): Run {
       row.max_cost_override_usd === null || row.max_cost_override_usd === undefined
         ? null
         : Number(row.max_cost_override_usd),
-    notice_ids_json:
-      row.notice_ids_json === null || row.notice_ids_json === undefined
-        ? null
-        : String(row.notice_ids_json),
     started_at: String(row.started_at),
     finished_at:
       row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
   }
 }
 
-const VALID_GATES = new Set<WorkflowStepGate>(['auto', 'approval', 'orchestrator'])
+const VALID_GATES = new Set<WorkflowStepGate>(['auto', 'approval'])
 const VALID_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
   'idle',
   'queued',
   'running',
   'paused',
   'waiting_approval',
-  'waiting_orchestrator',
   'completed',
   'failed',
   'cancelled',
@@ -803,21 +746,15 @@ const VALID_STEP_STATUSES = new Set<TaskWorkflowStepStatus>([
   'pending',
   'running',
   'waiting_approval',
-  'waiting_orchestrator',
   'completed',
   'failed',
   'skipped',
 ])
 
-const VALID_TASK_MEMORY_SOURCES = new Set<TaskMemorySourceType>([
-  'orchestrator',
-  'worker',
-  'user',
-])
 const VALID_APPROVAL_KINDS = new Set<ApprovalKind>([
   'standard',
   'guardrail_budget',
-  'guardrail_wakes',
+  'workflow_proposal',
 ])
 export const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
   'pr_merged',
@@ -825,6 +762,7 @@ export const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
   'pr_ci_failed',
   'pr_changes_requested',
   'pr_comment',
+  'pr_review_requested',
   'approval_requested',
   'run_completed',
   'run_failed',
@@ -887,31 +825,6 @@ function toNotification(row: Record<string, unknown>): Notification {
     created_at: String(row.created_at),
   }
 }
-const TASK_MEMORY_KEY_RE = /^[a-zA-Z0-9:._-]{1,128}$/
-
-function validateTaskMemoryKey(rawKey: string): string {
-  const trimmed = rawKey.trim()
-  if (!trimmed) {
-    throw makeDbError('Task memory key is required', 400)
-  }
-  if (!TASK_MEMORY_KEY_RE.test(trimmed)) {
-    throw makeDbError(
-      'Task memory key must match ^[a-zA-Z0-9:._-]{1,128}$ (no slashes or spaces)',
-      400,
-    )
-  }
-  return trimmed
-}
-
-function validateMaxConsecutiveWakes(raw: unknown): number {
-  if (raw === undefined || raw === null) return 12
-  const num = Number(raw)
-  if (!Number.isInteger(num) || num <= 0) {
-    throw makeDbError('max_consecutive_wakes must be a positive integer', 400)
-  }
-  return num
-}
-
 function validateMaxLoops(raw: unknown): number {
   if (raw === undefined || raw === null) return 2
   const num = Number(raw)
@@ -928,6 +841,59 @@ function validateMaxCostUsd(raw: unknown): number | null {
     throw makeDbError('max_cost_usd must be a non-negative number or null', 400)
   }
   return num
+}
+
+function extractOptionalStepFlags(obj: Record<string, unknown>, idx: number): {
+  ephemeral?: boolean
+  role_prompt?: string
+  fresh_session?: boolean
+} {
+  if (obj.ephemeral !== undefined && obj.ephemeral !== null && typeof obj.ephemeral !== 'boolean') {
+    throw makeDbError(`steps[${idx}].ephemeral must be a boolean`, 400)
+  }
+  if (
+    obj.fresh_session !== undefined &&
+    obj.fresh_session !== null &&
+    typeof obj.fresh_session !== 'boolean'
+  ) {
+    throw makeDbError(`steps[${idx}].fresh_session must be a boolean`, 400)
+  }
+  if (
+    obj.role_prompt !== undefined &&
+    obj.role_prompt !== null &&
+    typeof obj.role_prompt !== 'string'
+  ) {
+    throw makeDbError(`steps[${idx}].role_prompt must be a string`, 400)
+  }
+  const ephemeral = obj.ephemeral === true
+  const fresh_session = obj.fresh_session === true
+  const role_prompt =
+    typeof obj.role_prompt === 'string' && obj.role_prompt.trim()
+      ? obj.role_prompt.trim()
+      : undefined
+  return {
+    ...(ephemeral ? { ephemeral: true } : {}),
+    ...(role_prompt !== undefined ? { role_prompt } : {}),
+    ...(fresh_session ? { fresh_session: true } : {}),
+  }
+}
+
+function parseOptionalStepFlags(obj: Record<string, unknown>): {
+  ephemeral?: boolean
+  role_prompt?: string
+  fresh_session?: boolean
+} {
+  const ephemeral = obj.ephemeral === true
+  const fresh_session = obj.fresh_session === true
+  const role_prompt =
+    typeof obj.role_prompt === 'string' && obj.role_prompt.trim()
+      ? obj.role_prompt.trim()
+      : undefined
+  return {
+    ...(ephemeral ? { ephemeral: true } : {}),
+    ...(role_prompt !== undefined ? { role_prompt } : {}),
+    ...(fresh_session ? { fresh_session: true } : {}),
+  }
 }
 
 function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
@@ -948,13 +914,19 @@ function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
     }
     const gate = obj.gate as WorkflowStepGate
     if (!VALID_GATES.has(gate)) {
-      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval, orchestrator`, 400)
+      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval`, 400)
     }
     const instruction =
       typeof obj.instruction === 'string' && obj.instruction.trim()
         ? obj.instruction.trim()
         : undefined
-    return instruction !== undefined ? { agent, instruction, gate } : { agent, gate }
+    const extras = extractOptionalStepFlags(obj, idx)
+    return {
+      agent,
+      ...(instruction !== undefined ? { instruction } : {}),
+      gate,
+      ...extras,
+    }
   })
 }
 
@@ -976,7 +948,7 @@ function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[] {
     }
     const gate = obj.gate as WorkflowStepGate
     if (!VALID_GATES.has(gate)) {
-      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval, orchestrator`, 400)
+      throw makeDbError(`steps[${idx}].gate must be one of: auto, approval`, 400)
     }
     const rawStatus = obj.status
     const status: TaskWorkflowStepStatus =
@@ -991,6 +963,7 @@ function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[] {
       typeof obj.instruction === 'string' && obj.instruction.trim()
         ? obj.instruction.trim()
         : undefined
+    const extras = extractOptionalStepFlags(obj, idx)
     const run_id =
       obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
     const summary =
@@ -999,6 +972,7 @@ function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[] {
       agent,
       ...(instruction !== undefined ? { instruction } : {}),
       gate,
+      ...extras,
       status,
       run_id,
       summary,
@@ -1023,7 +997,13 @@ function parseWorkflowStepDefsJson(raw: unknown): WorkflowStepDef[] {
           typeof obj.instruction === 'string' && obj.instruction.trim()
             ? obj.instruction.trim()
             : undefined
-        return instruction !== undefined ? { agent, instruction, gate } : { agent, gate }
+        const extras = parseOptionalStepFlags(obj)
+        return {
+          agent,
+          ...(instruction !== undefined ? { instruction } : {}),
+          gate,
+          ...extras,
+        }
       })
   } catch {
     return []
@@ -1051,6 +1031,7 @@ function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[] {
           typeof obj.instruction === 'string' && obj.instruction.trim()
             ? obj.instruction.trim()
             : undefined
+        const extras = parseOptionalStepFlags(obj)
         const run_id =
           obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
         const summary =
@@ -1063,6 +1044,7 @@ function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[] {
           agent,
           ...(instruction !== undefined ? { instruction } : {}),
           gate,
+          ...extras,
           status,
           run_id,
           summary,
@@ -1080,7 +1062,6 @@ function toWorkflow(row: Record<string, unknown>): Workflow {
     project_id: String(row.project_id),
     name: String(row.name),
     description: String(row.description ?? ''),
-    final_orchestrator_review: Boolean(row.final_orchestrator_review),
     max_loops: Number(row.max_loops ?? 2),
     max_cost_usd:
       row.max_cost_usd === null || row.max_cost_usd === undefined ? null : Number(row.max_cost_usd),
@@ -1094,7 +1075,9 @@ function toTaskWorkflow(row: Record<string, unknown>): TaskWorkflow {
   const rawStatus = String(row.status)
   const status: TaskWorkflowStatus = VALID_WORKFLOW_STATUSES.has(rawStatus as TaskWorkflowStatus)
     ? (rawStatus as TaskWorkflowStatus)
-    : 'idle'
+    : rawStatus.startsWith('waiting_')
+      ? 'paused'
+      : 'idle'
   return {
     id: String(row.id),
     project_id: String(row.project_id),
@@ -1102,7 +1085,6 @@ function toTaskWorkflow(row: Record<string, unknown>): TaskWorkflow {
     workflow_id:
       row.workflow_id === null || row.workflow_id === undefined ? null : String(row.workflow_id),
     name: String(row.name),
-    final_orchestrator_review: Boolean(row.final_orchestrator_review),
     status,
     current_step_index: Number(row.current_step_index ?? 0),
     loop_count: Number(row.loop_count ?? 0),
@@ -1145,23 +1127,10 @@ function toTask(row: Record<string, unknown>): Task {
         : String(row.pr_watcher_state_json),
     source_url:
       row.source_url === null || row.source_url === undefined ? null : String(row.source_url),
-    orchestrator_session_id:
-      row.orchestrator_session_id === null || row.orchestrator_session_id === undefined
-        ? null
-        : String(row.orchestrator_session_id),
-    orchestrator_cumulative_cost_usd: Number(row.orchestrator_cumulative_cost_usd ?? 0),
     max_cost_usd:
       row.max_cost_usd === null || row.max_cost_usd === undefined
         ? null
         : Number(row.max_cost_usd),
-    max_consecutive_wakes:
-      row.max_consecutive_wakes === null || row.max_consecutive_wakes === undefined
-        ? 12
-        : Number(row.max_consecutive_wakes),
-    consecutive_wakes:
-      row.consecutive_wakes === null || row.consecutive_wakes === undefined
-        ? 0
-        : Number(row.consecutive_wakes),
     created_at: String(row.created_at),
     closed_at: row.closed_at === null || row.closed_at === undefined ? null : String(row.closed_at),
   }
@@ -1178,57 +1147,6 @@ function toTaskSession(row: Record<string, unknown>): TaskSession {
         ? row.last_pr_head_sha.trim()
         : null,
     updated_at: String(row.updated_at),
-  }
-}
-
-function toTaskMemory(row: Record<string, unknown>): TaskMemory {
-  const rawSource = String(row.source_type ?? 'user')
-  const source_type: TaskMemorySourceType = VALID_TASK_MEMORY_SOURCES.has(
-    rawSource as TaskMemorySourceType,
-  )
-    ? (rawSource as TaskMemorySourceType)
-    : 'user'
-  return {
-    id: String(row.id),
-    project_id: String(row.project_id),
-    task_id: String(row.task_id),
-    key: String(row.key),
-    content: String(row.content),
-    source_type,
-    source_name: String(row.source_name ?? ''),
-    updated_at: String(row.updated_at),
-  }
-}
-
-function toOrchestratorNotice(row: Record<string, unknown>): OrchestratorNotice {
-  let payload: Record<string, unknown> = {}
-  if (typeof row.payload === 'string' && row.payload.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(row.payload)
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        payload = parsed as Record<string, unknown>
-      }
-    } catch {
-      payload = {}
-    }
-  }
-  const rawKind = String(row.kind)
-  const kind: OrchestratorNoticeKind =
-    rawKind === 'worker_finished' ||
-    rawKind === 'workflow_gate' ||
-    rawKind === 'workflow_completed' ||
-    rawKind === 'approval_decided'
-      ? rawKind
-      : 'user_message'
-  return {
-    id: String(row.id),
-    project_id: String(row.project_id),
-    task_id: String(row.task_id),
-    kind,
-    payload,
-    created_at: String(row.created_at),
-    consumed_at:
-      row.consumed_at === null || row.consumed_at === undefined ? null : String(row.consumed_at),
   }
 }
 
@@ -1329,11 +1247,7 @@ export function createDb(dbPath?: string) {
       pr_comments_seen_at TEXT,
       pr_watcher_state_json TEXT,
       source_url TEXT,
-      orchestrator_session_id TEXT,
-      orchestrator_cumulative_cost_usd REAL NOT NULL DEFAULT 0,
       max_cost_usd REAL DEFAULT 20.0,
-      max_consecutive_wakes INTEGER NOT NULL DEFAULT 12,
-      consecutive_wakes INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       closed_at TEXT
     );
@@ -1343,7 +1257,6 @@ export function createDb(dbPath?: string) {
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
-      final_orchestrator_review INTEGER NOT NULL DEFAULT 0,
       max_loops INTEGER NOT NULL DEFAULT 2,
       max_cost_usd REAL,
       steps TEXT NOT NULL DEFAULT '[]',
@@ -1360,7 +1273,6 @@ export function createDb(dbPath?: string) {
       task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
       name TEXT NOT NULL,
-      final_orchestrator_review INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'idle',
       current_step_index INTEGER NOT NULL DEFAULT 0,
       loop_count INTEGER NOT NULL DEFAULT 0,
@@ -1383,18 +1295,6 @@ export function createDb(dbPath?: string) {
       PRIMARY KEY (task_id, agent_id)
     );
 
-    CREATE TABLE IF NOT EXISTS task_memories (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-      key TEXT NOT NULL,
-      content TEXT NOT NULL,
-      source_type TEXT NOT NULL DEFAULT 'user',
-      source_name TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL,
-      UNIQUE(task_id, key)
-    );
-
     CREATE TABLE IF NOT EXISTS task_artifacts (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1411,19 +1311,6 @@ export function createDb(dbPath?: string) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
-
-    CREATE TABLE IF NOT EXISTS orchestrator_notices (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL,
-      payload TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      consumed_at TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_orchestrator_notices_unconsumed
-      ON orchestrator_notices (task_id, consumed_at, created_at);
 
     CREATE TABLE IF NOT EXISTS memories (
       id TEXT PRIMARY KEY,
@@ -1465,7 +1352,6 @@ export function createDb(dbPath?: string) {
       cost_usd REAL NOT NULL DEFAULT 0,
       max_turns_override INTEGER,
       max_cost_override_usd REAL,
-      notice_ids_json TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT
     );
@@ -1576,20 +1462,8 @@ export function createDb(dbPath?: string) {
   if (!hasColumn('tasks', 'pr_watcher_state_json')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN pr_watcher_state_json TEXT;')
   }
-  if (!hasColumn('tasks', 'orchestrator_session_id')) {
-    sqlite.exec('ALTER TABLE tasks ADD COLUMN orchestrator_session_id TEXT;')
-  }
-  if (!hasColumn('tasks', 'orchestrator_cumulative_cost_usd')) {
-    sqlite.exec('ALTER TABLE tasks ADD COLUMN orchestrator_cumulative_cost_usd REAL NOT NULL DEFAULT 0;')
-  }
   if (!hasColumn('tasks', 'max_cost_usd')) {
     sqlite.exec('ALTER TABLE tasks ADD COLUMN max_cost_usd REAL DEFAULT 20.0;')
-  }
-  if (!hasColumn('tasks', 'max_consecutive_wakes')) {
-    sqlite.exec('ALTER TABLE tasks ADD COLUMN max_consecutive_wakes INTEGER NOT NULL DEFAULT 12;')
-  }
-  if (!hasColumn('tasks', 'consecutive_wakes')) {
-    sqlite.exec('ALTER TABLE tasks ADD COLUMN consecutive_wakes INTEGER NOT NULL DEFAULT 0;')
   }
   if (!hasColumn('task_sessions', 'cumulative_cost_usd')) {
     sqlite.exec('ALTER TABLE task_sessions ADD COLUMN cumulative_cost_usd REAL NOT NULL DEFAULT 0;')
@@ -1605,12 +1479,6 @@ export function createDb(dbPath?: string) {
   }
   if (!hasColumn('approvals', 'kind')) {
     sqlite.exec("ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'standard';")
-  }
-  if (!hasColumn('workflows', 'final_orchestrator_review')) {
-    sqlite.exec('ALTER TABLE workflows ADD COLUMN final_orchestrator_review INTEGER NOT NULL DEFAULT 0;')
-  }
-  if (!hasColumn('task_workflows', 'final_orchestrator_review')) {
-    sqlite.exec('ALTER TABLE task_workflows ADD COLUMN final_orchestrator_review INTEGER NOT NULL DEFAULT 0;')
   }
 
   const getRow = (sql: string, ...params: SQLInputValue[]): Record<string, unknown> | undefined => {
@@ -1639,14 +1507,13 @@ export function createDb(dbPath?: string) {
           cost_usd REAL NOT NULL DEFAULT 0,
           max_turns_override INTEGER,
           max_cost_override_usd REAL,
-          notice_ids_json TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         );
         INSERT INTO runs_new
-          (id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, notice_ids_json, started_at, finished_at)
+          (id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at)
         SELECT
-          id, project_id, task_id, agent_id, 'agent', '', trigger_message_id, status, prompt, output, error, cost_usd, NULL, NULL, NULL, started_at, finished_at
+          id, project_id, task_id, agent_id, 'agent', '', trigger_message_id, status, prompt, output, error, cost_usd, NULL, NULL, started_at, finished_at
         FROM runs;
         DROP TABLE runs;
         ALTER TABLE runs_new RENAME TO runs;
@@ -1669,9 +1536,6 @@ export function createDb(dbPath?: string) {
     if (!hasColumn('runs', 'max_cost_override_usd')) {
       sqlite.exec('ALTER TABLE runs ADD COLUMN max_cost_override_usd REAL;')
     }
-    if (!hasColumn('runs', 'notice_ids_json')) {
-      sqlite.exec('ALTER TABLE runs ADD COLUMN notice_ids_json TEXT;')
-    }
   }
 
   const taskWorkflowsTableRow = getRow(
@@ -1689,7 +1553,6 @@ export function createDb(dbPath?: string) {
           task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
           workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
           name TEXT NOT NULL,
-          final_orchestrator_review INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL DEFAULT 'idle',
           current_step_index INTEGER NOT NULL DEFAULT 0,
           loop_count INTEGER NOT NULL DEFAULT 0,
@@ -1702,9 +1565,9 @@ export function createDb(dbPath?: string) {
           completed_at TEXT
         );
         INSERT INTO task_workflows_new
-          (id, project_id, task_id, workflow_id, name, final_orchestrator_review, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
+          (id, project_id, task_id, workflow_id, name, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
         SELECT
-          id, project_id, task_id, workflow_id, name, COALESCE(final_orchestrator_review, 0), status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at
+          id, project_id, task_id, workflow_id, name, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at
         FROM task_workflows;
         DROP TABLE task_workflows;
         ALTER TABLE task_workflows_new RENAME TO task_workflows;
@@ -1716,11 +1579,18 @@ export function createDb(dbPath?: string) {
     }
   }
 
+  // Safely migrate any removed legacy workflow statuses to 'paused' on pre-existing DBs.
+  sqlite.exec(`
+    UPDATE task_workflows
+    SET status = 'paused'
+    WHERE status NOT IN ('idle', 'queued', 'running', 'paused', 'waiting_approval', 'completed', 'failed', 'cancelled');
+  `)
+
   sqlite.exec('DROP INDEX IF EXISTS idx_task_workflows_one_active;')
   sqlite.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_task_workflows_one_active
       ON task_workflows (task_id)
-      WHERE status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator');
+      WHERE status IN ('idle', 'running', 'paused', 'waiting_approval');
     CREATE INDEX IF NOT EXISTS idx_messages_project_task_created
       ON messages (project_id, task_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_messages_project_channel_task_created
@@ -1741,8 +1611,6 @@ export function createDb(dbPath?: string) {
       ON task_workflows (task_id, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_memories_project_agent_key
       ON memories (project_id, agent_id, key);
-    CREATE INDEX IF NOT EXISTS idx_task_memories_task_updated
-      ON task_memories (task_id, updated_at);
     CREATE INDEX IF NOT EXISTS idx_task_artifacts_task_created
       ON task_artifacts (task_id, created_at DESC);
   `)
@@ -1868,13 +1736,7 @@ export function createDb(dbPath?: string) {
       const taskWorkflows = Number(
         runSql('DELETE FROM task_workflows WHERE project_id = ?', projectId).changes,
       )
-      const taskMemories = Number(
-        runSql('DELETE FROM task_memories WHERE project_id = ?', projectId).changes,
-      )
       runSql('DELETE FROM task_artifacts WHERE project_id = ?', projectId)
-      const orchestratorNotices = Number(
-        runSql('DELETE FROM orchestrator_notices WHERE project_id = ?', projectId).changes,
-      )
       const approvals = Number(
         runSql('DELETE FROM approvals WHERE project_id = ?', projectId).changes,
       )
@@ -1915,8 +1777,6 @@ export function createDb(dbPath?: string) {
           tasks,
           task_workflows: taskWorkflows,
           task_sessions: taskSessions,
-          task_memories: taskMemories,
-          orchestrator_notices: orchestratorNotices,
           messages,
           runs,
           approvals,
@@ -2243,26 +2103,14 @@ export function createDb(dbPath?: string) {
     const pr_comments_seen_at = input.pr_comments_seen_at ?? null
     const pr_watcher_state_json = input.pr_watcher_state_json ?? null
     const source_url = input.source_url ?? null
-    const orchestrator_session_id = input.orchestrator_session_id ?? null
-    const orchestrator_cumulative_cost_usd =
-      typeof input.orchestrator_cumulative_cost_usd === 'number' &&
-      Number.isFinite(input.orchestrator_cumulative_cost_usd) &&
-      input.orchestrator_cumulative_cost_usd >= 0
-        ? input.orchestrator_cumulative_cost_usd
-        : 0
     const max_cost_usd =
       input.max_cost_usd === undefined ? 20.0 : validateMaxCostUsd(input.max_cost_usd)
-    const max_consecutive_wakes = validateMaxConsecutiveWakes(input.max_consecutive_wakes)
-    const consecutive_wakes =
-      typeof input.consecutive_wakes === 'number' && Number.isInteger(input.consecutive_wakes)
-        ? Math.max(0, input.consecutive_wakes)
-        : 0
     const closed_at = status === 'done' ? created_at : null
 
     runSql(
       `INSERT INTO tasks
-        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, pr_comments_seen_at, pr_watcher_state_json, source_url, orchestrator_session_id, orchestrator_cumulative_cost_usd, max_cost_usd, max_consecutive_wakes, consecutive_wakes, created_at, closed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, title, description, scope, status, branch_name, worktree_path, pr_url, pr_comments_seen_at, pr_watcher_state_json, source_url, max_cost_usd, created_at, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       title,
@@ -2275,11 +2123,7 @@ export function createDb(dbPath?: string) {
       pr_comments_seen_at,
       pr_watcher_state_json,
       source_url,
-      orchestrator_session_id,
-      orchestrator_cumulative_cost_usd,
       max_cost_usd,
-      max_consecutive_wakes,
-      consecutive_wakes,
       created_at,
       closed_at,
     )
@@ -2296,11 +2140,7 @@ export function createDb(dbPath?: string) {
       pr_comments_seen_at,
       pr_watcher_state_json,
       source_url,
-      orchestrator_session_id,
-      orchestrator_cumulative_cost_usd,
       max_cost_usd,
-      max_consecutive_wakes,
-      consecutive_wakes,
       created_at,
       closed_at,
     }
@@ -2330,30 +2170,10 @@ export function createDb(dbPath?: string) {
         ? input.pr_watcher_state_json
         : existing.pr_watcher_state_json
     const nextSourceUrl = input.source_url !== undefined ? input.source_url : existing.source_url
-    const nextOrchestratorSessionId =
-      input.orchestrator_session_id !== undefined
-        ? input.orchestrator_session_id
-        : existing.orchestrator_session_id
-    const nextOrchestratorCumulativeCostUsd =
-      input.orchestrator_cumulative_cost_usd !== undefined &&
-      Number.isFinite(input.orchestrator_cumulative_cost_usd) &&
-      input.orchestrator_cumulative_cost_usd >= 0
-        ? input.orchestrator_cumulative_cost_usd
-        : nextOrchestratorSessionId === null
-          ? 0
-          : existing.orchestrator_cumulative_cost_usd
     const nextMaxCostUsd =
       input.max_cost_usd !== undefined
         ? validateMaxCostUsd(input.max_cost_usd)
         : existing.max_cost_usd
-    const nextMaxConsecutiveWakes =
-      input.max_consecutive_wakes !== undefined
-        ? validateMaxConsecutiveWakes(input.max_consecutive_wakes)
-        : existing.max_consecutive_wakes
-    const nextConsecutiveWakes =
-      input.consecutive_wakes !== undefined && Number.isInteger(input.consecutive_wakes)
-        ? Math.max(0, input.consecutive_wakes)
-        : existing.consecutive_wakes
     const nextClosedAt =
       input.closed_at !== undefined
         ? input.closed_at
@@ -2364,7 +2184,7 @@ export function createDb(dbPath?: string) {
     runSql(
       `UPDATE tasks
        SET title = ?, description = ?, scope = ?, status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, pr_comments_seen_at = ?, pr_watcher_state_json = ?, source_url = ?,
-           orchestrator_session_id = ?, orchestrator_cumulative_cost_usd = ?, max_cost_usd = ?, max_consecutive_wakes = ?, consecutive_wakes = ?, closed_at = ?
+           max_cost_usd = ?, closed_at = ?
        WHERE id = ?`,
       nextTitle,
       nextDescription,
@@ -2376,11 +2196,7 @@ export function createDb(dbPath?: string) {
       nextPrCommentsSeenAt,
       nextPrWatcherStateJson,
       nextSourceUrl,
-      nextOrchestratorSessionId,
-      nextOrchestratorCumulativeCostUsd,
       nextMaxCostUsd,
-      nextMaxConsecutiveWakes,
-      nextConsecutiveWakes,
       nextClosedAt,
       id,
     )
@@ -2396,11 +2212,7 @@ export function createDb(dbPath?: string) {
       pr_comments_seen_at: nextPrCommentsSeenAt,
       pr_watcher_state_json: nextPrWatcherStateJson,
       source_url: nextSourceUrl,
-      orchestrator_session_id: nextOrchestratorSessionId,
-      orchestrator_cumulative_cost_usd: nextOrchestratorCumulativeCostUsd,
       max_cost_usd: nextMaxCostUsd,
-      max_consecutive_wakes: nextMaxConsecutiveWakes,
-      consecutive_wakes: nextConsecutiveWakes,
       closed_at: nextClosedAt,
     }
   }
@@ -2546,94 +2358,6 @@ export function createDb(dbPath?: string) {
     return Number(info.changes)
   }
 
-  // Task Memories (task-scoped working memory)
-  function listTaskMemories(taskId: string): TaskMemory[] {
-    return allRows(
-      'SELECT * FROM task_memories WHERE task_id = ? ORDER BY updated_at DESC, rowid DESC',
-      taskId,
-    ).map(toTaskMemory)
-  }
-
-  function getTaskMemoryByKey(taskId: string, key: string): TaskMemory | null {
-    const row = getRow(
-      'SELECT * FROM task_memories WHERE task_id = ? AND key = ?',
-      taskId,
-      key.trim(),
-    )
-    return row ? toTaskMemory(row) : null
-  }
-
-  function upsertTaskMemory(input: {
-    project_id: string
-    task_id: string
-    key: string
-    content: string
-    source_type?: TaskMemorySourceType
-    source_name?: string
-  }): TaskMemory {
-    const key = validateTaskMemoryKey(input.key)
-    const source_type: TaskMemorySourceType =
-      input.source_type && VALID_TASK_MEMORY_SOURCES.has(input.source_type)
-        ? input.source_type
-        : 'user'
-    const source_name = (input.source_name ?? source_type).trim() || source_type
-    const updated_at = new Date().toISOString()
-    const existing = getTaskMemoryByKey(input.task_id, key)
-    if (existing) {
-      runSql(
-        `UPDATE task_memories
-         SET content = ?, source_type = ?, source_name = ?, updated_at = ?
-         WHERE task_id = ? AND key = ?`,
-        input.content,
-        source_type,
-        source_name,
-        updated_at,
-        input.task_id,
-        key,
-      )
-      return {
-        ...existing,
-        content: input.content,
-        source_type,
-        source_name,
-        updated_at,
-      }
-    }
-    const id = crypto.randomUUID()
-    runSql(
-      `INSERT INTO task_memories
-        (id, project_id, task_id, key, content, source_type, source_name, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      input.project_id,
-      input.task_id,
-      key,
-      input.content,
-      source_type,
-      source_name,
-      updated_at,
-    )
-    return {
-      id,
-      project_id: input.project_id,
-      task_id: input.task_id,
-      key,
-      content: input.content,
-      source_type,
-      source_name,
-      updated_at,
-    }
-  }
-
-  function deleteTaskMemory(taskId: string, key: string): boolean {
-    const info = runSql(
-      'DELETE FROM task_memories WHERE task_id = ? AND key = ?',
-      taskId,
-      key.trim(),
-    )
-    return Number(info.changes) > 0
-  }
-
   // Task Artifacts (task-scoped rendered artifacts)
   function listTaskArtifacts(taskId: string): TaskArtifactSummary[] {
     return allRows(
@@ -2733,99 +2457,6 @@ export function createDb(dbPath?: string) {
       id,
     )
     return Number(info.changes) > 0
-  }
-
-  // Orchestrator Notices (durable FIFO queue)
-  function enqueueOrchestratorNotice(input: {
-    project_id: string
-    task_id: string
-    kind: OrchestratorNoticeKind
-    payload?: Record<string, unknown>
-  }): OrchestratorNotice {
-    const id = crypto.randomUUID()
-    const created_at = new Date().toISOString()
-    const payload = input.payload ?? {}
-    runSql(
-      `INSERT INTO orchestrator_notices
-        (id, project_id, task_id, kind, payload, created_at, consumed_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-      id,
-      input.project_id,
-      input.task_id,
-      input.kind,
-      JSON.stringify(payload),
-      created_at,
-    )
-    return {
-      id,
-      project_id: input.project_id,
-      task_id: input.task_id,
-      kind: input.kind,
-      payload,
-      created_at,
-      consumed_at: null,
-    }
-  }
-
-  function listUnconsumedOrchestratorNotices(taskId: string): OrchestratorNotice[] {
-    return allRows(
-      `SELECT * FROM orchestrator_notices
-       WHERE task_id = ? AND consumed_at IS NULL
-       ORDER BY created_at ASC, rowid ASC`,
-      taskId,
-    ).map(toOrchestratorNotice)
-  }
-
-  function markOrchestratorNoticesConsumed(ids: string[]): number {
-    if (ids.length === 0) return 0
-    const consumed_at = new Date().toISOString()
-    let updated = 0
-    for (const id of ids) {
-      const info = runSql(
-        'UPDATE orchestrator_notices SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL',
-        consumed_at,
-        id,
-      )
-      updated += Number(info.changes)
-    }
-    return updated
-  }
-
-  function unconsumeOrchestratorNotices(ids: string[]): number {
-    if (ids.length === 0) return 0
-    let updated = 0
-    for (const id of ids) {
-      const info = runSql(
-        'UPDATE orchestrator_notices SET consumed_at = NULL WHERE id = ? AND consumed_at IS NOT NULL',
-        id,
-      )
-      updated += Number(info.changes)
-    }
-    return updated
-  }
-
-  function pruneConsumedOrchestratorNoticesForTask(taskId: string): number {
-    const info = runSql(
-      'DELETE FROM orchestrator_notices WHERE task_id = ? AND consumed_at IS NOT NULL',
-      taskId,
-    )
-    return Number(info.changes)
-  }
-
-  function consumePendingNoticesForTask(taskId: string): number {
-    const consumed_at = new Date().toISOString()
-    const info = runSql(
-      'UPDATE orchestrator_notices SET consumed_at = ? WHERE task_id = ? AND consumed_at IS NULL',
-      consumed_at,
-      taskId,
-    )
-    return Number(info.changes)
-  }
-
-  function listTasksWithUnconsumedNotices(): string[] {
-    return allRows(
-      'SELECT DISTINCT task_id FROM orchestrator_notices WHERE consumed_at IS NULL',
-    ).map((r) => String(r.task_id))
   }
 
   // Messages
@@ -3055,7 +2686,7 @@ export function createDb(dbPath?: string) {
 
   function listRunSummaries(projectId: string, taskId?: string | null): Run[] {
     const cols =
-      "id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, '' AS prompt, '' AS output, error, cost_usd, max_turns_override, max_cost_override_usd, notice_ids_json, started_at, finished_at"
+      "id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, '' AS prompt, '' AS output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at"
     if (taskId === null) {
       return allRows(
         `SELECT ${cols} FROM runs WHERE project_id = ? AND task_id IS NULL ORDER BY started_at DESC, rowid DESC`,
@@ -3084,9 +2715,8 @@ export function createDb(dbPath?: string) {
     const id = crypto.randomUUID()
     const task_id = input.task_id ?? null
     const agent_id = input.agent_id ?? null
-    const actor_type: RunActorType = input.actor_type ?? (agent_id ? 'agent' : 'orchestrator')
-    const actor_name =
-      input.actor_name?.trim() || (actor_type === 'orchestrator' ? 'orchestrator' : '')
+    const actor_type: RunActorType = 'agent'
+    const actor_name = input.actor_name?.trim() || ''
     const started_at = input.started_at ?? new Date().toISOString()
     const status: RunStatus = input.status ?? 'queued'
     const trigger_message_id = input.trigger_message_id ?? null
@@ -3101,13 +2731,12 @@ export function createDb(dbPath?: string) {
       input.max_cost_override_usd === undefined || input.max_cost_override_usd === null
         ? null
         : Number(input.max_cost_override_usd)
-    const notice_ids_json = input.notice_ids_json ?? null
     const finished_at = input.finished_at ?? null
 
     runSql(
       `INSERT INTO runs
-        (id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, notice_ids_json, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       task_id,
@@ -3122,7 +2751,6 @@ export function createDb(dbPath?: string) {
       cost_usd,
       max_turns_override,
       max_cost_override_usd,
-      notice_ids_json,
       started_at,
       finished_at,
     )
@@ -3141,7 +2769,6 @@ export function createDb(dbPath?: string) {
       cost_usd,
       max_turns_override,
       max_cost_override_usd,
-      notice_ids_json,
       started_at,
       finished_at,
     }
@@ -3167,15 +2794,13 @@ export function createDb(dbPath?: string) {
       input.max_cost_override_usd !== undefined
         ? input.max_cost_override_usd
         : existing.max_cost_override_usd
-    const nextNoticeIdsJson =
-      input.notice_ids_json !== undefined ? input.notice_ids_json : existing.notice_ids_json
     const nextStartedAt = input.started_at ?? existing.started_at
     const nextFinishedAt =
       input.finished_at !== undefined ? input.finished_at : existing.finished_at
 
     runSql(
       `UPDATE runs
-       SET status = ?, prompt = ?, output = ?, error = ?, cost_usd = ?, max_turns_override = ?, max_cost_override_usd = ?, notice_ids_json = ?, started_at = ?, finished_at = ?
+       SET status = ?, prompt = ?, output = ?, error = ?, cost_usd = ?, max_turns_override = ?, max_cost_override_usd = ?, started_at = ?, finished_at = ?
        WHERE id = ?`,
       nextStatus,
       nextPrompt,
@@ -3184,7 +2809,6 @@ export function createDb(dbPath?: string) {
       nextCostUsd,
       nextMaxTurnsOverride,
       nextMaxCostOverrideUsd,
-      nextNoticeIdsJson,
       nextStartedAt,
       nextFinishedAt,
       runId,
@@ -3198,33 +2822,9 @@ export function createDb(dbPath?: string) {
       cost_usd: nextCostUsd,
       max_turns_override: nextMaxTurnsOverride,
       max_cost_override_usd: nextMaxCostOverrideUsd,
-      notice_ids_json: nextNoticeIdsJson,
       started_at: nextStartedAt,
       finished_at: nextFinishedAt,
     }
-  }
-
-  function countOrchestratorRunsForTask(taskId: string): number {
-    const row = getRow(
-      "SELECT COUNT(*) AS cnt FROM runs WHERE task_id = ? AND actor_type = 'orchestrator'",
-      taskId,
-    )
-    return Number(row?.cnt ?? 0)
-  }
-
-  function getLastOrchestratorRunStartedAt(
-    taskId: string,
-    sessionId?: string | null,
-  ): string | null {
-    if (!sessionId || !sessionId.trim()) return null
-    const row = getRow(
-      `SELECT started_at FROM runs
-       WHERE task_id = ? AND actor_type = 'orchestrator' AND status = 'completed'
-       ORDER BY started_at DESC, rowid DESC
-       LIMIT 1`,
-      taskId,
-    )
-    return row && typeof row.started_at === 'string' && row.started_at ? row.started_at : null
   }
 
   function failRunningRunsOnStartup(): Run[] {
@@ -3514,7 +3114,6 @@ export function createDb(dbPath?: string) {
       throw makeDbError(`Workflow "${name}" already exists in this project`, 409)
     }
     const description = (input.description ?? '').trim()
-    const final_orchestrator_review = Boolean(input.final_orchestrator_review)
     const max_loops = validateMaxLoops(input.max_loops)
     const max_cost_usd = validateMaxCostUsd(input.max_cost_usd)
     const steps = normalizeWorkflowStepDefs(input.steps)
@@ -3523,13 +3122,12 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO workflows
-        (id, project_id, name, description, final_orchestrator_review, max_loops, max_cost_usd, steps, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, name, description, max_loops, max_cost_usd, steps, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       name,
       description,
-      final_orchestrator_review ? 1 : 0,
       max_loops,
       max_cost_usd,
       JSON.stringify(steps),
@@ -3541,7 +3139,6 @@ export function createDb(dbPath?: string) {
       project_id: input.project_id,
       name,
       description,
-      final_orchestrator_review,
       max_loops,
       max_cost_usd,
       steps,
@@ -3564,10 +3161,6 @@ export function createDb(dbPath?: string) {
     }
     const nextDescription =
       input.description !== undefined ? input.description.trim() : existing.description
-    const nextFinalOrchestratorReview =
-      input.final_orchestrator_review !== undefined
-        ? Boolean(input.final_orchestrator_review)
-        : existing.final_orchestrator_review
     const nextMaxLoops =
       input.max_loops !== undefined ? validateMaxLoops(input.max_loops) : existing.max_loops
     const nextMaxCostUsd =
@@ -3580,11 +3173,10 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE workflows
-       SET name = ?, description = ?, final_orchestrator_review = ?, max_loops = ?, max_cost_usd = ?, steps = ?, updated_at = ?
+       SET name = ?, description = ?, max_loops = ?, max_cost_usd = ?, steps = ?, updated_at = ?
        WHERE id = ?`,
       nextName,
       nextDescription,
-      nextFinalOrchestratorReview ? 1 : 0,
       nextMaxLoops,
       nextMaxCostUsd,
       JSON.stringify(nextSteps),
@@ -3595,7 +3187,6 @@ export function createDb(dbPath?: string) {
       ...existing,
       name: nextName,
       description: nextDescription,
-      final_orchestrator_review: nextFinalOrchestratorReview,
       max_loops: nextMaxLoops,
       max_cost_usd: nextMaxCostUsd,
       steps: nextSteps,
@@ -3614,7 +3205,7 @@ export function createDb(dbPath?: string) {
       `SELECT * FROM task_workflows
        WHERE task_id = ?
        ORDER BY CASE
-                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0
+                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval') THEN 0
                   WHEN status = 'queued' THEN 1
                   ELSE 2
                 END,
@@ -3639,12 +3230,6 @@ export function createDb(dbPath?: string) {
     return row ? toTaskWorkflow(row) : null
   }
 
-  function listWaitingOrchestratorWorkflows(): TaskWorkflow[] {
-    return allRows(
-      "SELECT * FROM task_workflows WHERE status = 'waiting_orchestrator'",
-    ).map(toTaskWorkflow)
-  }
-
   function listTaskWorkflows(taskId: string): TaskWorkflow[] {
     return allRows(
       'SELECT * FROM task_workflows WHERE task_id = ? ORDER BY created_at DESC, rowid DESC',
@@ -3657,7 +3242,7 @@ export function createDb(dbPath?: string) {
       `SELECT * FROM task_workflows
        WHERE project_id = ?
        ORDER BY CASE
-                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator') THEN 0
+                  WHEN status IN ('idle', 'running', 'paused', 'waiting_approval') THEN 0
                   WHEN status = 'queued' THEN 1
                   ELSE 2
                 END,
@@ -3682,7 +3267,7 @@ export function createDb(dbPath?: string) {
     if (status !== 'queued') {
       const existingActive = getRow(
         `SELECT id FROM task_workflows
-         WHERE task_id = ? AND status IN ('idle', 'running', 'paused', 'waiting_approval', 'waiting_orchestrator')
+         WHERE task_id = ? AND status IN ('idle', 'running', 'paused', 'waiting_approval')
          LIMIT 1`,
         input.task_id,
       )
@@ -3690,7 +3275,6 @@ export function createDb(dbPath?: string) {
         throw makeDbError('Task already has an active workflow', 409)
       }
     }
-    const final_orchestrator_review = Boolean(input.final_orchestrator_review)
     const max_loops = validateMaxLoops(input.max_loops)
     const max_cost_usd = validateMaxCostUsd(input.max_cost_usd)
     const steps = normalizeTaskWorkflowSteps(input.steps)
@@ -3710,14 +3294,13 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO task_workflows
-        (id, project_id, task_id, workflow_id, name, final_orchestrator_review, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, task_id, workflow_id, name, status, current_step_index, loop_count, max_loops, max_cost_usd, steps, last_error, created_at, updated_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       input.task_id,
       workflow_id,
       name,
-      final_orchestrator_review ? 1 : 0,
       status,
       current_step_index,
       loop_count,
@@ -3735,7 +3318,6 @@ export function createDb(dbPath?: string) {
       task_id: input.task_id,
       workflow_id,
       name,
-      final_orchestrator_review,
       status,
       current_step_index,
       loop_count,
@@ -3755,10 +3337,6 @@ export function createDb(dbPath?: string) {
 
     const nextName = input.name !== undefined ? input.name.trim() : existing.name
     if (!nextName) throw makeDbError('Workflow name cannot be empty', 400)
-    const nextFinalOrchestratorReview =
-      input.final_orchestrator_review !== undefined
-        ? Boolean(input.final_orchestrator_review)
-        : existing.final_orchestrator_review
     const nextStatus: TaskWorkflowStatus =
       input.status && VALID_WORKFLOW_STATUSES.has(input.status) ? input.status : existing.status
     const nextStepIndex =
@@ -3784,10 +3362,9 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `UPDATE task_workflows
-       SET name = ?, final_orchestrator_review = ?, status = ?, current_step_index = ?, loop_count = ?, max_loops = ?, max_cost_usd = ?, steps = ?, last_error = ?, updated_at = ?, completed_at = ?
+       SET name = ?, status = ?, current_step_index = ?, loop_count = ?, max_loops = ?, max_cost_usd = ?, steps = ?, last_error = ?, updated_at = ?, completed_at = ?
        WHERE id = ?`,
       nextName,
-      nextFinalOrchestratorReview ? 1 : 0,
       nextStatus,
       nextStepIndex,
       nextLoopCount,
@@ -3802,7 +3379,6 @@ export function createDb(dbPath?: string) {
     return {
       ...existing,
       name: nextName,
-      final_orchestrator_review: nextFinalOrchestratorReview,
       status: nextStatus,
       current_step_index: nextStepIndex,
       loop_count: nextLoopCount,
@@ -4044,21 +3620,10 @@ export function createDb(dbPath?: string) {
     updateTaskSessionCost,
     deleteTaskSession,
     deleteTaskSessionsForTask,
-    listTaskMemories,
-    getTaskMemoryByKey,
-    upsertTaskMemory,
-    deleteTaskMemory,
     listTaskArtifacts,
     getTaskArtifact,
     createTaskArtifact,
     deleteTaskArtifact,
-    enqueueOrchestratorNotice,
-    listUnconsumedOrchestratorNotices,
-    markOrchestratorNoticesConsumed,
-    unconsumeOrchestratorNotices,
-    pruneConsumedOrchestratorNoticesForTask,
-    consumePendingNoticesForTask,
-    listTasksWithUnconsumedNotices,
     listMessages,
     hasAgentMessageForRun,
     listAgentMessagesForRun,
@@ -4069,8 +3634,6 @@ export function createDb(dbPath?: string) {
     getRun,
     createRun,
     updateRun,
-    countOrchestratorRunsForTask,
-    getLastOrchestratorRunStartedAt,
     deleteRunsForTask,
     failRunningRunsOnStartup,
     reconcileStaleStateOnStartup,
@@ -4089,7 +3652,6 @@ export function createDb(dbPath?: string) {
     deleteWorkflow,
     getTaskWorkflow,
     getNextQueuedTaskWorkflow,
-    listWaitingOrchestratorWorkflows,
     listTaskWorkflows,
     listProjectTaskWorkflows,
     getTaskWorkflowById,

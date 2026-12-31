@@ -32,6 +32,7 @@ const GITHUB_KINDS: NotificationKind[] = [
   'pr_ci_failed',
   'pr_changes_requested',
   'pr_comment',
+  'pr_review_requested',
 ];
 
 const RUN_KINDS: NotificationKind[] = ['run_completed', 'run_failed'];
@@ -130,6 +131,8 @@ function renderKindIcon(kind: NotificationKind) {
       return <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />;
     case 'pr_comment':
       return <MessageSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />;
+    case 'pr_review_requested':
+      return <GitPullRequest size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />;
     case 'approval_requested':
       return <Inbox size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />;
     case 'run_completed':

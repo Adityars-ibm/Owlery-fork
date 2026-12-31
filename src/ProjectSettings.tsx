@@ -29,9 +29,8 @@ function formatResetSummary(deleted: ResetProjectDeletedCounts): string {
   if (deleted.messages > 0) parts.push(`${deleted.messages} message${deleted.messages === 1 ? '' : 's'}`);
   if (deleted.runs > 0) parts.push(`${deleted.runs} run${deleted.runs === 1 ? '' : 's'}`);
   if (deleted.approvals > 0) parts.push(`${deleted.approvals} approval${deleted.approvals === 1 ? '' : 's'}`);
-  if (deleted.memories > 0 || deleted.task_memories > 0) {
-    const totalMem = deleted.memories + deleted.task_memories;
-    parts.push(`${totalMem} memor${totalMem === 1 ? 'y' : 'ies'}`);
+  if (deleted.memories > 0) {
+    parts.push(`${deleted.memories} memor${deleted.memories === 1 ? 'y' : 'ies'}`);
   }
   if (deleted.agents > 0) parts.push(`${deleted.agents} agent${deleted.agents === 1 ? '' : 's'}`);
   if (deleted.workflows > 0) parts.push(`${deleted.workflows} workflow${deleted.workflows === 1 ? '' : 's'}`);
@@ -545,9 +544,8 @@ export function ProjectSettings({
 
               <ul className="settings-danger-confirm-list">
                 <li>Tasks, task workflows, and task sessions</li>
-                <li>Chat messages and agent chat history</li>
-                <li>Runs, pending approvals, and orchestrator notices</li>
-                <li>Project memories and task memories</li>
+                <li>Chat messages and run history</li>
+                <li>Pending approvals and project memories</li>
                 {dangerAction === 'delete' && <li>The project entry, agents, and saved workflows</li>}
               </ul>
 

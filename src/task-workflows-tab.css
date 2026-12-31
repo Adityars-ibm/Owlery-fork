@@ -466,12 +466,6 @@
   color: var(--warning);
 }
 
-.twf-node.status-waiting_orchestrator {
-  border-color: var(--info-border);
-  background: var(--info-soft);
-  color: var(--info);
-}
-
 .twf-node.status-skipped {
   border-style: dashed;
   border-color: var(--neutral-border);
@@ -583,12 +577,6 @@
   border-color: var(--warning-border);
   background: var(--warning-soft);
   color: var(--warning);
-}
-
-.twf-edge-gate.gate-orchestrator {
-  border-color: var(--info-border);
-  background: var(--info-soft);
-  color: var(--info);
 }
 
 /* Loop-back bar beneath the flowchart track */

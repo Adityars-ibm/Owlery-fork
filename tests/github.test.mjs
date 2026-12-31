@@ -3088,5 +3088,139 @@ describe('server/github.ts', () => {
         db.close()
       }
     })
+
+    it('parses reviewRequests user logins and ignores team entries without login', async () => {
+      const execFn = async (_cmd, args) => {
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return {
+            stdout: JSON.stringify({
+              number: 99,
+              title: 'External PR',
+              url: 'https://github.com/acme/repo/pull/99',
+              state: 'OPEN',
+              isDraft: false,
+              mergeable: 'MERGEABLE',
+              reviewDecision: 'CHANGES_REQUESTED',
+              headRefName: 'feat/ext',
+              baseRefName: 'main',
+              headRefOid: 'abc1234',
+              author: { login: 'author-user' },
+              reviewRequests: [
+                { login: 'reviewer-me' },
+                { login: 'Reviewer-Me' },
+                { requestedReviewer: { login: 'second-reviewer' } },
+                { name: 'core-team', slug: 'core-team' },
+              ],
+              statusCheckRollup: [],
+              reviews: [],
+              comments: [],
+            }),
+            stderr: '',
+          }
+        }
+        return { stdout: '[]', stderr: '' }
+      }
+
+      const snap = await fetchPrStatus('/tmp/repo', 'https://github.com/acme/repo/pull/99', {
+        execFn,
+      })
+      assert.deepEqual(snap.requestedReviewers, ['reviewer-me', 'second-reviewer'])
+    })
+
+    it('notifies once when an external PR transitions to re-review requested', async () => {
+      const db = createDb(':memory:')
+      try {
+        const project = db.createProject({ name: 'ExtReReview', path: '/tmp/ext-rereview' })
+        const extTask = db.createTask({
+          project_id: project.id,
+          title: 'PR #1058: External PR',
+          pr_url: 'https://github.com/acme/repo/pull/1058',
+          scope: 'Review Mode: External PR review (read-only)',
+          created_at: '2026-12-31T06:00:00Z',
+        })
+
+        let snapshot = makeSnapshot({
+          url: extTask.pr_url,
+          number: 1058,
+          title: 'External PR',
+          state: 'OPEN',
+          author: 'pr-author',
+          headRefOid: '1111111aaaa',
+          requestedReviewers: ['reviewer-me'],
+          reviews: [],
+        })
+
+        const watcher = createPrWatcher({
+          db,
+          emit: () => {},
+          getCurrentUserFn: async () => 'reviewer-me',
+          fetchPrStatusFn: async () => snapshot,
+        })
+
+        // 1. Initial review request (no prior review by reviewer-me)
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reviewRequestedFromMe, true)
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reReviewRequested, false)
+        assert.equal(db.listNotifications().length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+
+        // 2. Reviewer submits CHANGES_REQUESTED (removed from reviewRequests)
+        snapshot = makeSnapshot({
+          url: extTask.pr_url,
+          number: 1058,
+          title: 'External PR',
+          state: 'OPEN',
+          author: 'pr-author',
+          headRefOid: '1111111aaaa',
+          reviewDecision: 'CHANGES_REQUESTED',
+          requestedReviewers: [],
+          reviews: [
+            {
+              id: 'rev-1',
+              author: 'Reviewer-Me',
+              state: 'CHANGES_REQUESTED',
+              body: 'Please fix edge case',
+              submittedAt: '2026-12-31T06:30:00Z',
+              url: null,
+            },
+          ],
+        })
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reviewRequestedFromMe, false)
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reReviewRequested, false)
+        assert.equal(db.listNotifications().length, 0)
+        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+
+        // 3. Author pushes and re-requests reviewer-me
+        snapshot = makeSnapshot({
+          url: extTask.pr_url,
+          number: 1058,
+          title: 'External PR',
+          state: 'OPEN',
+          author: 'pr-author',
+          headRefOid: '2222222bbbb',
+          reviewDecision: 'CHANGES_REQUESTED',
+          requestedReviewers: ['reviewer-me'],
+          reviews: snapshot.reviews,
+        })
+        await watcher.pollAll()
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reviewRequestedFromMe, true)
+        assert.equal(watcher.getCachedStatus(extTask.id)?.reReviewRequested, true)
+        const notifs = db.listNotifications()
+        assert.equal(notifs.length, 1)
+        assert.equal(notifs[0].kind, 'pr_review_requested')
+        const msgs = db.listMessages(project.id, 20, undefined, extTask.id)
+        assert.equal(msgs.length, 1)
+        assert.match(msgs[0].body, /requested your re-review on PR #1058/)
+        assert.match(msgs[0].body, /2222222/)
+
+        // 4. Re-polling the same state emits no duplicates
+        await watcher.pollAll()
+        assert.equal(db.listNotifications().length, 1)
+        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 1)
+      } finally {
+        db.close()
+      }
+    })
   })
 })

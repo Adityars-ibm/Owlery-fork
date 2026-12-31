@@ -14,10 +14,30 @@ export function getPendingCiLabel(
   return 'CI Pending';
 }
 
+const EXTERNAL_PR_SCOPE_RE = /Review Mode:\s*External PR review/i;
+
+export function isExternalPrTask(
+  task: { scope?: string | null },
+  prStatus: Pick<PrStatusSnapshot, 'isOwnPr'> | null
+): boolean {
+  if (prStatus?.isOwnPr === false) return true;
+  return typeof task.scope === 'string' && EXTERNAL_PR_SCOPE_RE.test(task.scope);
+}
+
+export function hasReReviewRequested(
+  task: { scope?: string | null },
+  prStatus: Pick<PrStatusSnapshot, 'isOwnPr' | 'reReviewRequested'> | null
+): boolean {
+  return isExternalPrTask(task, prStatus) && Boolean(prStatus?.reReviewRequested);
+}
+
 export function hasUnaddressedChangesRequested(
-  task: Pick<Task, 'created_at' | 'pr_comments_seen_at'>,
+  task: Pick<Task, 'created_at' | 'pr_comments_seen_at'> & { scope?: string | null },
   prStatus: PrStatusSnapshot | null
 ): boolean {
+  if (isExternalPrTask(task, prStatus)) {
+    return false;
+  }
   if (prStatus?.reviewDecision?.toUpperCase() !== 'CHANGES_REQUESTED') {
     return false;
   }

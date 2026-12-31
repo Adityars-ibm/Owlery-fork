@@ -48,26 +48,6 @@ export interface TaskSession {
   updated_at: string;
 }
 
-export type TaskMemorySourceType = 'orchestrator' | 'worker' | 'user';
-
-export interface TaskMemory {
-  id: string;
-  project_id: string;
-  task_id: string;
-  key: string;
-  content: string;
-  source_type: TaskMemorySourceType;
-  source_name: string;
-  updated_at: string;
-}
-
-export interface UpsertTaskMemoryInput {
-  key: string;
-  content: string;
-  source_type?: TaskMemorySourceType;
-  source_name?: string;
-}
-
 export interface TaskArtifactSummary {
   id: string;
   task_id: string;
@@ -100,10 +80,7 @@ export interface Task {
   pr_url: string | null;
   pr_comments_seen_at?: string | null;
   source_url?: string | null;
-  orchestrator_session_id?: string | null;
   max_cost_usd?: number | null;
-  max_consecutive_wakes?: number;
-  consecutive_wakes?: number;
   created_at: string;
   closed_at: string | null;
   sessions?: TaskSession[];
@@ -118,7 +95,6 @@ export interface CreateTaskInput {
   pr_url?: string | null;
   branch_name?: string | null;
   max_cost_usd?: number | null;
-  max_consecutive_wakes?: number;
   createWorktree?: boolean;
 }
 
@@ -130,15 +106,17 @@ export interface UpdateTaskInput {
   pr_url?: string | null;
   source_url?: string | null;
   max_cost_usd?: number | null;
-  max_consecutive_wakes?: number;
 }
 
-export type WorkflowStepGate = 'auto' | 'approval' | 'orchestrator';
+export type WorkflowStepGate = 'auto' | 'approval';
 
 export interface WorkflowStepDef {
   agent: string;
   instruction?: string;
   gate: WorkflowStepGate;
+  ephemeral?: boolean;
+  role_prompt?: string;
+  fresh_session?: boolean;
 }
 
 export interface Workflow {
@@ -146,7 +124,6 @@ export interface Workflow {
   project_id: string;
   name: string;
   description: string;
-  final_orchestrator_review: boolean;
   max_loops: number;
   max_cost_usd: number | null;
   steps: WorkflowStepDef[];
@@ -160,7 +137,6 @@ export type TaskWorkflowStatus =
   | 'running'
   | 'paused'
   | 'waiting_approval'
-  | 'waiting_orchestrator'
   | 'completed'
   | 'failed'
   | 'cancelled';
@@ -169,7 +145,6 @@ export type TaskWorkflowStepStatus =
   | 'pending'
   | 'running'
   | 'waiting_approval'
-  | 'waiting_orchestrator'
   | 'completed'
   | 'failed'
   | 'skipped';
@@ -178,6 +153,9 @@ export interface TaskWorkflowStepState {
   agent: string;
   instruction?: string;
   gate: WorkflowStepGate;
+  ephemeral?: boolean;
+  role_prompt?: string;
+  fresh_session?: boolean;
   status: TaskWorkflowStepStatus;
   run_id?: string | null;
   summary?: string | null;
@@ -190,7 +168,6 @@ export interface TaskWorkflow {
   task_id: string;
   workflow_id: string | null;
   name: string;
-  final_orchestrator_review: boolean;
   status: TaskWorkflowStatus;
   current_step_index: number;
   loop_count: number;
@@ -206,7 +183,6 @@ export interface TaskWorkflow {
 export interface CreateWorkflowInput {
   name: string;
   description?: string;
-  final_orchestrator_review?: boolean;
   max_loops?: number;
   max_cost_usd?: number | null;
   steps: WorkflowStepDef[];
@@ -215,7 +191,6 @@ export interface CreateWorkflowInput {
 export interface UpdateWorkflowInput {
   name?: string;
   description?: string;
-  final_orchestrator_review?: boolean;
   max_loops?: number;
   max_cost_usd?: number | null;
   steps?: WorkflowStepDef[];
@@ -225,7 +200,6 @@ export interface AttachTaskWorkflowInput {
   workflow_id?: string;
   name?: string;
   description?: string;
-  final_orchestrator_review?: boolean;
   max_loops?: number;
   max_cost_usd?: number | null;
   steps?: WorkflowStepDef[];
@@ -241,7 +215,7 @@ export interface CompleteTaskInput {
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
-export type ApprovalKind = 'standard' | 'guardrail_budget' | 'guardrail_wakes';
+export type ApprovalKind = 'standard' | 'guardrail_budget' | 'workflow_proposal';
 
 export interface Approval {
   id: string;
@@ -287,7 +261,7 @@ export interface Message {
 }
 
 export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type RunActorType = 'agent' | 'orchestrator';
+export type RunActorType = 'agent';
 
 export interface Run {
   id: string;
@@ -410,6 +384,9 @@ export interface PrStatusSnapshot {
   baseRefName: string;
   author?: string;
   isOwnPr?: boolean | null;
+  requestedReviewers?: string[];
+  reviewRequestedFromMe?: boolean;
+  reReviewRequested?: boolean;
   ciSummary: CiSummary;
   checks: PrCheck[];
   failedChecks: PrCheck[];
@@ -542,8 +519,6 @@ export interface ResetProjectDeletedCounts {
   tasks: number;
   task_workflows: number;
   task_sessions: number;
-  task_memories: number;
-  orchestrator_notices: number;
   messages: number;
   runs: number;
   approvals: number;
@@ -587,6 +562,7 @@ export interface PostMessageInput {
   event_type?: string | null;
   thread_id?: string | null;
   hop_count?: number;
+  interrupt?: boolean;
 }
 
 export interface CreateMemoryInput {
@@ -662,6 +638,7 @@ export type NotificationKind =
   | 'pr_ci_failed'
   | 'pr_changes_requested'
   | 'pr_comment'
+  | 'pr_review_requested'
   | 'approval_requested'
   | 'run_completed'
   | 'run_failed';
@@ -896,34 +873,6 @@ export function deleteTask(taskId: string): Promise<void> {
 export function resetTaskSession(taskId: string, agentId: string): Promise<void> {
   return apiFetch<void>(
     `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(agentId)}`,
-    { method: 'DELETE' }
-  );
-}
-
-export function resetOrchestratorSession(taskId: string): Promise<{ ok: boolean; task: Task }> {
-  return apiFetch<{ ok: boolean; task: Task }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/orchestrator-session`,
-    { method: 'DELETE' }
-  );
-}
-
-export function listTaskMemories(taskId: string): Promise<TaskMemory[]> {
-  return apiFetch<TaskMemory[]>(`/api/tasks/${encodeURIComponent(taskId)}/memories`);
-}
-
-export function upsertTaskMemory(
-  taskId: string,
-  input: UpsertTaskMemoryInput
-): Promise<TaskMemory> {
-  return apiFetch<TaskMemory>(`/api/tasks/${encodeURIComponent(taskId)}/memories`, {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
-}
-
-export function deleteTaskMemory(taskId: string, key: string): Promise<void> {
-  return apiFetch<void>(
-    `/api/tasks/${encodeURIComponent(taskId)}/memories/${encodeURIComponent(key)}`,
     { method: 'DELETE' }
   );
 }

@@ -11,7 +11,6 @@ import {
   Sparkles,
   Trash2,
   UserCheck,
-  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -49,14 +48,13 @@ interface WorkflowStepDraft extends WorkflowStepDef {
 interface WorkflowFormState {
   name: string;
   description: string;
-  final_orchestrator_review: boolean;
   max_loops: string;
   max_cost_usd: string;
   steps: WorkflowStepDraft[];
 }
 
 const DEFAULT_STEP: WorkflowStepDef = {
-  agent: 'builder',
+  agent: 'engineer',
   instruction: '',
   gate: 'auto',
 };
@@ -70,6 +68,9 @@ function makeStepDraft(step: WorkflowStepDef, isCustom = false): WorkflowStepDra
     agent: step.agent,
     instruction: step.instruction ?? '',
     gate: step.gate,
+    ephemeral: Boolean(step.ephemeral),
+    role_prompt: step.role_prompt ?? '',
+    fresh_session: Boolean(step.fresh_session),
     isCustom,
   };
 }
@@ -79,7 +80,6 @@ function makeEmptyForm(agents: Agent[]): WorkflowFormState {
   return {
     name: '',
     description: '',
-    final_orchestrator_review: false,
     max_loops: '2',
     max_cost_usd: '',
     steps: [makeStepDraft({ agent: defaultAgent, instruction: '', gate: 'auto' })],
@@ -104,8 +104,6 @@ function gateLabel(gate: WorkflowStepGate): string {
   switch (gate) {
     case 'approval':
       return 'Needs You';
-    case 'orchestrator':
-      return 'Orchestrator';
     default:
       return 'Auto';
   }
@@ -115,8 +113,6 @@ function GateIcon({ gate }: { gate: WorkflowStepGate }) {
   switch (gate) {
     case 'approval':
       return <UserCheck size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
-    case 'orchestrator':
-      return <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
     default:
       return <Zap size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />;
   }
@@ -157,7 +153,6 @@ export function Workflows({
     setForm({
       name: tpl.name,
       description: tpl.description,
-      final_orchestrator_review: tpl.final_orchestrator_review,
       max_loops: String(tpl.max_loops),
       max_cost_usd: tpl.max_cost_usd !== null ? String(tpl.max_cost_usd) : '',
       steps: tpl.steps.map((s) => makeStepDraft(s)),
@@ -181,7 +176,6 @@ export function Workflows({
     setForm({
       name: wf.name,
       description: wf.description,
-      final_orchestrator_review: Boolean(wf.final_orchestrator_review),
       max_loops: String(wf.max_loops),
       max_cost_usd: wf.max_cost_usd !== null ? String(wf.max_cost_usd) : '',
       steps:
@@ -210,7 +204,6 @@ export function Workflows({
         await createWorkflow(projectId, {
           name: tpl.name,
           description: tpl.description,
-          final_orchestrator_review: tpl.final_orchestrator_review,
           max_loops: tpl.max_loops,
           max_cost_usd: tpl.max_cost_usd,
           steps: tpl.steps.map((s) => ({
@@ -272,6 +265,9 @@ export function Workflows({
         agent: s.agent.trim(),
         gate: s.gate,
         ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
+        ...(s.ephemeral ? { ephemeral: true } : {}),
+        ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
+        ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
       }))
       .filter((s) => s.agent.length > 0);
 
@@ -280,7 +276,6 @@ export function Workflows({
     const payload = {
       name,
       description: form.description.trim(),
-      final_orchestrator_review: form.final_orchestrator_review,
       max_loops: parseMaxLoops(form.max_loops),
       max_cost_usd: parseOptionalFloat(form.max_cost_usd),
       steps: cleanSteps,
@@ -404,38 +399,18 @@ export function Workflows({
             </div>
           )}
 
-          <div className="form-row-2">
-            <div className="field">
-              <label className="field-label" htmlFor="wf-name">
-                Workflow Name
-              </label>
-              <input
-                id="wf-name"
-                className="input"
-                placeholder="e.g. Feature End-to-End"
-                value={form.name}
-                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                required
-              />
-            </div>
-
-            <div className="field">
-              <span className="field-label">Final Orchestrator Review</span>
-              <label className="checkbox-row" htmlFor="wf-final-orch">
-                <input
-                  id="wf-final-orch"
-                  type="checkbox"
-                  aria-describedby="wf-final-orch-hint"
-                  checked={form.final_orchestrator_review}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, final_orchestrator_review: e.target.checked }))
-                  }
-                />
-                <span id="wf-final-orch-hint">
-                  Run built-in Task Orchestrator review after final step
-                </span>
-              </label>
-            </div>
+          <div className="field">
+            <label className="field-label" htmlFor="wf-name">
+              Workflow Name
+            </label>
+            <input
+              id="wf-name"
+              className="input"
+              placeholder="e.g. Feature End-to-End"
+              value={form.name}
+              onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+              required
+            />
           </div>
 
           <div className="field">
@@ -496,12 +471,13 @@ export function Workflows({
 
             <div className="wf-step-rows">
               {form.steps.map((step, index) => {
+                const isEphemeral = Boolean(step.ephemeral);
                 const isCustom =
                   Boolean(step.isCustom) ||
                   (step.agent.trim().length > 0 &&
                     !agentNameSet.has(step.agent.trim().toLowerCase()) &&
                     agents.length > 0);
-                const useInput = isCustom || agents.length === 0;
+                const useInput = isEphemeral || isCustom || agents.length === 0;
 
                 return (
                   <div key={step.id} className="wf-step-row">
@@ -513,14 +489,16 @@ export function Workflows({
                           <input
                             className="input input-mono"
                             aria-label={`Step ${index + 1} agent name`}
-                            placeholder="Agent name"
+                            placeholder={
+                              isEphemeral ? 'e.g. research-pass / security-audit' : 'Agent name'
+                            }
                             value={step.agent}
                             onChange={(e) =>
                               handleUpdateStep(step.id, { agent: e.target.value })
                             }
                             required
                           />
-                          {agents.length > 0 && (
+                          {!isEphemeral && agents.length > 0 && (
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
@@ -561,7 +539,6 @@ export function Workflows({
                         options={[
                           { value: 'auto', label: 'Auto' },
                           { value: 'approval', label: 'Needs You' },
-                          { value: 'orchestrator', label: 'Orchestrator' },
                         ]}
                         onChange={(nextGate) =>
                           handleUpdateStep(step.id, {
@@ -613,6 +590,48 @@ export function Workflows({
                         handleUpdateStep(step.id, { instruction: e.target.value })
                       }
                     />
+
+                    <div className="wf-step-options-row">
+                      <label className="checkbox-row wf-step-option-toggle">
+                        <input
+                          type="checkbox"
+                          checked={isEphemeral}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            handleUpdateStep(step.id, {
+                              ephemeral: checked,
+                              ...(checked ? { fresh_session: false } : {}),
+                            });
+                          }}
+                        />
+                        <span>Fresh (0-context)</span>
+                      </label>
+                      {!isEphemeral && (
+                        <label className="checkbox-row wf-step-option-toggle">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(step.fresh_session)}
+                            onChange={(e) =>
+                              handleUpdateStep(step.id, { fresh_session: e.target.checked })
+                            }
+                          />
+                          <span>Fresh session</span>
+                        </label>
+                      )}
+                    </div>
+
+                    {isEphemeral && (
+                      <textarea
+                        className="textarea wf-step-role-prompt-input"
+                        rows={2}
+                        aria-label={`Step ${index + 1} ephemeral role prompt`}
+                        placeholder="Optional role prompt for this zero-context session..."
+                        value={step.role_prompt ?? ''}
+                        onChange={(e) =>
+                          handleUpdateStep(step.id, { role_prompt: e.target.value })
+                        }
+                      />
+                    )}
                   </div>
                 );
               })}
@@ -739,12 +758,6 @@ export function Workflows({
                     ))}
                   </div>
                   <div className="template-card-meta">
-                    {tpl.final_orchestrator_review && (
-                      <span className="wf-lead-badge">
-                        <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Orchestrator Review
-                      </span>
-                    )}
                     <span className="template-card-limit">loops: {tpl.max_loops}</span>
                   </div>
                   {missing.length > 0 && (
@@ -787,12 +800,6 @@ export function Workflows({
                 {wf.description && <p className="wf-card-desc">{wf.description}</p>}
 
                 <div className="wf-card-badges">
-                  {wf.final_orchestrator_review && (
-                    <span className="wf-lead-badge">
-                      <Users size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      Orchestrator Review
-                    </span>
-                  )}
                   {missing.length > 0 && (
                     <span
                       className="wf-missing-badge"
@@ -816,12 +823,23 @@ export function Workflows({
                       )}
                       <span
                         className={`wf-step-pill${
-                          !agentNameSet.has(step.agent.trim().toLowerCase()) ? ' missing' : ''
+                          !step.ephemeral && !agentNameSet.has(step.agent.trim().toLowerCase())
+                            ? ' missing'
+                            : ''
                         }`}
                         title={step.instruction || undefined}
                       >
                         <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
                         <span className="wf-step-pill-agent">{step.agent}</span>
+                        {step.ephemeral ? (
+                          <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
+                            0-context
+                          </span>
+                        ) : step.fresh_session ? (
+                          <span className="wf-ephemeral-badge" title="Runs in a fresh session">
+                            fresh
+                          </span>
+                        ) : null}
                         <span className={`wf-gate-badge gate-${step.gate}`}>
                           <GateIcon gate={step.gate} />
                           {gateLabel(step.gate)}

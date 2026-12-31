@@ -294,7 +294,7 @@ export function GitHubImportModal({
           `Branch: ${pr.headRefName} -> ${pr.baseRefName}`,
           pr.author ? `Author: @${pr.author}` : '',
           !shouldAddress
-            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or delegate builder to modify this PR.'
+            ? 'Review Mode: External PR review (read-only) — do NOT edit files, commit, push, or modify this PR.'
             : '',
           pr.body.trim() ? `\n${pr.body.trim()}` : '',
         ].filter(Boolean);

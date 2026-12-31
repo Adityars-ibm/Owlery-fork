@@ -25,8 +25,10 @@ import {
 import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/guardrailUtils.ts';
 import {
   getPendingCiLabel,
+  hasReReviewRequested,
   hasUnaddressedChangesRequested,
   isApprovalRequiredCheck,
+  isExternalPrTask,
 } from '../src/prStatusUtils.ts';
 import {
   ACTIVE_WORKFLOW_STATUSES,
@@ -39,6 +41,7 @@ import {
   sortTaskWorkflows,
   summarizeWorkflowRuns,
 } from '../src/workflowFlowchartUtils.ts';
+import { findMissingWorkflowAgents } from '../src/workflowTemplates.ts';
 
 function extractDefaultWorkflowForPr(relPath) {
   const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -601,10 +604,78 @@ test('hasUnaddressedChangesRequested: compares latest CHANGES_REQUESTED review a
   );
   assert.equal(hasUnaddressedChangesRequested(baseTask, null), false);
 
-  // ProjectBoard hides cancelled workflows and uses hasUnaddressedChangesRequested
+  // ProjectBoard hides cancelled workflows and uses hasUnaddressedChangesRequested & isExternalPrTask
   const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
   assert.match(boardSrc, /if \(!wf \|\| wf\.status === 'cancelled'\) return null;/);
   assert.match(boardSrc, /hasUnaddressedChangesRequested\(task,\s*prStatus\)/);
+  assert.match(boardSrc, /isExternalPrTask\(task,\s*prStatus\)/);
+});
+
+test('isExternalPrTask and hasUnaddressedChangesRequested suppress external PR signals', () => {
+  assert.equal(isExternalPrTask({ scope: '' }, { isOwnPr: false }), true);
+  assert.equal(isExternalPrTask({ scope: 'Review Mode: External PR review' }, null), true);
+  assert.equal(
+    isExternalPrTask({ scope: 'note\nreview mode:  external pr review' }, { isOwnPr: true }),
+    true
+  );
+  assert.equal(isExternalPrTask({ scope: '' }, { isOwnPr: true }), false);
+  assert.equal(isExternalPrTask({ scope: '' }, { isOwnPr: null }), false);
+  assert.equal(isExternalPrTask({ scope: null }, null), false);
+
+  const crStatus = {
+    reviewDecision: 'CHANGES_REQUESTED',
+    reviews: [
+      {
+        id: 'r1',
+        author: 'me',
+        state: 'CHANGES_REQUESTED',
+        body: 'Please fix',
+        submittedAt: '2026-12-30T06:00:00.000Z',
+      },
+    ],
+  };
+  const task = {
+    created_at: '2026-12-30T04:00:00.000Z',
+    pr_comments_seen_at: null,
+    scope: '',
+  };
+
+  assert.equal(hasUnaddressedChangesRequested(task, { ...crStatus, isOwnPr: false }), false);
+  assert.equal(
+    hasUnaddressedChangesRequested(
+      { ...task, scope: 'Review Mode: External PR review' },
+      { ...crStatus, isOwnPr: true }
+    ),
+    false
+  );
+  assert.equal(hasUnaddressedChangesRequested(task, { ...crStatus, isOwnPr: true }), true);
+});
+
+test('hasReReviewRequested surfaces external PRs only when re-review is requested', () => {
+  assert.equal(
+    hasReReviewRequested({ scope: '' }, { isOwnPr: false, reReviewRequested: true }),
+    true
+  );
+  assert.equal(
+    hasReReviewRequested(
+      { scope: 'Review Mode: External PR review' },
+      { isOwnPr: null, reReviewRequested: true }
+    ),
+    true
+  );
+  assert.equal(
+    hasReReviewRequested({ scope: '' }, { isOwnPr: false, reReviewRequested: false }),
+    false
+  );
+  assert.equal(
+    hasReReviewRequested({ scope: '' }, { isOwnPr: true, reReviewRequested: true }),
+    false
+  );
+  assert.equal(hasReReviewRequested({ scope: '' }, null), false);
+
+  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  assert.match(boardSrc, /hasReReviewRequested\(task,\s*prStatus\)/);
+  assert.match(boardSrc, /Re-review Requested/);
 });
 
 test('isApprovalRequiredCheck and getPendingCiLabel distinguish approval-gated CI', () => {
@@ -763,14 +834,13 @@ function makeTaskWorkflow(overrides = {}) {
     task_id: 'task-1',
     workflow_id: 'wf-1',
     name: 'Build & Review',
-    final_orchestrator_review: false,
     status: 'running',
     current_step_index: 0,
     loop_count: 0,
     max_loops: 0,
     max_cost_usd: null,
     steps: [
-      { agent: 'builder', gate: 'auto', status: 'running', attempts: 1 },
+      { agent: 'engineer', gate: 'auto', status: 'running', attempts: 1 },
       { agent: 'reviewer', gate: 'approval', status: 'pending', attempts: 0 },
     ],
     last_error: null,
@@ -786,9 +856,9 @@ test('workflowFlowchartUtils: linear multi-step workflow with gates and current 
     status: 'running',
     current_step_index: 1,
     steps: [
-      { agent: 'planner', gate: 'orchestrator', status: 'completed', attempts: 1 },
-      { agent: 'builder', gate: 'approval', status: 'running', attempts: 2 },
-      { agent: 'reviewer', gate: 'auto', status: 'pending', attempts: 0 },
+      { agent: 'engineer', gate: 'approval', status: 'completed', attempts: 1 },
+      { agent: 'engineer', gate: 'auto', status: 'running', attempts: 2 },
+      { agent: 'reviewer', gate: 'approval', status: 'pending', attempts: 0 },
     ],
   });
 
@@ -797,8 +867,8 @@ test('workflowFlowchartUtils: linear multi-step workflow with gates and current 
     model.nodes.map((n) => ({ id: n.id, kind: n.kind, label: n.label, status: n.status, isCurrent: n.isCurrent })),
     [
       { id: 'start', kind: 'start', label: 'Start', status: 'completed', isCurrent: false },
-      { id: 'step-0', kind: 'step', label: 'planner', status: 'completed', isCurrent: false },
-      { id: 'step-1', kind: 'step', label: 'builder', status: 'running', isCurrent: true },
+      { id: 'step-0', kind: 'step', label: 'engineer', status: 'completed', isCurrent: false },
+      { id: 'step-1', kind: 'step', label: 'engineer', status: 'running', isCurrent: true },
       { id: 'step-2', kind: 'step', label: 'reviewer', status: 'pending', isCurrent: false },
       { id: 'end', kind: 'end', label: 'End', status: 'pending', isCurrent: false },
     ]
@@ -810,9 +880,9 @@ test('workflowFlowchartUtils: linear multi-step workflow with gates and current 
     model.edges.map((e) => ({ from: e.from, to: e.to, gate: e.gate, state: e.state })),
     [
       { from: 'start', to: 'step-0', gate: undefined, state: 'done' },
-      { from: 'step-0', to: 'step-1', gate: 'orchestrator', state: 'done' },
-      { from: 'step-1', to: 'step-2', gate: 'approval', state: 'active' },
-      { from: 'step-2', to: 'end', gate: 'auto', state: 'pending' },
+      { from: 'step-0', to: 'step-1', gate: 'approval', state: 'done' },
+      { from: 'step-1', to: 'step-2', gate: 'auto', state: 'active' },
+      { from: 'step-2', to: 'end', gate: 'approval', state: 'pending' },
     ]
   );
   assert.equal(model.loop, null);
@@ -854,71 +924,12 @@ test('workflowFlowchartUtils: linear multi-step workflow with gates and current 
   assert.equal(cancelled.nodes.at(-1)?.isCurrent, true);
 });
 
-test('workflowFlowchartUtils: final_orchestrator_review node inclusion and status transitions', () => {
-  // Pending while steps are not all finished
-  const inProgress = buildWorkflowFlowchart(
-    makeTaskWorkflow({
-      final_orchestrator_review: true,
-      status: 'waiting_orchestrator',
-      current_step_index: 0,
-      steps: [
-        { agent: 'builder', gate: 'orchestrator', status: 'waiting_orchestrator', attempts: 1 },
-        { agent: 'reviewer', gate: 'auto', status: 'pending', attempts: 0 },
-      ],
-    })
-  );
-  const inProgressReview = inProgress.nodes.find((n) => n.kind === 'review');
-  assert.ok(inProgressReview);
-  assert.equal(inProgressReview.status, 'pending');
-  assert.equal(inProgressReview.isCurrent, false);
-  assert.equal(inProgress.nodes[1].isCurrent, true);
-
-  // Waiting orchestrator when all steps are completed/skipped
-  const waitingReview = buildWorkflowFlowchart(
-    makeTaskWorkflow({
-      final_orchestrator_review: true,
-      status: 'waiting_orchestrator',
-      current_step_index: 1,
-      steps: [
-        { agent: 'builder', gate: 'auto', status: 'completed', attempts: 1 },
-        { agent: 'reviewer', gate: 'auto', status: 'skipped', attempts: 0 },
-      ],
-    })
-  );
-  const waitingReviewNode = waitingReview.nodes.find((n) => n.kind === 'review');
-  assert.ok(waitingReviewNode);
-  assert.equal(waitingReviewNode.status, 'waiting_orchestrator');
-  assert.equal(waitingReviewNode.isCurrent, true);
-  assert.equal(waitingReview.nodes[2].isCurrent, false);
-  assert.equal(waitingReview.edges.at(-1)?.state, 'active');
-
-  // Completed workflow completes review node and end node
-  const done = buildWorkflowFlowchart(
-    makeTaskWorkflow({
-      final_orchestrator_review: true,
-      status: 'completed',
-      current_step_index: 1,
-      steps: [
-        { agent: 'builder', gate: 'auto', status: 'completed', attempts: 1 },
-        { agent: 'reviewer', gate: 'auto', status: 'completed', attempts: 1 },
-      ],
-    })
-  );
-  const doneReview = done.nodes.find((n) => n.kind === 'review');
-  assert.equal(doneReview?.status, 'completed');
-  assert.equal(doneReview?.isCurrent, false);
-  assert.equal(done.edges.at(-1)?.state, 'done');
-  assert.equal(done.nodes.at(-1)?.label, 'Done');
-  assert.equal(done.nodes.at(-1)?.isCurrent, true);
-});
-
 test('workflowFlowchartUtils: loop-back metadata when max_loops > 0 vs 0', () => {
   const noLoop = buildWorkflowFlowchart(makeTaskWorkflow({ max_loops: 0, loop_count: 0 }));
   assert.equal(noLoop.loop, null);
 
   const stepLoop = buildWorkflowFlowchart(
     makeTaskWorkflow({
-      final_orchestrator_review: false,
       max_loops: 3,
       loop_count: 1,
     })
@@ -928,21 +939,6 @@ test('workflowFlowchartUtils: loop-back metadata when max_loops > 0 vs 0', () =>
     loopCount: 1,
     maxLoops: 3,
     fromNodeId: 'step-1',
-    toNodeId: 'step-0',
-  });
-
-  const reviewLoop = buildWorkflowFlowchart(
-    makeTaskWorkflow({
-      final_orchestrator_review: true,
-      max_loops: 2,
-      loop_count: 2,
-    })
-  );
-  assert.deepEqual(reviewLoop.loop, {
-    enabled: true,
-    loopCount: 2,
-    maxLoops: 2,
-    fromNodeId: 'review',
     toNodeId: 'step-0',
   });
 
@@ -1164,7 +1160,6 @@ test('workflowFlowchartUtils: queued ordering (FIFO), run groups, run numbering,
         project_id: 'p1',
         name: 'PR Review',
         description: '',
-        final_orchestrator_review: false,
         max_loops: 1,
         max_cost_usd: null,
         steps: [{ agent: 'reviewer', gate: 'auto' }],
@@ -1188,7 +1183,6 @@ test('workflowFlowchartUtils: buildRestartWorkflowInput uses saved workflow_id w
       project_id: 'proj-1',
       name: 'Pr Review',
       description: 'Review PR',
-      final_orchestrator_review: false,
       max_loops: 1,
       max_cost_usd: null,
       steps: [{ agent: 'reviewer', gate: 'auto' }],
@@ -1212,23 +1206,21 @@ test('workflowFlowchartUtils: buildRestartWorkflowInput uses saved workflow_id w
   const fromDeleted = makeTaskWorkflow({
     workflow_id: 'tpl-deleted',
     name: 'Legacy Review',
-    final_orchestrator_review: true,
     max_loops: 3,
     max_cost_usd: 4.5,
     status: 'cancelled',
     steps: [
-      { agent: 'reviewer', instruction: '  Check diff  ', gate: 'orchestrator', status: 'completed', attempts: 1 },
-      { agent: 'lead', instruction: '   ', gate: 'approval', status: 'skipped', attempts: 0 },
+      { agent: 'reviewer', instruction: '  Check diff  ', gate: 'approval', status: 'completed', attempts: 1 },
+      { agent: 'engineer', instruction: '   ', gate: 'auto', status: 'skipped', attempts: 0 },
     ],
   });
   assert.deepEqual(buildRestartWorkflowInput(fromDeleted, savedWorkflows), {
     name: 'Legacy Review',
-    final_orchestrator_review: true,
     max_loops: 3,
     max_cost_usd: 4.5,
     steps: [
-      { agent: 'reviewer', gate: 'orchestrator', instruction: 'Check diff' },
-      { agent: 'lead', gate: 'approval' },
+      { agent: 'reviewer', gate: 'approval', instruction: 'Check diff' },
+      { agent: 'engineer', gate: 'auto' },
     ],
     auto_start: true,
   });
@@ -1237,20 +1229,18 @@ test('workflowFlowchartUtils: buildRestartWorkflowInput uses saved workflow_id w
   const fromCustom = makeTaskWorkflow({
     workflow_id: null,
     name: 'Custom Quickfix',
-    final_orchestrator_review: false,
     max_loops: 0,
     max_cost_usd: null,
     status: 'failed',
     steps: [
-      { agent: 'builder', instruction: 'Fix bug', gate: 'auto', status: 'failed', attempts: 2 },
+      { agent: 'engineer', instruction: 'Fix bug', gate: 'auto', status: 'failed', attempts: 2 },
     ],
   });
   assert.deepEqual(buildRestartWorkflowInput(fromCustom, savedWorkflows), {
     name: 'Custom Quickfix',
-    final_orchestrator_review: false,
     max_loops: 0,
     max_cost_usd: null,
-    steps: [{ agent: 'builder', gate: 'auto', instruction: 'Fix bug' }],
+    steps: [{ agent: 'engineer', gate: 'auto', instruction: 'Fix bug' }],
     auto_start: true,
   });
 });
@@ -1416,4 +1406,49 @@ test('TaskArtifactsTab: media classification, size formatting, preview sandbox, 
   assert.match(appSrc, /task_artifact_created/);
   assert.match(appSrc, /task_artifact_deleted/);
   assert.match(appSrc, /<TaskArtifactsTab/);
+});
+
+test('workflowTemplates & workflowFlowchartUtils: findMissingWorkflowAgents skips ephemeral steps and preserves step flags on restart', () => {
+  const missing = findMissingWorkflowAgents(
+    [
+      { agent: 'security-audit', ephemeral: true },
+      { agent: 'engineer' },
+      { agent: 'ghost-agent' },
+    ],
+    [{ name: 'engineer', status: 'idle' }]
+  );
+  assert.deepEqual(missing, ['ghost-agent']);
+
+  const wf = makeTaskWorkflow({
+    workflow_id: null,
+    name: 'Ephemeral Audit',
+    steps: [
+      {
+        agent: 'security-audit',
+        ephemeral: true,
+        role_prompt: 'Audit auth',
+        instruction: 'Check tokens',
+        gate: 'auto',
+        status: 'completed',
+        attempts: 1,
+      },
+      {
+        agent: 'engineer',
+        fresh_session: true,
+        instruction: 'Apply fix',
+        gate: 'approval',
+        status: 'pending',
+        attempts: 0,
+      },
+    ],
+  });
+  const chart = buildWorkflowFlowchart(wf);
+  assert.equal(chart.nodes[1].label, 'security-audit');
+  assert.equal(chart.nodes[1].step?.ephemeral, true);
+  assert.equal(chart.nodes[2].step?.fresh_session, true);
+
+  const restartInput = buildRestartWorkflowInput(wf, []);
+  assert.equal(restartInput.steps?.[0].ephemeral, true);
+  assert.equal(restartInput.steps?.[0].role_prompt, 'Audit auth');
+  assert.equal(restartInput.steps?.[1].fresh_session, true);
 });

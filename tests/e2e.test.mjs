@@ -384,52 +384,8 @@ describe('Owlery HTTP E2E flow', () => {
     execFileSync('git', ['-C', repoDir, 'commit', '--no-gpg-sign', '-m', 'init'], { stdio: 'ignore' })
 
     let builderCalls = 0
-    let orchCalls = 0
     const builderArgsLog = []
     const spawnFn = (_cmd, args) => {
-      const prompt = args[args.length - 1]
-      const isOrch = prompt.startsWith('# Task Orchestrator')
-      if (isOrch) {
-        orchCalls += 1
-        if (orchCalls === 1) {
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [{ type: 'delegate', agent: 'builder', prompt: 'Please implement /health' }],
-            }),
-            stats: { session_costs: 0.005, task_id: 'bob-orch-sess-1' },
-          })
-        }
-        if (orchCalls === 2) {
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [{ type: 'reply_user', message: 'Draft PR opened for /health.' }],
-            }),
-            stats: { session_costs: 0.005, task_id: 'bob-orch-sess-1' },
-          })
-        }
-        if (orchCalls === 3) {
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [{ type: 'delegate', agent: 'builder', prompt: 'Double-check status codes' }],
-            }),
-            stats: { session_costs: 0.005, task_id: 'bob-orch-sess-1' },
-          })
-        }
-        return makeFakeChild({
-          type: 'result',
-          status: 'completed',
-          last_message: JSON.stringify({
-            actions: [{ type: 'reply_user', message: 'Status codes double-checked.' }],
-          }),
-          stats: { session_costs: 0.005, task_id: 'bob-orch-sess-1' },
-        })
-      }
       builderArgsLog.push(args)
       builderCalls += 1
       if (builderCalls === 1) {
@@ -488,7 +444,7 @@ describe('Owlery HTTP E2E flow', () => {
       assert.ok(branchName?.startsWith('owlery/'))
       assert.ok(originalWorktreePath && fs.existsSync(originalWorktreePath))
 
-      // 2. Post first message scoped to task_id (no @mention required; Orchestrator routes to builder)
+      // 2. Post first message scoped to task_id (no @mention required; routes directly to builder fallback)
       const msg1 = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
         body: 'Please implement /health',
         task_id: taskId,
@@ -500,16 +456,15 @@ describe('Owlery HTTP E2E flow', () => {
       assert.equal(builderArgsLog[0][builderArgsLog[0].indexOf('--workspace') + 1], originalWorktreePath)
       assert.ok(!builderArgsLog[0].includes('--resume'))
 
-      // Verify PR URL captured + task session persisted + orchestrator session persisted
+      // Verify PR URL captured + task session persisted
       const tasksAfterRun1 = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/tasks`)
       assert.equal(tasksAfterRun1.status, 200)
       assert.equal(tasksAfterRun1.json[0].pr_url, 'https://github.com/acme/owlery/pull/7')
-      assert.equal(tasksAfterRun1.json[0].orchestrator_session_id, 'bob-orch-sess-1')
       assert.equal(tasksAfterRun1.json[0].sessions.length, 1)
       assert.equal(tasksAfterRun1.json[0].sessions[0].bob_session_id, 'bob-task-sess-1')
       assert.equal(tasksAfterRun1.json[0].sessions[0].cumulative_cost_usd, 0.02)
 
-      // 3. Post follow-up message on same task -> Orchestrator delegates -> builder resumes task session
+      // 3. Post follow-up message on same task -> builder resumes same task session
       const msg2 = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
         body: 'Double-check status codes',
         task_id: taskId,
@@ -562,7 +517,6 @@ describe('Owlery HTTP E2E flow', () => {
 
       const tasksAfterComplete = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/tasks`)
       assert.equal(tasksAfterComplete.json[0].sessions.length, 0)
-      assert.equal(tasksAfterComplete.json[0].orchestrator_session_id, null)
 
       const memsRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/memories`)
       assert.equal(memsRes.status, 200)
@@ -592,7 +546,6 @@ describe('Owlery HTTP E2E flow', () => {
     execFileSync('git', ['-C', repoDir, 'commit', '--no-gpg-sign', '-m', 'init'], { stdio: 'ignore' })
 
     const workerArgs = []
-    let orchTurn = 0
     const app = createApp({
       dbPath,
       bobBin: 'owlery-nonexistent-bob-bin',
@@ -600,49 +553,6 @@ describe('Owlery HTTP E2E flow', () => {
       port: 0,
       host: '127.0.0.1',
       spawnFn: (_cmd, args) => {
-        const prompt = args[args.length - 1]
-        const isOrch = prompt.startsWith('# Task Orchestrator')
-        if (isOrch) {
-          orchTurn += 1
-          if (orchTurn === 1) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [{ type: 'delegate', agent: 'researcher', prompt: 'Investigate caching' }],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          if (orchTurn === 2) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [{ type: 'reply_user', message: 'Caching research done.' }],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          if (orchTurn === 3) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [{ type: 'delegate', agent: 'builder', prompt: 'Implement caching layer' }],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [{ type: 'reply_user', message: 'Caching layer implemented.' }],
-            }),
-            stats: { session_costs: 0.005 },
-          })
-        }
         workerArgs.push(args)
         return makeFakeChild({
           type: 'result',
@@ -701,7 +611,7 @@ describe('Owlery HTTP E2E flow', () => {
       const taskAId = taskRes.json.id
       assert.equal(taskRes.json.worktree_path, null)
 
-      // 3. Message on explicit task routes via Orchestrator -> researcher lazily creates & runs in task worktree and emits message.created + task.updated
+      // 3. Message on explicit task routes directly to builder -> lazily creates & runs in task worktree and emits message.created + task.updated
       const resMsg = await requestJson(baseUrl, 'POST', `/api/projects/${projectAId}/messages`, {
         body: 'investigate caching',
         task_id: taskAId,
@@ -714,8 +624,8 @@ describe('Owlery HTTP E2E flow', () => {
       assert.match(buffer, /"type":"task\.updated"/)
       await app.bus.waitForIdle()
 
-      const tasksAfterResearcher = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
-      const updatedTask = tasksAfterResearcher.json[0]
+      const tasksAfterFirst = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
+      const updatedTask = tasksAfterFirst.json[0]
       assert.ok(updatedTask.worktree_path && fs.existsSync(updatedTask.worktree_path))
       assert.ok(updatedTask.branch_name?.startsWith('owlery/'))
       assert.equal(
@@ -723,16 +633,16 @@ describe('Owlery HTTP E2E flow', () => {
         updatedTask.worktree_path,
       )
 
-      // 3b. Follow-up message delegates to builder and reuses the same task git worktree
-      const builderMsgRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectAId}/messages`, {
-        body: 'implement caching layer',
+      // 3b. Explicit @researcher mention on same task reuses the same task git worktree
+      const resMentionMsg = await requestJson(baseUrl, 'POST', `/api/projects/${projectAId}/messages`, {
+        body: '@researcher compare caching options',
         task_id: taskAId,
       })
-      assert.equal(builderMsgRes.status, 201)
+      assert.equal(resMentionMsg.status, 201)
       await app.bus.waitForIdle()
 
-      const tasksAfterBuilder = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
-      assert.equal(tasksAfterBuilder.json[0].worktree_path, updatedTask.worktree_path)
+      const tasksAfterSecond = await requestJson(baseUrl, 'GET', `/api/projects/${projectAId}/tasks`)
+      assert.equal(tasksAfterSecond.json[0].worktree_path, updatedTask.worktree_path)
       assert.equal(
         workerArgs[1][workerArgs[1].indexOf('--workspace') + 1],
         updatedTask.worktree_path,
@@ -786,12 +696,11 @@ describe('Owlery HTTP E2E flow', () => {
     }
   })
 
-  it('supports Needs You approval inbox routing via Task Orchestrator, 409 double-decide, and reject with feedback', async () => {
+  it('supports Needs You approval inbox direct resume, 409 double-decide, and reject with feedback', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-approval-e2e-'))
     const dbPath = path.join(dir, 'approvals.sqlite')
 
     const seenRuns = []
-    let orchTurn = 0
     const app = createApp({
       dbPath,
       bobBin: 'owlery-nonexistent-bob-bin',
@@ -799,63 +708,6 @@ describe('Owlery HTTP E2E flow', () => {
       host: '127.0.0.1',
       spawnFn: (_cmd, args, options) => {
         const prompt = args[args.length - 1]
-        const isOrch = prompt.startsWith('# Task Orchestrator')
-        if (isOrch) {
-          orchTurn += 1
-          seenRuns.push({ agent: 'orchestrator', taskId: options.env.OWLERY_TASK_ID || null, prompt })
-          if (orchTurn === 1) {
-            // Approved notice -> delegate to architect with brief + user note
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [
-                  {
-                    type: 'delegate',
-                    agent: 'architect',
-                    prompt: 'Approved brief: Redis read-through cache with 5m TTL. User note: Go ahead',
-                  },
-                ],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          if (orchTurn === 2) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [{ type: 'reply_user', message: 'Architect completed the spec.' }],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          if (orchTurn === 3) {
-            // Rejected notice with feedback -> delegate to researcher to revise
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [
-                  {
-                    type: 'delegate',
-                    agent: 'researcher',
-                    prompt: 'Revise eviction policy brief. User feedback: Also check caching tradeoffs',
-                  },
-                ],
-              }),
-              stats: { session_costs: 0.005 },
-            })
-          }
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [{ type: 'reply_user', message: 'Researcher updated the brief.' }],
-            }),
-            stats: { session_costs: 0.005 },
-          })
-        }
         seenRuns.push({
           agent: options.env.OWLERY_AGENT_NAME,
           taskId: options.env.OWLERY_TASK_ID || null,
@@ -964,7 +816,7 @@ describe('Owlery HTTP E2E flow', () => {
       })
       assert.equal(doubleRes.status, 409)
 
-      // 5. Reject second approval with feedback note -> wakes researcher
+      // 5. Reject second approval with feedback note -> resumes next_agent ?? agent_name directly
       const ap2Res = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/approvals`, {
         agent_name: 'researcher',
         task_id: taskId,
@@ -980,10 +832,9 @@ describe('Owlery HTTP E2E flow', () => {
       assert.equal(rejectRes.json.approval.status, 'rejected')
       await app.bus.waitForIdle()
 
-      const researcherRun = seenRuns.find((r) => r.agent === 'researcher')
-      assert.ok(researcherRun, 'expected researcher to wake on rejection with note')
-      assert.equal(researcherRun.taskId, taskId)
-      assert.match(researcherRun.prompt, /Also check caching tradeoffs/)
+      const feedbackRun = seenRuns.find((r) => r.prompt.includes('Also check caching tradeoffs'))
+      assert.ok(feedbackRun, 'expected agent to wake directly on rejection with note')
+      assert.equal(feedbackRun.taskId, taskId)
     } finally {
       await app.close()
       fs.rmSync(dir, { recursive: true, force: true })
@@ -1288,18 +1139,10 @@ describe('Owlery HTTP E2E flow', () => {
     }
   })
 
-  it('routes untagged Task Room message -> parallel delegation -> task_memories REST/SSE -> guardrail approval -> completion', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-orch-e2e-'))
-    const dbPath = path.join(dir, 'orch-e2e.sqlite')
-
-    let orchTurn = 0
-    const orchArgsLog = []
-    const workerStartOrder = []
-    let releaseWorkers = null
-    let workersArrived = 0
-    const bothWorkersStarted = new Promise((resolve) => {
-      releaseWorkers = resolve
-    })
+  it('routes untagged Task Room messages directly to engineer, @reviewer explicitly, enforces guardrail_budget, and removes deprecated routes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-thin-e2e-'))
+    const dbPath = path.join(dir, 'thin-e2e.sqlite')
+    const seen = []
 
     const app = createApp({
       dbPath,
@@ -1307,258 +1150,98 @@ describe('Owlery HTTP E2E flow', () => {
       port: 0,
       host: '127.0.0.1',
       spawnFn: (_cmd, args, options) => {
-        const prompt = args[args.length - 1]
-        const isOrch = prompt.startsWith('# Task Orchestrator')
-        if (isOrch) {
-          orchTurn += 1
-          orchArgsLog.push(args)
-          if (orchTurn === 1) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [
-                  {
-                    type: 'update_task_memory',
-                    key: 'goal',
-                    content: 'Investigate Safari OAuth failure and inspect PR #14',
-                  },
-                  {
-                    type: 'reply_user',
-                    message: 'On it — dispatching researcher and reviewer in parallel.',
-                  },
-                  {
-                    type: 'delegate',
-                    agent: 'researcher',
-                    prompt: 'Investigate Safari OAuth failure',
-                    max_turns: 15,
-                  },
-                  {
-                    type: 'delegate',
-                    agent: 'reviewer',
-                    prompt: 'Check if PR #14 touched auth middleware',
-                    max_turns: 10,
-                  },
-                ],
-              }),
-              stats: { session_costs: 0.02, task_id: 'orch-sess-e2e' },
-            })
-          }
-          // Wait if only one parallel worker has reported back before guardrail trips
-          if (!prompt.includes('worker:researcher:latest') || !prompt.includes('worker:reviewer:latest')) {
-            return makeFakeChild({
-              type: 'result',
-              status: 'completed',
-              last_message: JSON.stringify({
-                actions: [{ type: 'wait', reason: 'Waiting for remaining worker' }],
-              }),
-              stats: { session_costs: 0.01, task_id: 'orch-sess-e2e' },
-            })
-          }
-          // After budget guardrail approved with unlimited: true and both reports present
-          return makeFakeChild({
-            type: 'result',
-            status: 'completed',
-            last_message: JSON.stringify({
-              actions: [
-                {
-                  type: 'complete',
-                  summary: 'Both checks complete: Safari SameSite cookie bug confirmed and PR #14 modified auth middleware.',
-                },
-              ],
-            }),
-            stats: { session_costs: 0.02, task_id: 'orch-sess-e2e' },
-          })
-        }
-
         const agentName = options.env.OWLERY_AGENT_NAME
-        workerStartOrder.push(agentName)
-        workersArrived += 1
-        const child = new EventEmitter()
-        child.stdout = new PassThrough()
-        child.stderr = new PassThrough()
-        child.kill = () => true
-
-        if (workersArrived === 2) {
-          releaseWorkers()
-        }
-
-        bothWorkersStarted.then(() => {
-          const msg =
-            agentName === 'researcher'
-              ? 'Found issue.\n\n## Report\nSafari rejects SameSite=None without Secure.'
-              : 'Reviewed PR.\n\n## Report\nPR #14 touched server/auth.ts line 42.'
-          child.stdout.write(
-            `${JSON.stringify({
-              type: 'result',
-              status: 'completed',
-              last_message: msg,
-              stats: { session_costs: 0.30, task_id: `sess-${agentName}` },
-            })}\n`,
-          )
-          child.stdout.end()
-          child.emit('close', 0, null)
+        seen.push({ agentName, args })
+        return makeFakeChild({
+          type: 'result',
+          status: 'completed',
+          last_message: `Reply from ${agentName}`,
+          stats: { session_costs: 0.4, task_id: `sess-${agentName}` },
         })
-
-        return child
       },
     })
 
     await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
     const addr = app.server.address()
     const baseUrl = `http://127.0.0.1:${addr.port}`
-    const sseAbort = new AbortController()
-    const sseEvents = []
 
     try {
-      const sseRes = await fetch(`${baseUrl}/api/events`, { signal: sseAbort.signal })
-      const reader = sseRes.body.getReader()
-      const ssePump = (async () => {
-        const decoder = new TextDecoder()
-        let buf = ''
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) break
-          buf += decoder.decode(value, { stream: true })
-          const parts = buf.split('\n\n')
-          buf = parts.pop() || ''
-          for (const part of parts) {
-            const line = part.split('\n').find((l) => l.startsWith('data: '))
-            if (line) {
-              try {
-                sseEvents.push(JSON.parse(line.slice(6)))
-              } catch {
-                // Ignore malformed chunks.
-              }
-            }
-          }
-        }
-      })().catch(() => {})
-
       const projectRes = await requestJson(baseUrl, 'POST', '/api/projects', {
-        name: 'OrchE2E',
+        name: 'ThinE2E',
         path: dir,
       })
       const projectId = projectRes.json.id
       await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/agents`, {
-        name: 'researcher',
-        role_prompt: 'Research bugs.',
+        name: 'engineer',
+        role_prompt: 'Build and plan.',
+        allow_mcp: true,
       })
       await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/agents`, {
         name: 'reviewer',
         role_prompt: 'Review PRs.',
+        allow_mcp: false,
       })
 
-      // Create task with tight $0.50 ceiling so two $0.30 workers trigger guardrail_budget
       const taskRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/tasks`, {
-        title: 'Safari OAuth & PR #14',
+        title: 'Direct session task',
         max_cost_usd: 0.5,
         createWorktree: false,
       })
       assert.equal(taskRes.status, 201)
-      assert.equal(taskRes.json.max_cost_usd, 0.5)
       const taskId = taskRes.json.id
 
-      // 1. Untagged message routes directly to zero-tool Task Orchestrator
-      const msgRes = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
-        body: 'Investigate why OAuth login fails on Safari and check if PR #14 touched auth middleware',
+      // 1. Removed endpoints return 404
+      assert.equal((await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/memories`)).status, 404)
+      assert.equal((await requestJson(baseUrl, 'DELETE', `/api/tasks/${taskId}/orchestrator-session`)).status, 404)
+
+      // 2. Untagged message routes directly to engineer (native subagents enabled)
+      const msg1 = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
+        body: 'Investigate OAuth issue on Safari',
         task_id: taskId,
       })
-      assert.equal(msgRes.status, 201)
-      assert.deepEqual(msgRes.json.mentions, [])
+      assert.equal(msg1.status, 201)
       await app.bus.waitForIdle()
+      assert.equal(seen[0].agentName, 'engineer')
+      assert.equal(seen[0].args.includes('--disable-subagents'), false)
 
-      // Verify zero-tool Orchestrator flags & parallel worker execution
-      assert.ok(orchArgsLog.length >= 1)
-      assert.ok(orchArgsLog[0].includes('--disable-tool-groups'))
-      assert.ok(orchArgsLog[0].includes('--disable-mcp'))
-      assert.ok(orchArgsLog[0].includes('--disable-subagents'))
-      assert.equal(orchArgsLog[0][orchArgsLog[0].indexOf('--max-turns') + 1], '1')
-      assert.deepEqual([...workerStartOrder].sort(), ['researcher', 'reviewer'])
-
-      // 2. Verify task_memories captured via REST + SSE
-      const memsRes = await requestJson(baseUrl, 'GET', `/api/tasks/${taskId}/memories`)
-      assert.equal(memsRes.status, 200)
-      assert.ok(memsRes.json.some((m) => m.key === 'goal' && m.source_type === 'orchestrator'))
-      assert.ok(
-        memsRes.json.some(
-          (m) => m.key === 'worker:researcher:latest' && m.content.includes('SameSite=None'),
-        ),
-      )
-      assert.ok(
-        memsRes.json.some(
-          (m) => m.key === 'worker:reviewer:latest' && m.content.includes('server/auth.ts line 42'),
-        ),
-      )
-
-      // Test user upsert & delete REST + SSE
-      const upsertRes = await requestJson(baseUrl, 'POST', `/api/tasks/${taskId}/memories`, {
-        key: 'user.note',
-        content: 'Check Safari 17 specifically',
+      // 3. Explicit @reviewer routes directly to reviewer (subagents disabled)
+      const msg2 = await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
+        body: '@reviewer please inspect the diff',
+        task_id: taskId,
       })
-      assert.equal(upsertRes.status, 201)
-      assert.equal(upsertRes.json.source_type, 'user')
+      assert.equal(msg2.status, 201)
+      await app.bus.waitForIdle()
+      assert.equal(seen[1].agentName, 'reviewer')
+      assert.equal(seen[1].args.includes('--disable-subagents'), true)
 
-      const delMemRes = await requestJson(baseUrl, 'DELETE', `/api/tasks/${taskId}/memories/user.note`)
-      assert.equal(delMemRes.status, 200)
-      const delMissing = await requestJson(baseUrl, 'DELETE', `/api/tasks/${taskId}/memories/nonexistent`)
-      assert.equal(delMissing.status, 404)
+      // 4. Both replies land directly in channel=user
+      const userMsgs = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)
+      assert.ok(userMsgs.json.some((m) => m.author_name === 'engineer' && m.body.includes('Reply from engineer')))
+      assert.ok(userMsgs.json.some((m) => m.author_name === 'reviewer' && m.body.includes('Reply from reviewer')))
 
-      await new Promise((r) => setTimeout(r, 30))
-      assert.ok(sseEvents.some((e) => e.type === 'task_memory.updated' && e.payload?.key === 'goal'))
-      assert.ok(sseEvents.some((e) => e.type === 'task_memory.updated' && e.payload?.key === 'worker:researcher:latest'))
-      assert.ok(sseEvents.some((e) => e.type === 'task_memory.deleted' && e.payload?.key === 'user.note'))
-
-      // 3. Verify deduplicated guardrail_budget approval paused Orchestrator wake
-      const approvalsRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
-      assert.equal(approvalsRes.status, 200)
-      const budgetApprovals = approvalsRes.json.filter(
-        (a) => a.task_id === taskId && a.kind === 'guardrail_budget',
-      )
+      // 5. Third message exceeds $0.50 ceiling -> guardrail_budget approval created
+      await requestJson(baseUrl, 'POST', `/api/projects/${projectId}/messages`, {
+        body: 'One more check',
+        task_id: taskId,
+      })
+      await app.bus.waitForIdle()
+      const pending = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/approvals?status=pending`)
+      const budgetApprovals = pending.json.filter((a) => a.task_id === taskId && a.kind === 'guardrail_budget')
       assert.equal(budgetApprovals.length, 1)
-      const guardrailId = budgetApprovals[0].id
 
-      // Approving without unlimited or sufficient ceiling returns 400
-      const badApprove = await requestJson(baseUrl, 'POST', `/api/approvals/${guardrailId}/decide`, {
+      const badApprove = await requestJson(baseUrl, 'POST', `/api/approvals/${budgetApprovals[0].id}/decide`, {
         decision: 'approved',
         new_max_cost_usd: 0.4,
       })
       assert.equal(badApprove.status, 400)
 
-      // Approve with unlimited: true -> Orchestrator wakes and emits complete summary
-      const goodApprove = await requestJson(baseUrl, 'POST', `/api/approvals/${guardrailId}/decide`, {
+      const goodApprove = await requestJson(baseUrl, 'POST', `/api/approvals/${budgetApprovals[0].id}/decide`, {
         decision: 'approved',
         unlimited: true,
       })
       assert.equal(goodApprove.status, 200)
-      await app.bus.waitForIdle()
-
-      // 4. Verify User Chat vs Agent Chat separation, Runs metadata, and Orchestrator session reset
-      const userMsgs = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)
-      const agentMsgs = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=agents&taskId=${taskId}`)
-      assert.ok(userMsgs.json.some((m) => m.author_name === 'orchestrator' && m.body.includes('parallel')))
-      assert.ok(userMsgs.json.some((m) => m.author_name === 'orchestrator' && m.body.includes('Both checks complete')))
-      assert.ok(!userMsgs.json.some((m) => m.author_name === 'researcher' || m.author_name === 'reviewer'))
-      assert.ok(agentMsgs.json.some((m) => m.author_name === 'researcher'))
-      assert.ok(agentMsgs.json.some((m) => m.author_name === 'reviewer'))
-
-      const runsRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/runs?taskId=${taskId}`)
-      const orchRuns = runsRes.json.filter((r) => r.actor_type === 'orchestrator')
-      assert.ok(orchRuns.length >= 2)
-      assert.ok(orchRuns.every((r) => r.agent_id === null))
-      const researcherRun = runsRes.json.find((r) => r.actor_name === 'researcher')
-      assert.equal(researcherRun.max_turns_override, 15)
-
-      const resetRes = await requestJson(baseUrl, 'DELETE', `/api/tasks/${taskId}/orchestrator-session`)
-      assert.equal(resetRes.status, 200)
-      assert.equal(resetRes.json.ok, true)
-      assert.equal(resetRes.json.task.orchestrator_session_id, null)
-      assert.equal(resetRes.json.task.max_cost_usd, null)
-
-      sseAbort.abort()
-      await ssePump
+      assert.equal(app.db.getTask(taskId)?.max_cost_usd, null)
     } finally {
-      sseAbort.abort()
       await app.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
@@ -1858,7 +1541,7 @@ describe('Owlery HTTP E2E flow', () => {
         project_id: project.id,
         task_id: task2.id,
         agent_id: null,
-        agent_name: 'orchestrator',
+        agent_name: 'owlery',
         kind: 'guardrail_budget',
         title: 'Task budget ceiling reached',
         brief: 'Raise cap to resume workflow',
@@ -2472,6 +2155,14 @@ describe('Owlery HTTP E2E flow', () => {
         JSON.parse(searchMine.stdout).map((m) => m.key),
         ['notes-a'],
       )
+
+      // owlery remember works for private & --shared and rejects removed --task-memory flag
+      const remPriv = await runCli(['remember', 'cli-priv', 'private value'], cliEnv)
+      assert.equal(remPriv.status, 0, remPriv.stderr)
+      const remShared = await runCli(['remember', 'cli-shared', 'shared value', '--shared'], cliEnv)
+      assert.equal(remShared.status, 0, remShared.stderr)
+      const remTaskMem = await runCli(['remember', 'old-key', 'value', '--task-memory'], cliEnv)
+      assert.notEqual(remTaskMem.status, 0)
     } finally {
       await app.close()
       fs.rmSync(dir, { recursive: true, force: true })
@@ -2701,6 +2392,102 @@ describe('Owlery HTTP E2E flow', () => {
     } finally {
       sseAbort.abort()
       await ssePromise
+      await app.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('supports owlery workflow list and owlery workflow propose (--template and --steps/--prompt)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owlery-wf-cli-e2e-'))
+    const dbPath = path.join(dir, 'wf-cli.sqlite')
+    const app = createApp({ dbPath, port: 0, enablePrWatcher: false })
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${app.server.address().port}`
+    const cliPath = path.resolve(process.cwd(), 'server/owlery-cli.mjs')
+    const runCli = (args, env) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [cliPath, ...args], {
+          env: { ...process.env, ...env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (c) => {
+          stdout += c.toString()
+        })
+        child.stderr.on('data', (c) => {
+          stderr += c.toString()
+        })
+        child.on('close', (code) => resolve({ status: code, stdout, stderr }))
+      })
+
+    try {
+      const { json: project } = await requestJson(baseUrl, 'POST', '/api/projects', { name: 'CliWf', path: dir })
+      const { json: eng } = await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/agents`, {
+        name: 'engineer',
+        role_prompt: 'Build',
+      })
+      await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/workflows`, {
+        name: 'Feature End-to-End',
+        steps: [{ agent: 'engineer', gate: 'approval' }],
+      })
+      const { json: task1 } = await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+        title: 'Template proposal',
+        createWorktree: false,
+      })
+      const { json: task2 } = await requestJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+        title: 'Custom proposal',
+        createWorktree: false,
+      })
+
+      const cliEnv = {
+        OWLERY_API_URL: baseUrl,
+        OWLERY_PROJECT_ID: project.id,
+        OWLERY_AGENT_ID: eng.id,
+        OWLERY_AGENT_NAME: 'engineer',
+      }
+
+      const listRes = await runCli(['workflow', 'list'], cliEnv)
+      assert.equal(listRes.status, 0, listRes.stderr)
+      const listJson = JSON.parse(listRes.stdout)
+      assert.equal(listJson.length, 1)
+      assert.equal(listJson[0].name, 'Feature End-to-End')
+
+      const propTplRes = await runCli(
+        ['workflow', 'propose', '--template', 'Feature End-to-End', '--prompt', 'Ship feature X', '--task', task1.id],
+        cliEnv,
+      )
+      assert.equal(propTplRes.status, 0, propTplRes.stderr)
+      const propTpl = JSON.parse(propTplRes.stdout)
+      assert.equal(propTpl.workflow.status, 'idle')
+      assert.equal(propTpl.approval.kind, 'workflow_proposal')
+
+      const stepsJson = JSON.stringify([
+        { agent: 'fresh-audit', ephemeral: true, role_prompt: 'Audit only', instruction: 'Review code', gate: 'auto' },
+        { agent: 'engineer', instruction: 'Fix issues', gate: 'approval' },
+      ])
+      const propCustomRes = await runCli(
+        [
+          'workflow',
+          'propose',
+          '--name',
+          'Audit Flow',
+          '--steps',
+          stepsJson,
+          '--prompt',
+          'Audit auth',
+          '--save-template',
+          '--task',
+          task2.id,
+        ],
+        cliEnv,
+      )
+      assert.equal(propCustomRes.status, 0, propCustomRes.stderr)
+      const propCustom = JSON.parse(propCustomRes.stdout)
+      assert.equal(propCustom.workflow.status, 'idle')
+      assert.equal(propCustom.workflow.steps[0].ephemeral, true)
+      assert.equal(propCustom.approval.kind, 'workflow_proposal')
+    } finally {
       await app.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
