@@ -34,12 +34,12 @@ This starts both services on localhost (no `.env` file required):
 ## How Owlery Works
 
 ### Thin Control Plane over Native `bob` Sessions
-Owlery intentionally stays thin: instead of wrapping Bob in an extra zero-tool LLM orchestrator layer, each Task Room talks directly to a persistent native `bob` session per `(task_id, agent_id)`:
+Owlery is a thin control plane where each Task Room talks directly to a persistent native `bob` session per `(task_id, agent_id)`:
 - **Untagged messages** in an open Task Room route directly to the primary `engineer` session (falling back to `builder`, then the first non-paused project agent).
-- **Explicit `@mentions`** (e.g. `@reviewer`) route directly to those agents on the task (ignoring code blocks, inline backticks, and email addresses).
+- **Explicit `@mentions`** (e.g. `@reviewer`) route directly to those agents on the task (ignoring code blocks, inline backticks, and email addresses). The composer includes `@` autocomplete, clickable `@agent` pills, and a live **Routed to:** indicator that updates as you type.
 - **Native Bob subagents** are enabled for `engineer` (and `builder` for backward compatibility) so the agent handles planning and parallelizable subtasks natively inside Bob. Read-only roles like `reviewer` keep subagents disabled.
 - All replies and live `run.delta` / `run.activity` stream directly to the Task Room **Chat**.
-- Optional `interrupt: true` on `POST /api/projects/:id/messages` cancels an active run before sending a follow-up message.
+- **Interrupt & Send** (or `interrupt: true` on `POST /api/projects/:id/messages`) cancels an active run before sending a follow-up message.
 
 ### Project Board & GitHub Queue
 Each project opens to a 4-column Kanban **Project Board** so you can triage incoming work alongside active Task Rooms:
@@ -103,7 +103,7 @@ Agents can pause for your input by submitting a brief to **Needs You** (via `owl
 - **Standard approvals** — approving or sending back feedback resumes `approval.next_agent ?? approval.agent_name` directly on the task with your decision and note.
 - **Workflow step approvals** — support **Approve & Continue**, **Skip Step**, **Send Back to Revise** (requires a feedback note), and **Dismiss** (pauses the workflow without re-running the agent). Manual workflow transitions auto-resolve stale pending workflow approvals.
 - **Workflow proposals (`workflow_proposal`)** — proposed by agents via `owlery workflow propose` (`POST /api/tasks/:taskId/workflow/propose`); choose **Approve & Start Workflow** to launch the `idle` workflow or **Reject** to discard it (optionally waking the proposing agent with your note). Manual start/cancel/delete auto-resolves pending proposal cards.
-- **Batch approval** — **Approve All (N)** approves multiple pending approvals at once while automatically excluding `guardrail_budget` cards.
+- **Batch approval** — **Approve All (N)** approves multiple pending approvals at once while automatically excluding `guardrail_budget` and `workflow_proposal` cards.
 - **Budget guardrail (`guardrail_budget`)** — atomic `reservedCostByRunId` + `tasks.max_cost_usd` enforcement pauses runs at the ceiling; raise the ceiling above current spend or toggle **Unlimited** to resume. Rejecting keeps dispatch paused.
 
 ### User Profile & Relay Registration

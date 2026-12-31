@@ -513,7 +513,6 @@ describe('Prompt Injection & Runner Env', () => {
         totalSteps: 4,
         stepAgent: 'builder',
         gate: 'auto',
-        finalOrchestratorReview: false,
         loopCount: 0,
         maxLoops: 2,
         stepsSummary: '',
@@ -565,14 +564,6 @@ describe('Workflow Engine & REST API', () => {
               sessionId: null,
             }
           },
-          runOrchestrator: async () => ({
-            status: 'completed',
-            output: '{"actions":[]}',
-            error: null,
-            costUsd: 0,
-            sessionCostUsd: 0,
-            sessionId: null,
-          }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           getActiveRunIds: () => [],
@@ -634,14 +625,6 @@ describe('Workflow Engine & REST API', () => {
             calls.push(input.agent.name)
             return { status: 'completed', output: 'done A', error: null, costUsd: 0.55, sessionCostUsd: 0.55, sessionId: null }
           },
-          runOrchestrator: async () => ({
-            status: 'completed',
-            output: '{"actions":[]}',
-            error: null,
-            costUsd: 0,
-            sessionCostUsd: 0,
-            sessionId: null,
-          }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           getActiveRunIds: () => [],
@@ -680,7 +663,6 @@ describe('Workflow Engine & REST API', () => {
         apiUrl: 'http://127.0.0.1:8787',
         runner: {
           run: async () => ({ status: 'completed', output: 'nope', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
-          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           getActiveRunIds: () => [],
@@ -911,7 +893,6 @@ describe('Workflow Engine & REST API', () => {
         apiUrl: 'http://127.0.0.1:8787',
         runner: {
           run: async () => ({ status: 'completed', output: 'ok', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
-          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           getActiveRunIds: () => [],
@@ -1187,14 +1168,6 @@ describe('Workflow Engine & REST API', () => {
               sessionId: null,
             }
           },
-          runOrchestrator: async () => ({
-            status: 'completed',
-            output: '{"actions":[]}',
-            error: null,
-            costUsd: 0,
-            sessionCostUsd: 0,
-            sessionId: null,
-          }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           getActiveRunIds: () => [],
@@ -1319,7 +1292,6 @@ describe('Workflow Engine & REST API', () => {
             createdApprovalId = appr.id
             return { status: 'completed', output: 'Asked user', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
           },
-          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           cancelAllRunsAndWait: async () => {},
@@ -1376,7 +1348,6 @@ describe('Workflow Engine & REST API', () => {
             executed.push(input.agent.name)
             return { status: 'completed', output: 'done B', error: null, costUsd: 0.01, sessionCostUsd: 0.01, sessionId: null }
           },
-          runOrchestrator: async () => ({ status: 'completed', output: '{"actions":[]}', error: null, costUsd: 0, sessionCostUsd: 0, sessionId: null }),
           cancelRun: () => false,
           cancelRunAndWait: async () => false,
           cancelAllRunsAndWait: async () => {},
