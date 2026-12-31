@@ -6,16 +6,12 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
-  ArrowDown,
-  ArrowRight,
-  ArrowUp,
   Bell,
   BellOff,
   Bot,
@@ -31,9 +27,7 @@ import {
   FileText,
   Folder,
   FolderGit2,
-  FolderOpen,
   FolderPlus,
-  FolderSearch,
   GitBranch,
   GitCompare,
   GitPullRequest,
@@ -62,14 +56,9 @@ import {
 } from 'lucide-react';
 import {
   attachTaskWorkflow,
-  browseFolders,
   cancelRun,
   clearNotifications,
   completeTask,
-  createAgent,
-  createProject,
-  createTask,
-  createWorkflow,
   decideApproval,
   deleteProject,
   deleteTask,
@@ -94,7 +83,6 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   markTaskPrCommentsSeen,
-  pickFolder,
   postMessage,
   refreshGitHubQueue,
   refreshTaskPrStatus,
@@ -106,7 +94,6 @@ import {
   type Agent,
   type AppNotification,
   type Approval,
-  type BrowseFolderEntry,
   type GitHubQueueSnapshot,
   type Health,
   type Memory,
@@ -122,25 +109,44 @@ import {
   type TaskArtifactSummary,
   type TaskGitStatus,
   type TaskWorkflow,
-  type TaskWorkflowStatus,
   type Workflow,
-  type WorkflowStepGate,
 } from './api';
-import { AGENT_TEMPLATES } from './agentTemplates';
 import { Board } from './Board';
+import { AddProjectModal } from './components/AddProjectModal';
+import { NewTaskModal } from './components/NewTaskModal';
+import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { ConfirmDialog } from './ConfirmDialog';
+import { useTheme } from './hooks/useTheme';
 import { BobcoinIcon, ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
 import { InboxView } from './Inbox';
 import { NotificationCenter, type NotificationTargetTab } from './NotificationCenter';
 import { PrStatusBar } from './PrStatusBar';
 import { ProjectBoard } from './ProjectBoard';
 import { Runs, type RunsScope } from './Runs';
-import { SelectDropdown } from './SelectDropdown';
 import { TaskArtifactsTab } from './TaskArtifactsTab';
 import { TaskWorkflowsTab } from './TaskWorkflowsTab';
-import { useModalFocusTrap } from './useModalFocusTrap';
+import {
+  ACTIVE_PROJECT_STORAGE_KEY,
+  ACTIVE_WORKFLOW_STATUSES,
+  ACTIVITY_LOG_LIMIT,
+  NOTIFICATIONS_STORAGE_KEY,
+  TASK_TAB_ORDER,
+  cleanTaskDescription,
+  extractDeletedId,
+  formatSourceIssueLabel,
+  gitStatusClass,
+  isSafeHttpUrl,
+  mergeTaskUpdate,
+  readInitialNotificationsEnabled,
+  sortMessagesByCreatedAt,
+  sortRunsByStartedAtDesc,
+  upsertById,
+  workflowDotColor,
+  workflowStatusLabel,
+  type MainMode,
+  type TaskTabKey,
+} from './utils/appHelpers';
 import { WorkflowStepper } from './WorkflowStepper';
-import { WORKFLOW_TEMPLATES, findMissingWorkflowAgents } from './workflowTemplates';
 import './task-header.css';
 
 const Agents = lazy(() => import('./Agents').then((m) => ({ default: m.Agents })));
@@ -156,28 +162,6 @@ const UserProfileModal = lazy(() =>
 );
 const Workflows = lazy(() => import('./Workflows').then((m) => ({ default: m.Workflows })));
 
-type ThemeMode = 'system' | 'dark' | 'light';
-const THEME_STORAGE_KEY = 'owlery.theme';
-const TASK_TAB_ORDER: readonly TaskTabKey[] = [
-  'chat',
-  'workflows',
-  'artifacts',
-  'inbox',
-  'runs',
-];
-
-function readInitialTheme(): ThemeMode {
-  try {
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === 'dark' || raw === 'light' || raw === 'system') {
-      return raw;
-    }
-  } catch {
-    // Ignore storage errors.
-  }
-  return 'system';
-}
-
 function ViewLoadingFallback() {
   return (
     <div className="view-loading" role="status" aria-live="polite">
@@ -185,83 +169,6 @@ function ViewLoadingFallback() {
       <span>Loading view…</span>
     </div>
   );
-}
-
-type MainMode = 'board' | 'task' | 'agents' | 'memory' | 'workflows' | 'settings';
-type TaskTabKey =
-  | 'chat'
-  | 'workflows'
-  | 'artifacts'
-  | 'inbox'
-  | 'runs';
-type NewTaskWorkflowMode = 'none' | 'saved' | 'custom';
-
-interface DraftWorkflowStep {
-  id: string;
-  agent: string;
-  instruction: string;
-  gate: WorkflowStepGate;
-}
-
-const ACTIVE_PROJECT_STORAGE_KEY = 'owlery.activeProjectId';
-const NOTIFICATIONS_STORAGE_KEY = 'owlery.notificationsEnabled';
-const ACTIVITY_LOG_LIMIT = 30;
-
-let draftStepCounter = 0;
-function makeDraftStep(
-  agent = '',
-  gate: WorkflowStepGate = 'auto',
-  instruction = ''
-): DraftWorkflowStep {
-  draftStepCounter += 1;
-  return { id: `draft-step-${draftStepCounter}`, agent, gate, instruction };
-}
-
-function mergeTaskUpdate(existing: Task | undefined, incoming: Task): Task {
-  if (!existing) return incoming;
-  let merged = incoming;
-  if (existing.sessions !== undefined && merged.sessions === undefined) {
-    merged = { ...merged, sessions: existing.sessions };
-  }
-  if (existing.workflow !== undefined && merged.workflow === undefined) {
-    merged = { ...merged, workflow: existing.workflow };
-  }
-  return merged;
-}
-
-function workflowDotColor(status: TaskWorkflowStatus): string | null {
-  switch (status) {
-    case 'running':
-      return 'var(--info)';
-    case 'waiting_approval':
-      return 'var(--accent)';
-    case 'paused':
-      return 'var(--warning)';
-    case 'failed':
-      return 'var(--danger)';
-    case 'queued':
-      return 'var(--info)';
-    case 'idle':
-      return 'var(--text-muted)';
-    case 'completed':
-    case 'cancelled':
-    default:
-      return null;
-  }
-}
-
-function workflowStatusLabel(status: TaskWorkflowStatus): string {
-  return status.replace(/_/g, ' ');
-}
-
-function cleanTaskDescription(raw: string): string {
-  return raw
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .split('\n')
-    .map((line) => line.replace(/^\s*#{1,6}\s+/, ''))
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -289,93 +196,6 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function upsertById<T extends { id: string }>(list: T[], item: T, prepend = false): T[] {
-  const idx = list.findIndex((entry) => entry.id === item.id);
-  if (idx >= 0) {
-    const next = list.slice();
-    next[idx] = item;
-    return next;
-  }
-  return prepend ? [item, ...list] : [...list, item];
-}
-
-function sortMessagesByCreatedAt(list: Message[]): Message[] {
-  return [...list].sort((a, b) => {
-    const ta = new Date(a.created_at).getTime();
-    const tb = new Date(b.created_at).getTime();
-    if (Number.isNaN(ta) || Number.isNaN(tb)) return a.created_at.localeCompare(b.created_at);
-    return ta - tb;
-  });
-}
-
-function sortRunsByStartedAtDesc(list: Run[]): Run[] {
-  return [...list].sort((a, b) => {
-    const ta = new Date(a.started_at).getTime();
-    const tb = new Date(b.started_at).getTime();
-    if (Number.isNaN(ta) || Number.isNaN(tb)) return b.started_at.localeCompare(a.started_at);
-    return tb - ta;
-  });
-}
-
-function extractDeletedId(payload: unknown, altKey?: string): string | null {
-  if (!payload || typeof payload !== 'object') return null;
-  const p = payload as Record<string, unknown>;
-  if (typeof p.id === 'string' && p.id) return p.id;
-  if (altKey && typeof p[altKey] === 'string' && p[altKey]) return p[altKey] as string;
-  return null;
-}
-
-function gitStatusClass(status: string): string {
-  const s = status.trim();
-  if (s === '??' || s.includes('A')) return 'added';
-  if (s.includes('D')) return 'deleted';
-  if (s.includes('M') || s.includes('R') || s.includes('C')) return 'modified';
-  return 'other';
-}
-
-function readInitialNotificationsEnabled(): boolean {
-  try {
-    return (
-      localStorage.getItem(NOTIFICATIONS_STORAGE_KEY) === 'true' &&
-      typeof Notification !== 'undefined' &&
-      Notification.permission === 'granted'
-    );
-  } catch {
-    return false;
-  }
-}
-
-function folderBasename(folderPath: string): string {
-  const cleaned = folderPath.replace(/\/+$/, '');
-  if (!cleaned) return '';
-  const idx = cleaned.lastIndexOf('/');
-  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
-}
-
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function formatSourceIssueLabel(url: string): string {
-  const issueMatch = url.match(/\/issues\/(\d+)(?:[/?#]|$)/i);
-  if (issueMatch) return `Issue #${issueMatch[1]}`;
-  const prMatch = url.match(/\/pull\/(\d+)(?:[/?#]|$)/i);
-  if (prMatch) return `PR #${prMatch[1]}`;
-  return 'Source';
-}
-
-const ACTIVE_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
-  'idle',
-  'running',
-  'paused',
-  'waiting_approval',
-]);
-
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
@@ -393,29 +213,11 @@ export function App() {
   const [runsScope, setRunsScope] = useState<RunsScope>('task');
   const [focusComposerToken, setFocusComposerToken] = useState(0);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialTheme);
+  const { theme: themeMode, cycleTheme: cycleThemeMode } = useTheme();
   const [pendingDeleteProject, setPendingDeleteProject] = useState<Project | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
   const [pendingDeleteTask, setPendingDeleteTask] = useState<Task | null>(null);
   const tabButtonRefs = useRef<Partial<Record<TaskTabKey, HTMLButtonElement | null>>>({});
-
-  useEffect(() => {
-    const root = document.documentElement;
-    if (themeMode === 'system') {
-      root.removeAttribute('data-theme');
-    } else {
-      root.setAttribute('data-theme', themeMode);
-    }
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-    } catch {
-      // Ignore storage errors.
-    }
-  }, [themeMode]);
-
-  const cycleThemeMode = () => {
-    setThemeMode((prev) => (prev === 'system' ? 'dark' : prev === 'dark' ? 'light' : 'system'));
-  };
 
   const [agents, setAgents] = useState<Agent[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -443,41 +245,10 @@ export function App() {
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Add Project modal state
+  // Modal open state
   const [showAddProject, setShowAddProject] = useState(false);
-  const [projName, setProjName] = useState('');
-  const [projPath, setProjPath] = useState('');
-  const [projDesc, setProjDesc] = useState('');
-  const [includeStarterTeam, setIncludeStarterTeam] = useState(true);
-  const [creatingProject, setCreatingProject] = useState(false);
-
-  const [pickingFolder, setPickingFolder] = useState(false);
-  const [showFolderFinder, setShowFolderFinder] = useState(false);
-  const [finderPath, setFinderPath] = useState('');
-  const [finderParent, setFinderParent] = useState<string | null>(null);
-  const [finderQuery, setFinderQuery] = useState('');
-  const [finderDirs, setFinderDirs] = useState<BrowseFolderEntry[]>([]);
-  const [finderLoading, setFinderLoading] = useState(false);
-  const [finderError, setFinderError] = useState<string | null>(null);
-
-  // New Task modal state
   const [showGitHubImport, setShowGitHubImport] = useState(false);
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
-  const [taskTitle, setTaskTitle] = useState('');
-  const [taskDesc, setTaskDesc] = useState('');
-  const [showTaskScope, setShowTaskScope] = useState(false);
-  const [taskScope, setTaskScope] = useState('');
-  const [taskInitialPrompt, setTaskInitialPrompt] = useState('');
-  const [taskCreateWorktree, setTaskCreateWorktree] = useState(false);
-  const [taskWorkflowMode, setTaskWorkflowMode] = useState<NewTaskWorkflowMode>('none');
-  const [taskAutoStartWorkflow, setTaskAutoStartWorkflow] = useState(false);
-  const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
-  const [customWfSteps, setCustomWfSteps] = useState<DraftWorkflowStep[]>([]);
-  const [customWfMaxLoops, setCustomWfMaxLoops] = useState('2');
-  const [customWfMaxCost, setCustomWfMaxCost] = useState('');
-  const [customWfSaveAsTemplate, setCustomWfSaveAsTemplate] = useState(false);
-  const [customWfName, setCustomWfName] = useState('');
-  const [creatingTask, setCreatingTask] = useState(false);
 
   // Task header rename / reopen / worktree / git changes state
   const [editingTaskTitle, setEditingTaskTitle] = useState(false);
@@ -508,8 +279,6 @@ export function App() {
 
   // Quick Switcher modal state
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
-  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState('');
-  const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
 
   // Inline Task Offboard panel state
   const [showOffboardPanel, setShowOffboardPanel] = useState(false);
@@ -519,16 +288,13 @@ export function App() {
   const [deletingTask, setDeletingTask] = useState(false);
   const [resettingSessionKey, setResettingSessionKey] = useState<string | null>(null);
 
-  const browseReqIdRef = useRef(0);
   const gitStatusReqIdRef = useRef(0);
   const copiedWorktreeTimerRef = useRef<number | null>(null);
   const gitChangesRef = useRef<HTMLDivElement | null>(null);
   const sessionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const scopePopoverRef = useRef<HTMLDivElement | null>(null);
   const budgetPopoverRef = useRef<HTMLDivElement | null>(null);
-  const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
   const taskTitleInputRef = useRef<HTMLInputElement | null>(null);
-  const finderQueryDirtyRef = useRef(false);
   const prevSseConnectedRef = useRef(false);
   const hasSseConnectedOnceRef = useRef(false);
   const hasSeenSseConnectedFrameRef = useRef(false);
@@ -1986,97 +1752,6 @@ export function App() {
     refreshApprovals,
   ]);
 
-  // Folder Finder helpers (for Add Project modal)
-  const resetFolderFinder = useCallback(() => {
-    browseReqIdRef.current += 1;
-    finderQueryDirtyRef.current = false;
-    setShowFolderFinder(false);
-    setPickingFolder(false);
-    setFinderPath('');
-    setFinderParent(null);
-    setFinderQuery('');
-    setFinderDirs([]);
-    setFinderLoading(false);
-    setFinderError(null);
-  }, []);
-
-  const closeAddProjectModal = useCallback(() => {
-    setShowAddProject(false);
-    resetFolderFinder();
-  }, [resetFolderFinder]);
-
-  const applyPickedFolder = useCallback((selectedPath: string) => {
-    setProjPath(selectedPath);
-    setProjName((prev) => (prev.trim() ? prev : folderBasename(selectedPath)));
-  }, []);
-
-  const loadFolderBrowse = useCallback(async (targetPath?: string, query?: string) => {
-    const reqId = ++browseReqIdRef.current;
-    setFinderLoading(true);
-    setFinderError(null);
-    try {
-      const result = await browseFolders(targetPath, query);
-      if (browseReqIdRef.current !== reqId) return;
-      setFinderPath(result.path);
-      setFinderParent(result.parent);
-      setFinderDirs(result.dirs);
-    } catch (err) {
-      if (browseReqIdRef.current !== reqId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      setFinderError(msg);
-    } finally {
-      if (browseReqIdRef.current === reqId) {
-        setFinderLoading(false);
-      }
-    }
-  }, []);
-
-  const handleToggleFolderFinder = () => {
-    if (showFolderFinder) {
-      setShowFolderFinder(false);
-      return;
-    }
-    finderQueryDirtyRef.current = false;
-    setShowFolderFinder(true);
-    setFinderQuery('');
-    void loadFolderBrowse(projPath.trim() || undefined, '');
-  };
-
-  const handlePickNativeFolder = async () => {
-    if (pickingFolder) return;
-    setPickingFolder(true);
-    setFinderError(null);
-    try {
-      const result = await pickFolder();
-      if (!result.cancelled && result.path) {
-        applyPickedFolder(result.path);
-        setShowFolderFinder(false);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (showFolderFinder) {
-        setFinderError(msg);
-      } else {
-        reportError(err);
-      }
-    } finally {
-      setPickingFolder(false);
-    }
-  };
-
-  const handleFinderQueryChange = (value: string) => {
-    finderQueryDirtyRef.current = true;
-    setFinderQuery(value);
-  };
-
-  useEffect(() => {
-    if (!showFolderFinder || !finderPath || !finderQueryDirtyRef.current) return;
-    const id = window.setTimeout(() => {
-      void loadFolderBrowse(finderPath, finderQuery);
-    }, 150);
-    return () => window.clearTimeout(id);
-  }, [showFolderFinder, finderPath, finderQuery, loadFolderBrowse]);
-
   const handleToggleNotifications = useCallback(async () => {
     if (typeof Notification === 'undefined') {
       reportError('Browser notifications are not supported in this environment.');
@@ -2121,70 +1796,6 @@ export function App() {
   }, [notificationsEnabled, reportError]);
 
   // Project actions
-  const handleCreateProject = async (e: FormEvent) => {
-    e.preventDefault();
-    const name = projName.trim();
-    const path = projPath.trim();
-    if (!name || !path) return;
-
-    const shouldCreateStarters = includeStarterTeam;
-    setCreatingProject(true);
-    try {
-      const created = await createProject({
-        name,
-        path,
-        description: projDesc.trim() || undefined,
-      });
-      setProjects((prev) => [...prev, created]);
-      setActiveProjectId(created.id);
-      setMainMode('task');
-      setTaskTab('chat');
-      setProjName('');
-      setProjPath('');
-      setProjDesc('');
-      setIncludeStarterTeam(true);
-      closeAddProjectModal();
-
-      if (shouldCreateStarters) {
-        try {
-          for (const tpl of AGENT_TEMPLATES) {
-            await createAgent(created.id, {
-              name: tpl.name,
-              role_prompt: tpl.role_prompt,
-              subscriptions: [...tpl.subscriptions],
-              max_turns: tpl.max_turns,
-              max_cost_usd: tpl.max_cost_usd,
-              allow_mcp: tpl.allow_mcp,
-            });
-          }
-          void refreshAgents(created.id);
-        } catch (starterErr) {
-          void refreshAgents(created.id);
-          reportError(starterErr);
-        }
-        try {
-          for (const wfTpl of WORKFLOW_TEMPLATES) {
-            await createWorkflow(created.id, {
-              name: wfTpl.name,
-              description: wfTpl.description,
-              max_loops: wfTpl.max_loops,
-              max_cost_usd: wfTpl.max_cost_usd,
-              steps: wfTpl.steps.map((s) => ({ ...s })),
-            });
-          }
-          void refreshWorkflows(created.id);
-        } catch (wfStarterErr) {
-          void refreshWorkflows(created.id);
-          reportError(wfStarterErr);
-        }
-      }
-    } catch (err) {
-      reportError(err);
-    } finally {
-      setCreatingProject(false);
-    }
-  };
-
   const handleConfirmDeleteProject = async () => {
     if (!pendingDeleteProject) return;
     const project = pendingDeleteProject;
@@ -2201,76 +1812,9 @@ export function App() {
   };
 
   // Task actions
-  const resetNewTaskWorkflowFields = useCallback(() => {
-    setShowTaskScope(false);
-    setTaskScope('');
-    setTaskWorkflowMode('none');
-    setTaskAutoStartWorkflow(false);
-    setSelectedWorkflowId('');
-    setCustomWfSteps([]);
-    setCustomWfMaxLoops('2');
-    setCustomWfMaxCost('');
-    setCustomWfSaveAsTemplate(false);
-    setCustomWfName('');
-  }, []);
-
-  const openNewTaskModal = () => {
-    setTaskTitle('');
-    setTaskDesc('');
-    setTaskInitialPrompt('');
-    setTaskCreateWorktree(false);
-    resetNewTaskWorkflowFields();
+  const openNewTaskModal = useCallback(() => {
     setShowNewTaskModal(true);
-  };
-
-  const closeNewTaskModal = useCallback(() => {
-    setShowNewTaskModal(false);
-    setTaskTitle('');
-    setTaskDesc('');
-    setTaskInitialPrompt('');
-    setTaskCreateWorktree(false);
-    resetNewTaskWorkflowFields();
-  }, [resetNewTaskWorkflowFields]);
-
-  const handleTaskWorkflowModeChange = (mode: NewTaskWorkflowMode) => {
-    setTaskWorkflowMode(mode);
-    if (mode === 'saved' && !selectedWorkflowId && workflows.length > 0) {
-      setSelectedWorkflowId(workflows[0].id);
-    }
-    if (mode === 'custom' && customWfSteps.length === 0) {
-      const defaultAgent = agents[0]?.name ?? '';
-      setCustomWfSteps([makeDraftStep(defaultAgent, 'auto', '')]);
-    }
-  };
-
-  const handleAddCustomStep = () => {
-    const defaultAgent = agents[0]?.name ?? '';
-    setCustomWfSteps((prev) => [...prev, makeDraftStep(defaultAgent, 'auto', '')]);
-  };
-
-  const handleRemoveCustomStep = (stepId: string) => {
-    setCustomWfSteps((prev) => prev.filter((s) => s.id !== stepId));
-  };
-
-  const handleMoveCustomStep = (idx: number, dir: -1 | 1) => {
-    setCustomWfSteps((prev) => {
-      const target = idx + dir;
-      if (target < 0 || target >= prev.length) return prev;
-      const next = prev.slice();
-      const [item] = next.splice(idx, 1);
-      next.splice(target, 0, item);
-      return next;
-    });
-  };
-
-  const handleUpdateCustomStep = (
-    stepId: string,
-    patch: Partial<Pick<DraftWorkflowStep, 'agent' | 'gate' | 'instruction'>>
-  ) => {
-    setCustomWfSteps((prev) =>
-      prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
-    );
-  };
+  }, []);
 
   const handleTaskUpdated = useCallback((updated: Task) => {
     setTasks((prev) => {
@@ -2291,142 +1835,6 @@ export function App() {
     },
     [refreshTaskWorkflowHistory]
   );
-
-  const addProjectModalRef = useModalFocusTrap<HTMLFormElement>({
-    active: showAddProject,
-    onClose: () => {
-      if (!creatingProject) closeAddProjectModal();
-    },
-    closeOnEscape: !creatingProject,
-  });
-
-  const newTaskModalRef = useModalFocusTrap<HTMLFormElement>({
-    active: showNewTaskModal,
-    onClose: () => {
-      if (!creatingTask) closeNewTaskModal();
-    },
-    closeOnEscape: !creatingTask,
-  });
-
-  const handleCreateTask = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!activeProject) return;
-    const title = taskTitle.trim();
-    if (!title || creatingTask) return;
-
-    const wfMode = taskWorkflowMode;
-    const chosenWorkflowId = selectedWorkflowId;
-    const trimmedPrompt = taskInitialPrompt.trim();
-    const trimmedScope = taskScope.trim();
-    const validCustomSteps = customWfSteps
-      .map((s) => ({
-        agent: s.agent.trim(),
-        gate: s.gate,
-        instruction: s.instruction.trim() || undefined,
-      }))
-      .filter((s) => s.agent.length > 0);
-    const parsedMaxLoops = Number.parseInt(customWfMaxLoops, 10);
-    const maxLoops = Number.isFinite(parsedMaxLoops) && parsedMaxLoops >= 0 ? parsedMaxLoops : 2;
-    const trimmedMaxCost = customWfMaxCost.trim();
-    const parsedMaxCost = trimmedMaxCost ? Number.parseFloat(trimmedMaxCost) : NaN;
-    const maxCostUsd =
-      trimmedMaxCost && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0
-        ? parsedMaxCost
-        : null;
-    const saveAsTemplate = customWfSaveAsTemplate;
-    const wfName = customWfName.trim() || `${title} workflow`;
-
-    if (wfMode === 'saved' && !chosenWorkflowId) {
-      reportError('Please select a saved workflow or switch to None / Custom.');
-      return;
-    }
-    if (wfMode === 'custom') {
-      if (validCustomSteps.length === 0) {
-        reportError('Add at least one workflow step with an agent.');
-        return;
-      }
-      if (saveAsTemplate && !customWfName.trim()) {
-        reportError('Enter a name to save this workflow as a shared project workflow.');
-        return;
-      }
-    }
-
-    const projectId = activeProject.id;
-
-    setCreatingTask(true);
-    try {
-      const created = await createTask(projectId, {
-        title,
-        description: taskDesc.trim() || undefined,
-        scope: trimmedScope,
-        createWorktree: taskCreateWorktree,
-      });
-      setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
-      setActiveTaskId(created.id);
-      setMainMode('task');
-      setTaskTab('chat');
-      closeNewTaskModal();
-
-      if (wfMode === 'saved') {
-        try {
-          const wf = await attachTaskWorkflow(created.id, {
-            workflow_id: chosenWorkflowId,
-            auto_start: taskAutoStartWorkflow,
-            initial_prompt: taskAutoStartWorkflow && trimmedPrompt ? trimmedPrompt : undefined,
-          });
-          if (activeProjectIdRef.current === projectId) {
-            setTasks((prev) =>
-              prev.map((t) => (t.id === created.id ? { ...t, workflow: wf } : t))
-            );
-          }
-        } catch (wfErr) {
-          reportError(wfErr);
-        }
-      } else if (wfMode === 'custom') {
-        try {
-          const wf = await attachTaskWorkflow(created.id, {
-            name: wfName,
-            max_loops: maxLoops,
-            max_cost_usd: maxCostUsd,
-            steps: validCustomSteps,
-            save_as_template: saveAsTemplate,
-            auto_start: taskAutoStartWorkflow,
-            initial_prompt: taskAutoStartWorkflow && trimmedPrompt ? trimmedPrompt : undefined,
-          });
-          if (activeProjectIdRef.current === projectId) {
-            setTasks((prev) =>
-              prev.map((t) => (t.id === created.id ? { ...t, workflow: wf } : t))
-            );
-            if (saveAsTemplate) {
-              void refreshWorkflows(projectId);
-            }
-          }
-        } catch (wfErr) {
-          reportError(wfErr);
-        }
-      } else if (trimmedPrompt) {
-        try {
-          const posted = await postMessage(projectId, {
-            task_id: created.id,
-            body: trimmedPrompt,
-          });
-          if (activeProjectIdRef.current === projectId) {
-            setMessages((prev) =>
-              prev.some((m) => m.id === posted.id)
-                ? prev
-                : sortMessagesByCreatedAt([...prev, posted])
-            );
-          }
-        } catch (promptErr) {
-          reportError(promptErr);
-        }
-      }
-    } catch (err) {
-      reportError(err);
-    } finally {
-      setCreatingTask(false);
-    }
-  };
 
   const handleStartRenameTask = () => {
     if (!activeTask) return;
@@ -2619,59 +2027,6 @@ export function App() {
     }
   };
 
-  // Quick Switcher items (all projects + current project's task rooms)
-  const quickSwitcherItems = useMemo(() => {
-    const q = quickSwitcherQuery.trim().toLowerCase();
-    const items: Array<
-      | { kind: 'project'; id: string; label: string; subtitle: string; active: boolean }
-      | {
-          kind: 'task';
-          id: string;
-          label: string;
-          subtitle: string;
-          status: Task['status'];
-          active: boolean;
-        }
-    > = [];
-
-    for (const p of projects) {
-      if (!q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) {
-        items.push({
-          kind: 'project',
-          id: p.id,
-          label: p.name,
-          subtitle: p.path,
-          active: p.id === activeProjectId,
-        });
-      }
-    }
-
-    if (activeProject) {
-      for (const t of tasks) {
-        if (
-          !q ||
-          t.title.toLowerCase().includes(q) ||
-          (t.branch_name && t.branch_name.toLowerCase().includes(q))
-        ) {
-          items.push({
-            kind: 'task',
-            id: t.id,
-            label: t.title,
-            subtitle: `${activeProject.name} · ${t.branch_name ?? t.status}`,
-            status: t.status,
-            active: mainMode === 'task' && t.id === activeTaskId,
-          });
-        }
-      }
-    }
-
-    return items;
-  }, [quickSwitcherQuery, projects, activeProject, activeProjectId, tasks, mainMode, activeTaskId]);
-
-  useEffect(() => {
-    setQuickSwitcherIndex(0);
-  }, [quickSwitcherQuery, showQuickSwitcher]);
-
   const unreadNotificationCount = useMemo(
     () => notifications.filter((n) => !n.read_at && !n.dismissed_at).length,
     [notifications]
@@ -2799,46 +2154,15 @@ export function App() {
   );
 
   const openQuickSwitcher = useCallback(() => {
-    setQuickSwitcherQuery('');
-    setQuickSwitcherIndex(0);
     setShowQuickSwitcher(true);
-    window.setTimeout(() => quickSwitcherInputRef.current?.focus(), 0);
   }, []);
-
-  const closeQuickSwitcher = useCallback(() => {
-    setShowQuickSwitcher(false);
-    setQuickSwitcherQuery('');
-    setQuickSwitcherIndex(0);
-  }, []);
-
-  const quickSwitcherModalRef = useModalFocusTrap<HTMLDivElement>({
-    active: showQuickSwitcher,
-    onClose: closeQuickSwitcher,
-  });
-
-  const selectQuickSwitcherItem = useCallback(
-    (item: (typeof quickSwitcherItems)[number]) => {
-      if (item.kind === 'project') {
-        setActiveProjectId(item.id);
-      } else {
-        setActiveTaskId(item.id);
-        setMainMode('task');
-      }
-      closeQuickSwitcher();
-    },
-    [closeQuickSwitcher]
-  );
 
   // Global keyboard shortcuts: Cmd/Ctrl+K opens Quick Switcher, Escape closes modals/popovers.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (showQuickSwitcher) {
-          closeQuickSwitcher();
-        } else {
-          openQuickSwitcher();
-        }
+        setShowQuickSwitcher((v) => !v);
         return;
       }
 
@@ -2846,15 +2170,8 @@ export function App() {
         if (showNotificationCenter) {
           e.preventDefault();
           setShowNotificationCenter(false);
-        } else if (showQuickSwitcher) {
-          e.preventDefault();
-          closeQuickSwitcher();
-        } else if (showNewTaskModal && !creatingTask) {
-          e.preventDefault();
-          closeNewTaskModal();
-        } else if (showAddProject && !creatingProject) {
-          e.preventDefault();
-          closeAddProjectModal();
+        } else if (showQuickSwitcher || showNewTaskModal || showAddProject) {
+          return;
         } else if (showBudgetPopover && !savingBudget) {
           e.preventDefault();
           setShowBudgetPopover(false);
@@ -2883,9 +2200,7 @@ export function App() {
     showNotificationCenter,
     showQuickSwitcher,
     showNewTaskModal,
-    creatingTask,
     showAddProject,
-    creatingProject,
     showBudgetPopover,
     savingBudget,
     showScopePopover,
@@ -2894,10 +2209,6 @@ export function App() {
     showGitChanges,
     showHeaderDetails,
     mobileSidebarOpen,
-    openQuickSwitcher,
-    closeQuickSwitcher,
-    closeNewTaskModal,
-    closeAddProjectModal,
   ]);
 
   const handleCompleteActiveTask = async () => {
@@ -3239,30 +2550,6 @@ export function App() {
       reportError(err);
     }
   }, [activeProject, activeTask, workflows, handleWorkflowUpdated, reportError]);
-
-  const selectedSavedWorkflow = useMemo(
-    () => workflows.find((w) => w.id === selectedWorkflowId) ?? null,
-    [workflows, selectedWorkflowId]
-  );
-
-  const selectedSavedWorkflowMissingAgents = useMemo(() => {
-    if (!selectedSavedWorkflow) return [];
-    return findMissingWorkflowAgents(selectedSavedWorkflow.steps, agents);
-  }, [selectedSavedWorkflow, agents]);
-
-  const customWorkflowValidStepCount = useMemo(
-    () => customWfSteps.filter((s) => s.agent.trim().length > 0).length,
-    [customWfSteps]
-  );
-
-  const canSubmitNewTask =
-    Boolean(taskTitle.trim()) &&
-    !creatingTask &&
-    (taskWorkflowMode === 'none' ||
-      (taskWorkflowMode === 'saved' && Boolean(selectedSavedWorkflow)) ||
-      (taskWorkflowMode === 'custom' &&
-        customWorkflowValidStepCount > 0 &&
-        (!customWfSaveAsTemplate || Boolean(customWfName.trim()))));
 
   return (
     <div className={`app-shell${mobileSidebarOpen ? ' mobile-sidebar-open' : ''}`}>
@@ -4988,677 +4275,55 @@ export function App() {
       </main>
 
       {/* Add Project Modal */}
-      {showAddProject && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="add-project-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !creatingProject) {
-              closeAddProjectModal();
-            }
-          }}
-        >
-          <form
-            ref={addProjectModalRef}
-            className={`modal-card${showFolderFinder ? ' wide' : ''}`}
-            onSubmit={(e) => void handleCreateProject(e)}
-          >
-            <div className="modal-header">
-              <h2 className="modal-title" id="add-project-title">
-                Add Project
-              </h2>
-              <button
-                type="button"
-                className="btn-icon"
-                aria-label="Close modal"
-                disabled={creatingProject}
-                onClick={closeAddProjectModal}
-              >
-                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="field">
-                <label className="field-label" htmlFor="project-name">
-                  Project Name
-                </label>
-                <input
-                  id="project-name"
-                  className="input"
-                  placeholder="e.g. Acme API"
-                  value={projName}
-                  onChange={(e) => setProjName(e.target.value)}
-                  required
-                  autoFocus
-                />
-              </div>
-              <div className="field">
-                <label className="field-label" htmlFor="project-path">
-                  Local Folder Path
-                </label>
-                <div className="path-input-row">
-                  <input
-                    id="project-path"
-                    className="input input-mono"
-                    placeholder="/Users/you/projects/acme-api"
-                    value={projPath}
-                    onChange={(e) => setProjPath(e.target.value)}
-                    required
-                  />
-                  {health?.native_folder_picker !== false && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handlePickNativeFolder()}
-                      disabled={pickingFolder || creatingProject}
-                      title="Choose folder with native Finder dialog"
-                    >
-                      {pickingFolder ? (
-                        <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                      ) : (
-                        <FolderOpen size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      )}
-                      Finder
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={`btn${showFolderFinder ? ' btn-active-toggle' : ''}`}
-                    onClick={handleToggleFolderFinder}
-                    disabled={creatingProject}
-                    aria-expanded={showFolderFinder}
-                    title="Browse local folders inline"
-                  >
-                    <FolderSearch size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    Browse
-                  </button>
-                </div>
-
-                {showFolderFinder && (
-                  <div className="folder-finder">
-                    <div className="folder-finder-bar">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={finderParent === null || finderLoading}
-                        onClick={() => {
-                          if (finderParent !== null) {
-                            finderQueryDirtyRef.current = false;
-                            setFinderQuery('');
-                            void loadFolderBrowse(finderParent, '');
-                          }
-                        }}
-                        title="Go to parent directory"
-                      >
-                        <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Up
-                      </button>
-                      <span className="folder-finder-path" title={finderPath}>
-                        {finderPath || 'Loading...'}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={!finderPath || finderLoading}
-                        onClick={() => {
-                          applyPickedFolder(finderPath);
-                          setShowFolderFinder(false);
-                        }}
-                      >
-                        <Check size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Use this folder
-                      </button>
-                    </div>
-
-                    <div className="folder-finder-filter">
-                      <Search
-                        size={ICON_SIZE.sm}
-                        strokeWidth={ICON_STROKE}
-                        className="folder-finder-filter-icon"
-                      />
-                      <input
-                        type="text"
-                        className="input input-mono folder-finder-filter-input"
-                        placeholder="Filter subfolders..."
-                        aria-label="Filter subfolders"
-                        value={finderQuery}
-                        onChange={(e) => handleFinderQueryChange(e.target.value)}
-                      />
-                    </div>
-
-                    {finderError && (
-                      <div className="folder-finder-error" role="alert">
-                        <AlertCircle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                        <span>{finderError}</span>
-                      </div>
-                    )}
-
-                    <div className="folder-finder-list">
-                      {finderLoading && finderDirs.length === 0 ? (
-                        <div className="folder-finder-empty">
-                          <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                          Loading folders...
-                        </div>
-                      ) : finderDirs.length === 0 ? (
-                        <div className="folder-finder-empty">
-                          {finderQuery.trim()
-                            ? 'No matching subfolders.'
-                            : 'No subfolders in this directory.'}
-                        </div>
-                      ) : (
-                        finderDirs.map((dir) => (
-                          <div key={dir.path} className="folder-row">
-                            <button
-                              type="button"
-                              className="folder-row-nav"
-                              onClick={() => {
-                                finderQueryDirtyRef.current = false;
-                                setFinderQuery('');
-                                void loadFolderBrowse(dir.path, '');
-                              }}
-                              title={`Open ${dir.path}`}
-                            >
-                              <Folder
-                                size={ICON_SIZE.sm}
-                                strokeWidth={ICON_STROKE}
-                                className="folder-row-icon"
-                              />
-                              <span className="folder-row-name">{dir.name}</span>
-                              {dir.isGitRepo && <span className="folder-git-badge">git</span>}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm folder-select-btn"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                applyPickedFolder(dir.path);
-                                setShowFolderFinder(false);
-                              }}
-                            >
-                              Select
-                            </button>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <span className="field-hint">Absolute path passed to Bob CLI as --workspace.</span>
-              </div>
-              <div className="field">
-                <label className="field-label" htmlFor="project-desc">
-                  Description <span className="field-hint">(optional)</span>
-                </label>
-                <textarea
-                  id="project-desc"
-                  className="textarea"
-                  placeholder="Short summary of the repository and goals"
-                  value={projDesc}
-                  onChange={(e) => setProjDesc(e.target.value)}
-                />
-              </div>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={includeStarterTeam}
-                  onChange={(e) => setIncludeStarterTeam(e.target.checked)}
-                />
-                <span>Include starter team (Engineer, Reviewer)</span>
-              </label>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={closeAddProjectModal}
-                disabled={creatingProject}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={creatingProject || !projName.trim() || !projPath.trim()}
-              >
-                {creatingProject ? (
-                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                ) : (
-                  <FolderPlus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                )}
-                {creatingProject ? 'Creating...' : 'Create Project'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <AddProjectModal
+        open={showAddProject}
+        nativeFolderPickerEnabled={health?.native_folder_picker !== false}
+        onClose={() => setShowAddProject(false)}
+        onProjectCreated={(created) => {
+          setProjects((prev) => [...prev, created]);
+          setActiveProjectId(created.id);
+          setMainMode('task');
+          setTaskTab('chat');
+        }}
+        onRefreshAgents={(projectId) => void refreshAgents(projectId)}
+        onRefreshWorkflows={(projectId) => void refreshWorkflows(projectId)}
+        reportError={reportError}
+      />
 
       {/* New Task Modal */}
-      {showNewTaskModal && activeProject && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="new-task-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !creatingTask) {
-              closeNewTaskModal();
+      <NewTaskModal
+        open={showNewTaskModal}
+        projectId={activeProject?.id ?? null}
+        agents={agents}
+        workflows={workflows}
+        onClose={() => setShowNewTaskModal(false)}
+        onTaskCreated={(created) => {
+          setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+          setActiveTaskId(created.id);
+          setMainMode('task');
+          setTaskTab('chat');
+        }}
+        onTaskWorkflowAttached={(projectId, taskId, workflow, shouldRefreshWorkflows) => {
+          if (activeProjectIdRef.current === projectId) {
+            setTasks((prev) =>
+              prev.map((t) => (t.id === taskId ? { ...t, workflow } : t))
+            );
+            if (shouldRefreshWorkflows) {
+              void refreshWorkflows(projectId);
             }
-          }}
-        >
-          <form
-            ref={newTaskModalRef}
-            className={`modal-card${taskWorkflowMode === 'custom' ? ' wide' : ''}`}
-            onSubmit={(e) => void handleCreateTask(e)}
-          >
-            <div className="modal-header">
-              <h2 className="modal-title" id="new-task-title">
-                New Task Room
-              </h2>
-              <button
-                type="button"
-                className="btn-icon"
-                aria-label="Close modal"
-                disabled={creatingTask}
-                onClick={closeNewTaskModal}
-              >
-                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="field">
-                <label className="field-label" htmlFor="new-task-name">
-                  Title
-                </label>
-                <input
-                  id="new-task-name"
-                  className="input"
-                  placeholder="e.g. Add webhook retry backoff"
-                  value={taskTitle}
-                  onChange={(e) => setTaskTitle(e.target.value)}
-                  required
-                  autoFocus
-                />
-              </div>
-              <div className="field">
-                <label className="field-label" htmlFor="new-task-desc">
-                  Description <span className="field-hint">(optional)</span>
-                </label>
-                <textarea
-                  id="new-task-desc"
-                  className="textarea"
-                  placeholder="Acceptance criteria, context, or links..."
-                  value={taskDesc}
-                  onChange={(e) => setTaskDesc(e.target.value)}
-                />
-              </div>
-
-              {/* Collapsible Task Scope */}
-              <div className="field">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost new-task-scope-toggle"
-                  aria-expanded={showTaskScope}
-                  onClick={() => setShowTaskScope((v) => !v)}
-                >
-                  {showTaskScope ? (
-                    <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  ) : (
-                    <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  )}
-                  Task Scope (optional)
-                  {taskScope.trim() && !showTaskScope && (
-                    <span className="badge badge-info new-task-scope-badge">
-                      Set
-                    </span>
-                  )}
-                </button>
-                {showTaskScope && (
-                  <>
-                    <textarea
-                      id="new-task-scope"
-                      className="textarea"
-                      placeholder="Boundaries, target files, non-goals, or acceptance constraints injected into every agent prompt..."
-                      value={taskScope}
-                      onChange={(e) => setTaskScope(e.target.value)}
-                    />
-                    <span className="field-hint">
-                      Injected into agent prompts under &ldquo;Task Scope&rdquo; for this room.
-                    </span>
-                  </>
-                )}
-              </div>
-
-              {/* Workflow Selector */}
-              <div className="field">
-                <span className="field-label">
-                  Workflow <span className="field-hint">(optional)</span>
-                </span>
-                <div className="new-task-wf-modes">
-                  {(
-                    [
-                      ['none', 'None (Free-form)'],
-                      ['saved', 'Saved Workflow'],
-                      ['custom', 'Custom Row'],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`btn btn-sm${taskWorkflowMode === mode ? ' btn-active-toggle' : ''}`}
-                      onClick={() => handleTaskWorkflowModeChange(mode)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                {taskWorkflowMode === 'saved' && (
-                  <div className="new-task-wf-saved">
-                    {workflows.length === 0 ? (
-                      <div className="field-hint">
-                        No saved workflows yet. Create one in the Workflows view or pick Custom Row.
-                      </div>
-                    ) : (
-                      <>
-                        <SelectDropdown
-                          ariaLabel="Select saved workflow"
-                          value={selectedWorkflowId}
-                          options={workflows.map((wf) => ({
-                            value: wf.id,
-                            label: wf.name,
-                            hint: `${wf.steps.length} ${wf.steps.length === 1 ? 'step' : 'steps'}`,
-                          }))}
-                          onChange={(nextId) => setSelectedWorkflowId(nextId)}
-                        />
-                        {selectedSavedWorkflow && (
-                          <div className="new-task-wf-preview">
-                            <div className="new-task-wf-preview-steps">
-                              {selectedSavedWorkflow.steps.map((step, idx) => (
-                                <span
-                                  key={`${step.agent}-${idx}`}
-                                  className="new-task-wf-preview-step"
-                                >
-                                  <span className="mention-chip">
-                                    @{step.agent}
-                                    {step.gate === 'approval' ? ' · Needs You' : ''}
-                                  </span>
-                                  {idx < selectedSavedWorkflow.steps.length - 1 && (
-                                    <ArrowRight
-                                      size={ICON_SIZE.xs}
-                                      strokeWidth={ICON_STROKE}
-                                      className="new-task-wf-arrow"
-                                    />
-                                  )}
-                                </span>
-                              ))}
-                            </div>
-                            <div className="field-hint">
-                              {`Max loops: ${selectedSavedWorkflow.max_loops}`}
-                              {selectedSavedWorkflow.max_cost_usd !== null ? (
-                                <>
-                                  {' · Budget: '}
-                                  <span className="bobcoin-amount">
-                                    <BobcoinIcon size={ICON_SIZE.xs} />
-                                    {selectedSavedWorkflow.max_cost_usd.toFixed(2)}
-                                  </span>
-                                </>
-                              ) : null}
-                            </div>
-                            {selectedSavedWorkflowMissingAgents.length > 0 && (
-                              <div className="new-task-wf-warning">
-                                <AlertTriangle size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                                <span>
-                                  Missing agents:{' '}
-                                  {selectedSavedWorkflowMissingAgents.map((n) => `@${n}`).join(', ')}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {taskWorkflowMode === 'custom' && (
-                  <div className="new-task-wf-custom">
-                    <div className="new-task-wf-steps">
-                      {customWfSteps.map((step, idx) => (
-                        <div key={step.id} className="new-task-wf-step-row">
-                          <span className="badge badge-mono new-task-wf-step-num">
-                            {idx + 1}
-                          </span>
-                          <SelectDropdown
-                            ariaLabel={`Step ${idx + 1} agent`}
-                            value={step.agent}
-                            placeholder="Select agent…"
-                            options={[
-                              { value: '', label: 'Select agent…' },
-                              ...agents.map((a) => ({ value: a.name, label: `@${a.name}` })),
-                            ]}
-                            onChange={(nextAgent) =>
-                              handleUpdateCustomStep(step.id, { agent: nextAgent })
-                            }
-                          />
-                          <SelectDropdown
-                            ariaLabel={`Step ${idx + 1} gate`}
-                            value={step.gate}
-                            options={[
-                              { value: 'auto', label: 'Auto' },
-                              { value: 'approval', label: 'Needs You' },
-                            ]}
-                            onChange={(nextGate) =>
-                              handleUpdateCustomStep(step.id, {
-                                gate: nextGate as WorkflowStepGate,
-                              })
-                            }
-                          />
-                          <div className="new-task-wf-step-actions">
-                            <button
-                              type="button"
-                              className="btn-icon"
-                              title="Move step up"
-                              aria-label={`Move step ${idx + 1} up`}
-                              disabled={idx === 0}
-                              onClick={() => handleMoveCustomStep(idx, -1)}
-                            >
-                              <ArrowUp size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-icon"
-                              title="Move step down"
-                              aria-label={`Move step ${idx + 1} down`}
-                              disabled={idx === customWfSteps.length - 1}
-                              onClick={() => handleMoveCustomStep(idx, 1)}
-                            >
-                              <ArrowDown size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-icon danger"
-                              title="Remove step"
-                              aria-label={`Remove step ${idx + 1}`}
-                              disabled={customWfSteps.length <= 1}
-                              onClick={() => handleRemoveCustomStep(step.id)}
-                            >
-                              <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                            </button>
-                          </div>
-                          <input
-                            type="text"
-                            className="input new-task-wf-step-instruction"
-                            placeholder="Optional step instruction..."
-                            aria-label={`Step ${idx + 1} instruction`}
-                            value={step.instruction}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { instruction: e.target.value })
-                            }
-                          />
-                        </div>
-                      ))}
-                    </div>
-
-                    <div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleAddCustomStep}
-                      >
-                        <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        Add step
-                      </button>
-                    </div>
-
-                    <div className="new-task-wf-custom-footer">
-                      <div className="field">
-                        <label className="field-label" htmlFor="custom-wf-loops">
-                          Max loops
-                        </label>
-                        <input
-                          id="custom-wf-loops"
-                          type="number"
-                          min={0}
-                          step={1}
-                          className="input"
-                          value={customWfMaxLoops}
-                          onChange={(e) => setCustomWfMaxLoops(e.target.value)}
-                        />
-                      </div>
-                      <div className="field">
-                        <label className="field-label" htmlFor="custom-wf-cost">
-                          Max cost (Bobcoins)
-                        </label>
-                        <input
-                          id="custom-wf-cost"
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          placeholder="None"
-                          className="input"
-                          value={customWfMaxCost}
-                          onChange={(e) => setCustomWfMaxCost(e.target.value)}
-                        />
-                      </div>
-                    </div>
-
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={customWfSaveAsTemplate}
-                        onChange={(e) => setCustomWfSaveAsTemplate(e.target.checked)}
-                      />
-                      <span>Save as shared project workflow</span>
-                    </label>
-                    {customWfSaveAsTemplate && (
-                      <input
-                        type="text"
-                        className="input"
-                        placeholder="Shared workflow name (e.g. Docs Review Pipeline)"
-                        aria-label="Shared workflow name"
-                        value={customWfName}
-                        onChange={(e) => setCustomWfName(e.target.value)}
-                        required
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="field">
-                <label className="field-label" htmlFor="new-task-prompt">
-                  Initial prompt <span className="field-hint">(optional)</span>
-                </label>
-                <textarea
-                  id="new-task-prompt"
-                  className="textarea new-task-prompt-textarea"
-                  placeholder={
-                    taskWorkflowMode === 'none'
-                      ? 'e.g. Implement retry backoff with tests...'
-                      : 'Optional kickoff prompt passed directly to the workflow start...'
-                  }
-                  value={taskInitialPrompt}
-                  onChange={(e) => setTaskInitialPrompt(e.target.value)}
-                />
-                <span className="field-hint">
-                  {taskWorkflowMode === 'none'
-                    ? "Posted straight to the new task's Chat after creation."
-                    : taskAutoStartWorkflow
-                      ? 'Passed directly into the workflow start.'
-                      : 'Saved as a kickoff note only when "Start workflow immediately" is checked.'}
-                </span>
-              </div>
-              {taskWorkflowMode !== 'none' && (
-                <div className="field">
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={taskAutoStartWorkflow}
-                      onChange={(e) => setTaskAutoStartWorkflow(e.target.checked)}
-                    />
-                    <span>Start workflow immediately</span>
-                  </label>
-                  {!taskAutoStartWorkflow && (
-                    <span className="field-hint">
-                      Workflow attaches in idle state so you can add details or scope in the Task Room, then click Start when ready.
-                    </span>
-                  )}
-                  {taskAutoStartWorkflow &&
-                    !taskDesc.trim() &&
-                    !taskScope.trim() &&
-                    !taskInitialPrompt.trim() && (
-                      <div className="wf-missing-warning">
-                        No description, scope, or kickoff prompt provided — the first agent will only see the task title.
-                      </div>
-                    )}
-                </div>
-              )}
-              <div className="field">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={taskCreateWorktree}
-                    onChange={(e) => setTaskCreateWorktree(e.target.checked)}
-                  />
-                  <span>Create isolated git worktree</span>
-                </label>
-                <span className="field-hint">
-                  Engineer lazily creates a worktree when coding.
-                </span>
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={closeNewTaskModal}
-                disabled={creatingTask}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={!canSubmitNewTask}
-              >
-                {creatingTask ? (
-                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                ) : (
-                  <Plus size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                )}
-                {creatingTask
-                  ? 'Creating...'
-                  : taskWorkflowMode !== 'none' && taskAutoStartWorkflow
-                    ? 'Create & Start'
-                    : 'Create Task'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          }
+        }}
+        onInitialPromptPosted={(projectId, posted) => {
+          if (activeProjectIdRef.current === projectId) {
+            setMessages((prev) =>
+              prev.some((m) => m.id === posted.id)
+                ? prev
+                : sortMessagesByCreatedAt([...prev, posted])
+            );
+          }
+        }}
+        reportError={reportError}
+      />
 
       {/* User Profile & Relay Modal */}
       {showProfileModal && (
@@ -5720,104 +4385,22 @@ export function App() {
       )}
 
       {/* Quick Switcher Modal (Cmd/Ctrl+K) */}
-      {showQuickSwitcher && (
-        <div
-          className="modal-backdrop quick-switcher-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Quick switcher"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              closeQuickSwitcher();
-            }
-          }}
-        >
-          <div ref={quickSwitcherModalRef} className="modal-card quick-switcher-card">
-            <div className="quick-switcher-input-wrap">
-              <Search size={ICON_SIZE.md} strokeWidth={ICON_STROKE} className="quick-switcher-search-icon" />
-              <input
-                ref={quickSwitcherInputRef}
-                type="text"
-                className="quick-switcher-input"
-                placeholder="Jump to a project or task room..."
-                aria-label="Search projects and task rooms"
-                value={quickSwitcherQuery}
-                onChange={(e) => setQuickSwitcherQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setQuickSwitcherIndex((idx) =>
-                      quickSwitcherItems.length === 0 ? 0 : (idx + 1) % quickSwitcherItems.length
-                    );
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setQuickSwitcherIndex((idx) =>
-                      quickSwitcherItems.length === 0
-                        ? 0
-                        : (idx - 1 + quickSwitcherItems.length) % quickSwitcherItems.length
-                    );
-                  } else if (e.key === 'Enter') {
-                    const target = quickSwitcherItems[quickSwitcherIndex];
-                    if (target) {
-                      e.preventDefault();
-                      selectQuickSwitcherItem(target);
-                    }
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn-icon"
-                aria-label="Close quick switcher"
-                onClick={closeQuickSwitcher}
-              >
-                <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-              </button>
-            </div>
-            <div className="quick-switcher-list" role="listbox">
-              {quickSwitcherItems.length === 0 ? (
-                <div className="quick-switcher-empty">No matching projects or task rooms.</div>
-              ) : (
-                quickSwitcherItems.map((item, idx) => (
-                  <button
-                    key={`${item.kind}:${item.id}`}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === quickSwitcherIndex}
-                    className={`quick-switcher-item${idx === quickSwitcherIndex ? ' highlighted' : ''}${
-                      item.active ? ' current' : ''
-                    }`}
-                    onMouseEnter={() => setQuickSwitcherIndex(idx)}
-                    onClick={() => selectQuickSwitcherItem(item)}
-                  >
-                    <span className="quick-switcher-item-icon">
-                      {item.kind === 'project' ? (
-                        <Folder size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      ) : item.status === 'done' ? (
-                        <CheckCircle2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      ) : (
-                        <ListTodo size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      )}
-                    </span>
-                    <span className="quick-switcher-item-text">
-                      <span className="quick-switcher-item-label">{item.label}</span>
-                      <span className="quick-switcher-item-subtitle">{item.subtitle}</span>
-                    </span>
-                    <span className="quick-switcher-item-kind">
-                      {item.kind === 'project' ? 'Project' : item.status === 'done' ? 'Done' : 'Task'}
-                    </span>
-                  </button>
-                ))
-              )}
-            </div>
-            <div className="quick-switcher-footer">
-              <span>↑↓ Navigate</span>
-              <span>↵ Open</span>
-              <span>Esc Close</span>
-            </div>
-          </div>
-        </div>
-      )}
+      <QuickSwitcherModal
+        open={showQuickSwitcher}
+        projects={projects}
+        activeProjectId={activeProjectId}
+        tasks={tasks}
+        mainMode={mainMode}
+        activeTaskId={activeTaskId}
+        onClose={() => setShowQuickSwitcher(false)}
+        onSelectProject={(projectId) => {
+          setActiveProjectId(projectId);
+        }}
+        onSelectTask={(taskId) => {
+          setActiveTaskId(taskId);
+          setMainMode('task');
+        }}
+      />
 
       <NotificationCenter
         open={showNotificationCenter}

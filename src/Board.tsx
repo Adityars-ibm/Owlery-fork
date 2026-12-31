@@ -1,16 +1,12 @@
 import {
-  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from 'react';
 import {
   ArrowDown,
-  ArrowRight,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -21,27 +17,26 @@ import {
   Loader2,
   MessageSquare,
   RotateCcw,
-  Send,
-  SkipForward,
   Square,
   Tag,
   User,
   Wrench,
   X,
-  XCircle,
 } from 'lucide-react';
 import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from './icons';
-import {
-  postMessage,
-  type Agent,
-  type Approval,
-  type Message,
-  type Run,
-  type Task,
-} from './api';
-import { parseMentions, selectPrimaryTaskAgent } from '../shared/routing';
+import type { Agent, Approval, Message, Run, Task } from './api';
+import { selectPrimaryTaskAgent } from '../shared/routing';
 import { Markdown } from './Markdown';
-import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
+import {
+  DeferredMarkdown,
+  TASK_STARTERS,
+  copyTextToClipboard,
+  extractFailedAgentName,
+  formatRunDuration,
+  formatTimestamp,
+} from './components/board/boardUtils';
+import { InlineApprovalCard } from './components/board/InlineApprovalCard';
+import { TaskComposer, type TaskComposerHandle } from './components/board/TaskComposer';
 import './ux-enhancements.css';
 
 interface BoardProps {
@@ -73,135 +68,6 @@ interface BoardProps {
   onError: (err: unknown) => void;
 }
 
-interface TaskStarter {
-  label: string;
-  prompt: string;
-}
-
-const TASK_STARTERS: readonly TaskStarter[] = [
-  {
-    label: 'Review a PR',
-    prompt: 'Please review <PR URL> for bugs, edge cases, and test gaps.',
-  },
-  {
-    label: 'Research & Spec',
-    prompt: 'Investigate <topic> and propose a design spec before implementation.',
-  },
-  {
-    label: 'Fix a bug',
-    prompt: 'Find and fix <bug description>, run tests, and report the result.',
-  },
-  {
-    label: 'Plan & Execute',
-    prompt: 'Break down and implement <goal>, verifying everything before finishing.',
-  },
-];
-
-function DeferredMarkdown({
-  content,
-  knownAgentNames,
-  projectPath,
-}: {
-  content: string;
-  knownAgentNames: Set<string>;
-  projectPath?: string;
-}) {
-  const deferredContent = useDeferredValue(content);
-  return (
-    <Markdown
-      content={deferredContent}
-      knownAgentNames={knownAgentNames}
-      projectPath={projectPath}
-    />
-  );
-}
-
-function formatTimestamp(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
-
-function formatRunDuration(startedAt: string, finishedAt: string | null): string {
-  const start = new Date(startedAt).getTime();
-  const end = finishedAt ? new Date(finishedAt).getTime() : Date.now();
-  if (Number.isNaN(start) || Number.isNaN(end)) return '—';
-  const sec = Math.max(0, (end - start) / 1000);
-  if (sec < 60) {
-    return `${sec.toFixed(1)}s`;
-  }
-  const mins = Math.floor(sec / 60);
-  const rem = Math.floor(sec % 60);
-  return `${mins}m ${rem}s`;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback.
-  }
-
-  try {
-    const el = document.createElement('textarea');
-    el.value = text;
-    el.setAttribute('readonly', '');
-    el.style.position = 'fixed';
-    el.style.opacity = '0';
-    el.style.pointerEvents = 'none';
-    document.body.appendChild(el);
-    el.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function extractFailedAgentName(body: string): string | null {
-  const match = /^Run failed for @([^\s:]+)/.exec(body);
-  return match ? match[1].toLowerCase() : null;
-}
-
-interface MentionQueryState {
-  start: number;
-  end: number;
-  query: string;
-}
-
-const MENTION_TRIGGER_RE = /(?:^|\s)@([a-zA-Z0-9_-]*)$/;
-
-function detectMentionQuery(value: string, cursorPos: number): MentionQueryState | null {
-  const beforeCursor = value.slice(0, cursorPos);
-  const match = MENTION_TRIGGER_RE.exec(beforeCursor);
-  if (!match) return null;
-  const query = match[1];
-  const start = cursorPos - query.length - 1;
-  if (start < 0 || value[start] !== '@') return null;
-  return { start, end: cursorPos, query };
-}
-
-function formatAgentMentionHint(agent: Agent, isDefault: boolean): string {
-  const parts: string[] = [];
-  if (isDefault) parts.push('default');
-  if (agent.subscriptions && agent.subscriptions.length > 0) {
-    parts.push(agent.subscriptions.slice(0, 2).join(', '));
-  } else {
-    parts.push(agent.status);
-  }
-  return parts.join(' · ');
-}
-
 export function Board({
   projectId,
   projectPath,
@@ -225,7 +91,6 @@ export function Board({
   onError,
 }: BoardProps) {
   const isTaskDone = task.status === 'done';
-  const draftKey = task.id;
   const primaryAgent = useMemo(
     () => selectPrimaryTaskAgent(agents, { fallbackToPaused: true }),
     [agents]
@@ -235,169 +100,17 @@ export function Board({
     [agents]
   );
 
-  const [body, setBody] = useState('');
-  const [sending, setSending] = useState(false);
-  const [mentionQuery, setMentionQuery] = useState<MentionQueryState | null>(null);
-  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedStepRunIds, setExpandedStepRunIds] = useState<Set<string>>(() => new Set());
-  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
-  const [approvalCeilings, setApprovalCeilings] = useState<Record<string, string>>({});
-  const [approvalUnlimited, setApprovalUnlimited] = useState<Record<string, boolean>>({});
-  const [decidingApproval, setDecidingApproval] = useState<{
-    id: string;
-    action: 'approved' | 'rejected' | 'skip' | 'dismiss';
-  } | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<TaskComposerHandle | null>(null);
   const isNearBottomRef = useRef(true);
   const prevCountRef = useRef(0);
-  const draftsRef = useRef<Map<string, string>>(new Map());
-  const activeDraftKeyRef = useRef(draftKey);
   const copyTimerRef = useRef<number | null>(null);
-
-  const setDraftBody = (nextBody: string) => {
-    setBody(nextBody);
-    if (!nextBody) {
-      draftsRef.current.delete(activeDraftKeyRef.current);
-    } else {
-      draftsRef.current.set(activeDraftKeyRef.current, nextBody);
-    }
-  };
-
-  const activeAgents = useMemo(
-    () => agents.filter((a) => a.status !== 'paused'),
-    [agents]
-  );
-
-  const defaultTarget = useMemo(
-    () => (primaryAgent && primaryAgent.status !== 'paused' ? primaryAgent : null),
-    [primaryAgent]
-  );
-
-  const mentionedNames = useMemo(() => parseMentions(body), [body]);
-  const mentionedNameSet = useMemo(() => new Set(mentionedNames), [mentionedNames]);
-
-  const routingInfo = useMemo(() => {
-    const mentionedProjectAgents = agents.filter((a) =>
-      mentionedNameSet.has(a.name.toLowerCase())
-    );
-    if (mentionedProjectAgents.length > 0) {
-      return {
-        hasExplicitMention: true,
-        activeTargets: mentionedProjectAgents.filter((a) => a.status !== 'paused'),
-        pausedTargets: mentionedProjectAgents.filter((a) => a.status === 'paused'),
-      };
-    }
-    return {
-      hasExplicitMention: false,
-      activeTargets: defaultTarget ? [defaultTarget] : [],
-      pausedTargets: [] as Agent[],
-    };
-  }, [agents, mentionedNameSet, defaultTarget]);
-
-  const otherActiveAgents = useMemo(
-    () => activeAgents.filter((a) => a.id !== defaultTarget?.id),
-    [activeAgents, defaultTarget]
-  );
-
-  const mentionSuggestions = useMemo(() => {
-    if (!mentionQuery) return [];
-    const q = mentionQuery.query.toLowerCase();
-    if (!q) return activeAgents;
-    const prefixMatches: Agent[] = [];
-    const substringMatches: Agent[] = [];
-    for (const agent of activeAgents) {
-      const lower = agent.name.toLowerCase();
-      if (lower.startsWith(q)) {
-        prefixMatches.push(agent);
-      } else if (lower.includes(q)) {
-        substringMatches.push(agent);
-      }
-    }
-    return [...prefixMatches, ...substringMatches];
-  }, [activeAgents, mentionQuery]);
-
-  const isMentionMenuOpen = mentionQuery !== null && mentionSuggestions.length > 0;
-
-  useEffect(() => {
-    setMentionActiveIndex((prev) => {
-      if (mentionSuggestions.length === 0) return 0;
-      return prev >= mentionSuggestions.length ? 0 : prev;
-    });
-  }, [mentionSuggestions.length]);
-
-  useEffect(() => {
-    setMentionQuery(null);
-    setMentionActiveIndex(0);
-  }, [draftKey]);
-
-  const updateMentionQueryFromInput = (value: string, cursorPos: number | null) => {
-    if (cursorPos === null) {
-      setMentionQuery(null);
-      return;
-    }
-    const next = detectMentionQuery(value, cursorPos);
-    setMentionQuery((prev) => {
-      if (!next && !prev) return prev;
-      if (next && prev && next.start === prev.start && next.end === prev.end && next.query === prev.query) {
-        return prev;
-      }
-      setMentionActiveIndex(0);
-      return next;
-    });
-  };
-
-  const applyMentionSuggestion = (agent: Agent) => {
-    if (!mentionQuery) return;
-    const before = body.slice(0, mentionQuery.start);
-    const after = body.slice(mentionQuery.end);
-    const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
-    const inserted = `@${agent.name}${needsTrailingSpace ? ' ' : ''}`;
-    const nextBody = `${before}${inserted}${after}`;
-    const nextCursor = before.length + inserted.length;
-    setDraftBody(nextBody);
-    setMentionQuery(null);
-    setMentionActiveIndex(0);
-    window.requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(nextCursor, nextCursor);
-    });
-  };
-
-  const insertMentionPill = (agentName: string) => {
-    const el = textareaRef.current;
-    if (mentionedNameSet.has(agentName.toLowerCase())) {
-      window.requestAnimationFrame(() => el?.focus());
-      return;
-    }
-    const rawStart = el ? el.selectionStart : body.length;
-    const rawEnd = el ? el.selectionEnd : body.length;
-    const start = Math.max(0, Math.min(rawStart, body.length));
-    const end = Math.max(start, Math.min(rawEnd, body.length));
-    const before = body.slice(0, start);
-    const after = body.slice(end);
-    const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
-    const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
-    const inserted = `${needsLeadingSpace ? ' ' : ''}@${agentName}${needsTrailingSpace ? ' ' : ''}`;
-    const nextBody = `${before}${inserted}${after}`;
-    const nextCursor = before.length + inserted.length;
-    setDraftBody(nextBody);
-    setMentionQuery(null);
-    setMentionActiveIndex(0);
-    window.requestAnimationFrame(() => {
-      const target = textareaRef.current;
-      if (!target) return;
-      target.focus();
-      target.setSelectionRange(nextCursor, nextCursor);
-    });
-  };
 
   const agentById = useMemo(() => {
     const map = new Map<string, Agent>();
@@ -628,21 +341,10 @@ export function Board({
   }, [streamingFingerprint]);
 
   useEffect(() => {
-    activeDraftKeyRef.current = draftKey;
-    setBody(draftsRef.current.get(draftKey) ?? '');
-
     prevCountRef.current = 0;
     isNearBottomRef.current = true;
     setShowJumpButton(false);
-  }, [projectId, draftKey]);
-
-  useEffect(() => {
-    if (!focusComposerToken || isTaskDone) return;
-    const rafId = window.requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [focusComposerToken, isTaskDone]);
+  }, [projectId, task.id]);
 
   const handleScroll = () => {
     const el = feedRef.current;
@@ -653,22 +355,6 @@ export function Board({
     if (near) {
       setShowJumpButton(false);
     }
-  };
-
-  const applyTaskStarter = (prompt: string) => {
-    setDraftBody(prompt);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      const start = prompt.indexOf('<');
-      const end = prompt.indexOf('>');
-      if (start >= 0 && end > start) {
-        el.setSelectionRange(start, end + 1);
-      } else {
-        el.setSelectionRange(prompt.length, prompt.length);
-      }
-    });
   };
 
   const handleCopyMessage = async (msg: Message) => {
@@ -696,52 +382,6 @@ export function Board({
     }
   };
 
-  const handleDecideApproval = async (
-    approval: Approval,
-    decision: 'approved' | 'rejected',
-    action?: 'skip' | 'dismiss'
-  ) => {
-    if (!onDecideApproval || decidingApproval?.id === approval.id) return;
-    const isBudgetApprove = approval.kind === 'guardrail_budget' && decision === 'approved';
-    const isUnlimited = Boolean(approvalUnlimited[approval.id]);
-    const stats = getBudgetGuardrailStats(
-      approval.title,
-      approval.brief,
-      taskCostUsd,
-      task.max_cost_usd
-    );
-    const rawCeiling = approvalCeilings[approval.id] ?? stats.defaultCeiling;
-    const validation = isBudgetApprove
-      ? validateBudgetCeiling(rawCeiling, isUnlimited, stats.currentSpend)
-      : { valid: true, parsed: undefined, error: null };
-    if (isBudgetApprove && !validation.valid) {
-      return;
-    }
-
-    const note = (approvalNotes[approval.id] ?? '').trim();
-    const opts = isBudgetApprove
-      ? isUnlimited
-        ? { unlimited: true }
-        : validation.parsed !== undefined
-          ? { new_max_cost_usd: validation.parsed }
-          : undefined
-      : undefined;
-    setDecidingApproval({ id: approval.id, action: action ?? decision });
-    try {
-      await onDecideApproval(approval.id, decision, note || undefined, opts, action);
-      setApprovalNotes((prev) => {
-        if (!(approval.id in prev)) return prev;
-        const next = { ...prev };
-        delete next[approval.id];
-        return next;
-      });
-    } catch (err) {
-      onError(err);
-    } finally {
-      setDecidingApproval((prev) => (prev?.id === approval.id ? null : prev));
-    }
-  };
-
   const toggleStepsExpanded = (runId: string) => {
     setExpandedStepRunIds((prev) => {
       const next = new Set(prev);
@@ -752,72 +392,6 @@ export function Board({
       }
       return next;
     });
-  };
-
-  const handleSend = async (interrupt = false) => {
-    const trimmed = body.trim();
-    if (!trimmed || sending || isTaskDone) return;
-
-    const sendDraftKey = activeDraftKeyRef.current;
-
-    setSending(true);
-    try {
-      await postMessage(projectId, {
-        body: trimmed,
-        task_id: task.id,
-        author_type: 'user',
-        author_name: 'user',
-        event_type: null,
-        ...(interrupt ? { interrupt: true } : {}),
-      });
-      draftsRef.current.delete(sendDraftKey);
-      if (activeDraftKeyRef.current === sendDraftKey) {
-        setBody('');
-        setMentionQuery(null);
-        setMentionActiveIndex(0);
-      }
-      isNearBottomRef.current = true;
-      onRefresh();
-    } catch (err) {
-      onError(err);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isMentionMenuOpen) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setMentionActiveIndex((prev) => (prev + 1) % mentionSuggestions.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setMentionActiveIndex(
-          (prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length
-        );
-        return;
-      }
-      if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
-        e.preventDefault();
-        const selected = mentionSuggestions[mentionActiveIndex] ?? mentionSuggestions[0];
-        if (selected) {
-          applyMentionSuggestion(selected);
-        }
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setMentionQuery(null);
-        setMentionActiveIndex(0);
-        return;
-      }
-    }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void handleSend();
-    }
   };
 
   return (
@@ -893,7 +467,7 @@ export function Board({
                       key={starter.label}
                       type="button"
                       className="starter-chip"
-                      onClick={() => applyTaskStarter(starter.prompt)}
+                      onClick={() => composerRef.current?.applyStarter(starter.prompt)}
                     >
                       {starter.label}
                     </button>
@@ -1149,465 +723,44 @@ export function Board({
       {visiblePendingApprovals.length > 0 && (
         <section className="inline-approvals-strip" aria-label="Pending approvals">
           <div className="inline-approvals-inner">
-          <div className="inline-approvals-heading">
-            <Inbox size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-            <span>Needs You ({visiblePendingApprovals.length})</span>
-          </div>
-          {visiblePendingApprovals.map((approval) => {
-            const isDeciding = decidingApproval?.id === approval.id;
-            const decidingApprovalAction = isDeciding ? decidingApproval.action : null;
-            const note = approvalNotes[approval.id] ?? '';
-            const hasNote = note.trim().length > 0;
-            const requesterName = approval.agent_name.replace(/^@+/, '').trim();
-            const isWorkflowProposal = approval.kind === 'workflow_proposal';
-            const isWorkflowApproval = !isWorkflowProposal && approval.workflow_step_index != null;
-            const isBudgetGuardrail = approval.kind === 'guardrail_budget';
-            const isGuardrail = isBudgetGuardrail;
-            const isStandardApproval = !isWorkflowApproval && !isWorkflowProposal && !isGuardrail;
-            const isGitHubRequester = requesterName.toLowerCase() === 'github';
-            const isUnlimited = Boolean(approvalUnlimited[approval.id]);
-            const budgetStats = isBudgetGuardrail
-              ? getBudgetGuardrailStats(
-                  approval.title,
-                  approval.brief,
-                  taskCostUsd,
-                  task.max_cost_usd
-                )
-              : null;
-            const ceilingValue = budgetStats
-              ? (approvalCeilings[approval.id] ?? budgetStats.defaultCeiling)
-              : '';
-            const budgetValidation = budgetStats
-              ? validateBudgetCeiling(ceilingValue, isUnlimited, budgetStats.currentSpend)
-              : { valid: true, parsed: undefined, error: null };
-
-            return (
-              <div key={approval.id} className="inline-approval-card">
-                <div className="inline-approval-header">
-                  <div className="inline-approval-title-group">
-                    <span className="inline-approval-title">{approval.title}</span>
-                    <span className="mention-chip">@{requesterName}</span>
-                    {approval.next_agent && (
-                      <span className="inline-approval-meta">
-                        <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        <span>@{approval.next_agent.replace(/^@+/, '').trim()}</span>
-                      </span>
-                    )}
-                  </div>
-                  <span className="message-time">{formatTimestamp(approval.created_at)}</span>
-                </div>
-
-                {approval.brief && (
-                  <div className="inline-approval-brief">
-                    <Markdown
-                      content={approval.brief}
-                      knownAgentNames={knownAgentNames}
-                      projectPath={projectPath}
-                    />
-                  </div>
-                )}
-
-                {isBudgetGuardrail && budgetStats && (
-                  <div className="approval-guardrail-controls">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={isUnlimited}
-                        onChange={(e) =>
-                          setApprovalUnlimited((prev) => ({
-                            ...prev,
-                            [approval.id]: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span>Switch task budget to unlimited</span>
-                    </label>
-                    {!isUnlimited && (
-                      <div className="guardrail-ceiling-field">
-                        <input
-                          type="number"
-                          min={Math.max(0.01, budgetStats.currentSpend + 0.01).toFixed(2)}
-                          step="1"
-                          className={`input input-sm${!budgetValidation.valid ? ' is-invalid' : ''}`}
-                          placeholder={`Above ${budgetStats.currentSpend.toFixed(2)} Bobcoins`}
-                          aria-label={`New budget ceiling (Bobcoins) for ${approval.title}`}
-                          aria-invalid={!budgetValidation.valid}
-                          value={ceilingValue}
-                          onChange={(e) =>
-                            setApprovalCeilings((prev) => ({
-                              ...prev,
-                              [approval.id]: e.target.value,
-                            }))
-                          }
-                        />
-                        {!budgetValidation.valid && budgetValidation.error && (
-                          <span className="guardrail-validation-error" role="alert">
-                            {budgetValidation.error}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {isWorkflowProposal && (
-                  <div className="approval-handoff-inline">
-                    <span className="approval-handoff-label">
-                      On approve <ArrowRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                    </span>
-                    <span className="approval-handoff-prompt">
-                      Starts the proposed workflow immediately on this task.
-                    </span>
-                  </div>
-                )}
-
-                <div className="inline-approval-actions">
-                  <input
-                    type="text"
-                    className="input input-sm inline-approval-note"
-                    placeholder="Optional note or requested changes..."
-                    aria-label={`Decision note for ${approval.title}`}
-                    value={note}
-                    disabled={isDeciding || !onDecideApproval}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setApprovalNotes((prev) => ({ ...prev, [approval.id]: val }));
-                    }}
-                  />
-                  <div className="inline-approval-btns">
-                    {isWorkflowApproval ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          disabled={isDeciding || !onDecideApproval}
-                          onClick={() => void handleDecideApproval(approval, 'rejected', 'dismiss')}
-                        >
-                          {isDeciding && decidingApprovalAction === 'dismiss' ? (
-                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                          ) : (
-                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          )}
-                          Dismiss
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={isDeciding || !onDecideApproval}
-                          onClick={() => void handleDecideApproval(approval, 'rejected', 'skip')}
-                        >
-                          {isDeciding && decidingApprovalAction === 'skip' ? (
-                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                          ) : (
-                            <SkipForward size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          )}
-                          Skip Step
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          disabled={isDeciding || !onDecideApproval || !hasNote}
-                          title="Enter revision feedback above to re-run this step"
-                          onClick={() => void handleDecideApproval(approval, 'rejected')}
-                        >
-                          {isDeciding && decidingApprovalAction === 'rejected' ? (
-                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                          ) : (
-                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          )}
-                          Send Back to Revise
-                        </button>
-                      </>
-                    ) : isStandardApproval ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          disabled={isDeciding || !onDecideApproval}
-                          onClick={() => void handleDecideApproval(approval, 'rejected', 'dismiss')}
-                        >
-                          {isDeciding && decidingApprovalAction === 'dismiss' ? (
-                            <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                          ) : (
-                            <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          )}
-                          Dismiss
-                        </button>
-                        {hasNote && !isGitHubRequester && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            disabled={isDeciding || !onDecideApproval}
-                            onClick={() => void handleDecideApproval(approval, 'rejected')}
-                          >
-                            {isDeciding && decidingApprovalAction === 'rejected' ? (
-                              <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                            ) : (
-                              <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                            )}
-                            Request Changes
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        disabled={isDeciding || !onDecideApproval}
-                        onClick={() => void handleDecideApproval(approval, 'rejected')}
-                      >
-                        {isDeciding && decidingApprovalAction === 'rejected' ? (
-                          <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                        ) : (
-                          <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        )}
-                        Reject
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={
-                        isDeciding ||
-                        !onDecideApproval ||
-                        (isBudgetGuardrail && !budgetValidation.valid)
-                      }
-                      onClick={() => void handleDecideApproval(approval, 'approved')}
-                    >
-                      {isDeciding && decidingApprovalAction === 'approved' ? (
-                        <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-                      ) : (
-                        <CheckCircle2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      )}
-                      {isWorkflowProposal ? 'Approve & Start Workflow' : <>Approve &amp; Continue</>}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+            <div className="inline-approvals-heading">
+              <Inbox size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              <span>Needs You ({visiblePendingApprovals.length})</span>
+            </div>
+            {visiblePendingApprovals.map((approval) => (
+              <InlineApprovalCard
+                key={approval.id}
+                approval={approval}
+                taskCostUsd={taskCostUsd}
+                taskMaxCostUsd={task.max_cost_usd}
+                knownAgentNames={knownAgentNames}
+                projectPath={projectPath}
+                onDecideApproval={onDecideApproval}
+                onError={onError}
+              />
+            ))}
           </div>
         </section>
       )}
 
-      {isTaskDone ? (
-        <div className="composer composer-readonly" role="status">
-          <div className="composer-inner composer-readonly-inner">
-          <div className="composer-readonly-info">
-            <CheckCircle2 size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-            <span>This task is completed and read-only. Reopen it to continue chatting or start a new task.</span>
-          </div>
-          {onReopenTask && (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={reopeningTask}
-              onClick={onReopenTask}
-            >
-              {reopeningTask ? (
-                <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
-              ) : (
-                <RotateCcw size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              )}
-              {reopeningTask ? 'Reopening...' : 'Reopen Task'}
-            </button>
-          )}
-          </div>
-        </div>
-      ) : (
-        <div className="composer">
-          <div className="composer-inner">
-          <div className="composer-top-row">
-            <div className="composer-mentions">
-              <span className="composer-label">Routed to:</span>
-              {routingInfo.hasExplicitMention ? (
-                <>
-                  {routingInfo.activeTargets.map((agent) => (
-                    <span key={agent.id} className="badge badge-info badge-mono">
-                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} /> @{agent.name}
-                    </span>
-                  ))}
-                  {routingInfo.pausedTargets.map((agent) => (
-                    <span
-                      key={agent.id}
-                      className="badge badge-warning badge-mono"
-                      title={`@${agent.name} is paused and will not be routed`}
-                    >
-                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} /> @{agent.name} (paused)
-                    </span>
-                  ))}
-                  {routingInfo.activeTargets.length === 0 && (
-                    <span className="field-hint composer-paused-hint">
-                      Mentioned agent is paused — unpause it or pick another agent.
-                    </span>
-                  )}
-                </>
-              ) : defaultTarget ? (
-                <>
-                  <span className="badge badge-info badge-mono">
-                    <AgentIcon name={defaultTarget.name} size={ICON_SIZE.xs} /> @{defaultTarget.name}
-                  </span>
-                  {otherActiveAgents.length === 0 && (
-                    <span className="field-hint">
-                      {hasReviewer
-                        ? 'Direct session — type @ to mention an agent.'
-                        : 'Direct session.'}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <span className="badge badge-warning badge-mono">No active agent</span>
-              )}
-            </div>
-
-            {otherActiveAgents.length > 0 && (
-              <div className="composer-quick-mentions" aria-label="Mention another agent">
-                <span className="composer-label">Mention:</span>
-                {otherActiveAgents.map((agent) => {
-                  const isMentioned = mentionedNameSet.has(agent.name.toLowerCase());
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      className={`composer-mention-pill${isMentioned ? ' is-mentioned' : ''}`}
-                      title={
-                        isMentioned
-                          ? `@${agent.name} is already mentioned`
-                          : `Insert @${agent.name}`
-                      }
-                      aria-pressed={isMentioned}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => insertMentionPill(agent.name)}
-                    >
-                      <AgentIcon name={agent.name} size={ICON_SIZE.xs} />
-                      <span>@{agent.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="composer-textarea-wrap">
-            {isMentionMenuOpen && (
-              <div
-                id={`mention-listbox-${task.id}`}
-                className="mention-autocomplete"
-                role="listbox"
-                aria-label="Mention an agent"
-              >
-                {mentionSuggestions.map((agent, idx) => {
-                  const isActive = idx === mentionActiveIndex;
-                  const isDefault = defaultTarget?.id === agent.id;
-                  return (
-                    <button
-                      key={agent.id}
-                      id={`mention-option-${task.id}-${agent.id}`}
-                      type="button"
-                      role="option"
-                      aria-selected={isActive}
-                      className={`mention-autocomplete-item${isActive ? ' active' : ''}`}
-                      onMouseEnter={() => setMentionActiveIndex(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyMentionSuggestion(agent);
-                      }}
-                    >
-                      <span className="mention-autocomplete-name">
-                        <AgentIcon name={agent.name} size={ICON_SIZE.xs} />
-                        <span>@{agent.name}</span>
-                      </span>
-                      <span className="mention-autocomplete-hint">
-                        {formatAgentMentionHint(agent, isDefault)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            <textarea
-              ref={textareaRef}
-              className="textarea composer-textarea"
-              placeholder={
-                defaultTarget
-                  ? `Message @${defaultTarget.name} directly — type @ to mention another agent`
-                  : 'Add an active agent to this project to start messaging...'
-              }
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded={isMentionMenuOpen}
-              aria-controls={isMentionMenuOpen ? `mention-listbox-${task.id}` : undefined}
-              aria-activedescendant={
-                isMentionMenuOpen && mentionSuggestions[mentionActiveIndex]
-                  ? `mention-option-${task.id}-${mentionSuggestions[mentionActiveIndex].id}`
-                  : undefined
-              }
-              value={body}
-              onChange={(e) => {
-                setDraftBody(e.target.value);
-                updateMentionQueryFromInput(e.target.value, e.target.selectionStart);
-              }}
-              onClick={(e) => {
-                const target = e.currentTarget;
-                updateMentionQueryFromInput(target.value, target.selectionStart);
-              }}
-              onKeyUp={(e) => {
-                if (
-                  e.key === 'ArrowDown' ||
-                  e.key === 'ArrowUp' ||
-                  e.key === 'Enter' ||
-                  e.key === 'Tab' ||
-                  e.key === 'Escape'
-                ) {
-                  return;
-                }
-                const target = e.currentTarget;
-                updateMentionQueryFromInput(target.value, target.selectionStart);
-              }}
-              onBlur={() => {
-                setMentionQuery(null);
-                setMentionActiveIndex(0);
-              }}
-              onKeyDown={handleKeyDown}
-            />
-          </div>
-
-          <div className="composer-footer">
-            <div className="composer-footer-left">
-              <span className="composer-hint">Enter to send · Shift+Enter for new line</span>
-            </div>
-
-            <div className="composer-footer-actions">
-              {activeRuns.some((r) => r.status === 'running') && (
-                <button
-                  type="button"
-                  className="btn"
-                  title="Cancel active run and send this message immediately"
-                  onClick={() => void handleSend(true)}
-                  disabled={sending || !body.trim()}
-                >
-                  <Square size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                  Interrupt &amp; Send
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleSend(false)}
-                disabled={sending || !body.trim()}
-              >
-                {sending ? (
-                  <Loader2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="spin" />
-                ) : (
-                  <Send size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                )}
-                {sending ? 'Sending...' : 'Send'}
-              </button>
-            </div>
-          </div>
-          </div>
-        </div>
-      )}
+      <TaskComposer
+        ref={composerRef}
+        projectId={projectId}
+        taskId={task.id}
+        isTaskDone={isTaskDone}
+        agents={agents}
+        primaryAgent={primaryAgent}
+        hasReviewer={hasReviewer}
+        hasRunningRun={activeRuns.some((r) => r.status === 'running')}
+        focusComposerToken={focusComposerToken}
+        reopeningTask={reopeningTask}
+        onReopenTask={onReopenTask}
+        onMessageSent={() => {
+          isNearBottomRef.current = true;
+        }}
+        onRefresh={onRefresh}
+        onError={onError}
+      />
     </div>
   );
 }
