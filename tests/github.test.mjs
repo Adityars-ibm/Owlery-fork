@@ -1051,10 +1051,9 @@ describe('server/github.ts', () => {
         assert.equal(prStatusEvents[0].projectId, project.id)
         assert.equal(prStatusEvents[0].payload.task_id, openPrTask.id)
 
-        const messages1 = db.listMessages(project.id, 20, undefined, openPrTask.id)
+        const messages1 = db.listMessages(project.id, 20, openPrTask.id)
         assert.equal(messages1.length, 2)
         assert.equal(messages1[0].author_type, 'system')
-        assert.equal(messages1[0].channel, 'user')
         assert.match(messages1[0].body, /CI failed on PR #42.*unit-tests/)
         assert.match(messages1[1].body, /Needs your approval: \*\*CI failed on PR #42\*\*/)
 
@@ -1068,7 +1067,7 @@ describe('server/github.ts', () => {
 
         // Poll 2 with identical snapshot: must NOT create duplicate message or approval
         await watcher.pollAll()
-        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, openPrTask.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
 
         // Poll 3 with a second failing check added while approval is still pending:
@@ -1091,7 +1090,7 @@ describe('server/github.ts', () => {
           ],
         })
         await watcher.pollAll()
-        assert.equal(db.listMessages(project.id, 20, undefined, openPrTask.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, openPrTask.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
       } finally {
         watcher.stop()
@@ -1140,14 +1139,14 @@ describe('server/github.ts', () => {
         assert.equal(approvals[0].next_agent, 'builder')
         assert.match(approvals[0].next_prompt, /Handle expired JWT gracefully\./)
 
-        const msgsAfterCr = db.listMessages(project.id, 20, undefined, task.id)
+        const msgsAfterCr = db.listMessages(project.id, 20, task.id)
         assert.equal(msgsAfterCr.length, 2)
         assert.match(msgsAfterCr[0].body, /Changes requested on PR #77/)
         assert.match(msgsAfterCr[1].body, /Needs your approval: \*\*Changes requested on PR #77\*\*/)
 
         // Re-poll same CHANGES_REQUESTED -> no duplicate
         await watcher.refreshTask(task.id)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
 
         // Now PR is merged
@@ -1160,7 +1159,7 @@ describe('server/github.ts', () => {
         })
         await watcher.refreshTask(task.id)
 
-        const msgsAfterMerge = db.listMessages(project.id, 20, undefined, task.id)
+        const msgsAfterMerge = db.listMessages(project.id, 20, task.id)
         assert.equal(msgsAfterMerge.length, 3)
         assert.equal(
           msgsAfterMerge[2].body,
@@ -1169,7 +1168,7 @@ describe('server/github.ts', () => {
 
         // Re-poll merged -> no duplicate merged notice
         await watcher.refreshTask(task.id)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 3)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 3)
       } finally {
         watcher.stop()
         db.close()
@@ -1205,7 +1204,7 @@ describe('server/github.ts', () => {
         assert.ok(cached)
         assert.equal(cached.number, 12)
         assert.equal(cached.error, 'gh: not a git repository')
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 0)
         assert.equal(db.listApprovals(project.id, 'pending').length, 0)
         assert.equal(events.filter((e) => e.type === 'task.pr_status').length, 1)
       } finally {
@@ -2007,7 +2006,7 @@ describe('server/github.ts', () => {
         // Poll 1: lint failed, build still pending -> no CI alert yet
         await watcher.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id, 'pending').length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 0)
 
         // Poll 2: unit-tests also fails, build still pending, AND CHANGES_REQUESTED arrives -> CR fires, CI still deferred
         currentSnapshot = makeSnapshot({
@@ -2207,7 +2206,7 @@ describe('server/github.ts', () => {
         const approvals1 = db.listApprovals(project.id, 'pending')
         assert.equal(approvals1.length, 1)
         assert.equal(approvals1[0].title, 'Changes requested on PR #448')
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
 
         // User rejects/approves the approval before server restart
         db.decideApproval(approvals1[0].id, {
@@ -2221,7 +2220,7 @@ describe('server/github.ts', () => {
         await watcher2.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id).length, 1)
         assert.equal(db.listApprovals(project.id, 'pending').length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
 
         // A genuinely newer CHANGES_REQUESTED review DOES trigger a new approval and system message
         currentSnapshot = makeSnapshot({
@@ -2242,7 +2241,7 @@ describe('server/github.ts', () => {
         await watcher2.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
         assert.equal(db.listApprovals(project.id).length, 2)
-        const msgsAfterRev2 = db.listMessages(project.id, 20, undefined, task.id)
+        const msgsAfterRev2 = db.listMessages(project.id, 20, task.id)
         assert.equal(msgsAfterRev2.length, 4)
         assert.match(msgsAfterRev2[2].body, /Changes requested on PR #448.*One more fix needed/)
         assert.match(
@@ -2297,7 +2296,7 @@ describe('server/github.ts', () => {
         const approvals1 = db.listApprovals(project.id, 'pending')
         assert.equal(approvals1.length, 1)
         assert.equal(approvals1[0].title, 'CI failed on PR #449')
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
 
         const persisted = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
         assert.equal(persisted?.failedKey, 'unit-tests')
@@ -2311,7 +2310,7 @@ describe('server/github.ts', () => {
         await watcher2.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id).length, 1)
         assert.equal(db.listApprovals(project.id, 'pending').length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
       } finally {
         watcher1.stop()
         watcher2.stop()
@@ -2370,7 +2369,7 @@ describe('server/github.ts', () => {
         await watcher.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id).length, 1)
         assert.equal(db.listApprovals(project.id, 'pending').length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 0)
 
         // Fingerprint must now be persisted so future new reviews DO trigger
         const persisted = JSON.parse(db.getTask(task.id)?.pr_watcher_state_json ?? 'null')
@@ -2394,7 +2393,7 @@ describe('server/github.ts', () => {
         })
         await watcher.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id, 'pending').length, 1)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 2)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 2)
       } finally {
         watcher.stop()
         db.close()
@@ -2459,7 +2458,7 @@ describe('server/github.ts', () => {
       try {
         await watcher.refreshTask(task.id)
         assert.equal(db.listApprovals(project.id, 'pending').length, 2)
-        assert.equal(db.listMessages(project.id, 20, undefined, task.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, task.id).length, 0)
       } finally {
         watcher.stop()
         db.close()
@@ -2799,13 +2798,13 @@ describe('server/github.ts', () => {
         await watcher.pollAll()
         assert.equal(watcher.getCachedStatus(extTask.id)?.isOwnPr, false)
         assert.equal(db.listApprovals(project.id).length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, extTask.id).length, 0)
         assert.equal(db.listNotifications().length, 0)
 
         // Merged transition must still notify
         snapshot = { ...snapshot, state: 'MERGED' }
         await watcher.pollAll()
-        const msgs = db.listMessages(project.id, 20, undefined, extTask.id)
+        const msgs = db.listMessages(project.id, 20, extTask.id)
         assert.equal(msgs.length, 1)
         assert.match(msgs[0].body, /PR #850 was merged/)
         const notifs = db.listNotifications()
@@ -2938,7 +2937,7 @@ describe('server/github.ts', () => {
         await watcher.pollAll()
         assert.equal(watcher.getCachedStatus(extTask.id)?.isOwnPr, null)
         assert.equal(db.listApprovals(project.id).length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, extTask.id).length, 0)
         assert.equal(db.listNotifications().length, 0)
       } finally {
         db.close()
@@ -3162,7 +3161,7 @@ describe('server/github.ts', () => {
         assert.equal(watcher.getCachedStatus(extTask.id)?.reviewRequestedFromMe, true)
         assert.equal(watcher.getCachedStatus(extTask.id)?.reReviewRequested, false)
         assert.equal(db.listNotifications().length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, extTask.id).length, 0)
 
         // 2. Reviewer submits CHANGES_REQUESTED (removed from reviewRequests)
         snapshot = makeSnapshot({
@@ -3189,7 +3188,7 @@ describe('server/github.ts', () => {
         assert.equal(watcher.getCachedStatus(extTask.id)?.reviewRequestedFromMe, false)
         assert.equal(watcher.getCachedStatus(extTask.id)?.reReviewRequested, false)
         assert.equal(db.listNotifications().length, 0)
-        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 0)
+        assert.equal(db.listMessages(project.id, 20, extTask.id).length, 0)
 
         // 3. Author pushes and re-requests reviewer-me
         snapshot = makeSnapshot({
@@ -3209,7 +3208,7 @@ describe('server/github.ts', () => {
         const notifs = db.listNotifications()
         assert.equal(notifs.length, 1)
         assert.equal(notifs[0].kind, 'pr_review_requested')
-        const msgs = db.listMessages(project.id, 20, undefined, extTask.id)
+        const msgs = db.listMessages(project.id, 20, extTask.id)
         assert.equal(msgs.length, 1)
         assert.match(msgs[0].body, /requested your re-review on PR #1058/)
         assert.match(msgs[0].body, /2222222/)
@@ -3217,7 +3216,7 @@ describe('server/github.ts', () => {
         // 4. Re-polling the same state emits no duplicates
         await watcher.pollAll()
         assert.equal(db.listNotifications().length, 1)
-        assert.equal(db.listMessages(project.id, 20, undefined, extTask.id).length, 1)
+        assert.equal(db.listMessages(project.id, 20, extTask.id).length, 1)
       } finally {
         db.close()
       }

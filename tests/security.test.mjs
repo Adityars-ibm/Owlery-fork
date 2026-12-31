@@ -134,7 +134,6 @@ describe('Security, Contracts & API optimizations', () => {
       const createdRun = app.db.createRun({
         project_id: proj.json.id,
         task_id: task.json.id,
-        actor_type: 'agent',
         actor_name: 'engineer',
         status: 'completed',
         prompt: 'VERY_LONG_PROMPT_PAYLOAD',
@@ -181,7 +180,6 @@ describe('Security, Contracts & API optimizations', () => {
           author_type: 'agent',
           author_name: 'builder',
           body: 'Linked message',
-          channel: 'agents',
           task_id: task.json.id,
           run_id: createdRun.id,
         }),
@@ -249,7 +247,6 @@ describe('Security, Contracts & API optimizations', () => {
         app.db.createRun({
           project_id: proj.id,
           task_id: task3.id,
-          actor_type: 'agent',
           actor_name: 'builder',
           status: 'completed',
           prompt: 'prior',
@@ -279,7 +276,7 @@ describe('Security, Contracts & API optimizations', () => {
         })
         assert.equal(decideExhausted.status, 200)
         assert.equal(decideExhausted.json.approval.status, 'approved')
-        const msgs3 = app.db.listMessages(proj.id, 20, undefined, task3.id)
+        const msgs3 = app.db.listMessages(proj.id, 20, task3.id)
         assert.ok(msgs3.some((m) => m.body.includes('Could not wake @builder')))
       },
       {

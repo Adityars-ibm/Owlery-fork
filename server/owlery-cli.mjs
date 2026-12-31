@@ -242,19 +242,12 @@ async function main() {
   if (command === 'post') {
     const body = positionals.join(' ').trim()
     if (!body) {
-      fail('Usage: owlery post "<message>" [--board user|agents] [--event <type>] [--thread <id>] [--task <id>]')
+      fail('Usage: owlery post "<message>" [--event <type>] [--thread <id>] [--task <id>]')
     }
     if (!agentName) {
       fail('Missing OWLERY_AGENT_NAME environment variable')
     }
 
-    let channel = flags.board ? String(flags.board).trim().toLowerCase() : ''
-    if (channel && channel !== 'user' && channel !== 'agents') {
-      fail(`Invalid --board value "${flags.board}" (expected "user" or "agents")`)
-    }
-    if (!channel) {
-      channel = /@[a-zA-Z0-9_-]+/.test(body) || flags.event ? 'agents' : 'user'
-    }
     const taskId =
       flags.task !== undefined
         ? String(flags.task).trim() || null
@@ -265,7 +258,6 @@ async function main() {
       author_type: 'agent',
       author_name: agentName,
       body,
-      channel,
       task_id: taskId,
       run_id: runId,
       event_type: flags.event || null,

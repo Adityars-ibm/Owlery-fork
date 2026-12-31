@@ -211,22 +211,6 @@ describe('Owlery HTTP E2E flow', () => {
         },
       ])
 
-      // Verify channel routing: user prompt -> user, builder handoff -> agents, reviewer reply (triggered from agents) -> agents
-      assert.deepEqual(
-        msgsRes.json.map((m) => m.channel),
-        ['user', 'agents', 'agents'],
-      )
-      const userBoardRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=user`)
-      assert.equal(userBoardRes.status, 200)
-      assert.deepEqual(userBoardRes.json.map((m) => m.author_name), ['user'])
-
-      const agentBoardRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=agents`)
-      assert.equal(agentBoardRes.status, 200)
-      assert.deepEqual(agentBoardRes.json.map((m) => m.author_name), ['builder', 'reviewer'])
-
-      const badChannelRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=invalid`)
-      assert.equal(badChannelRes.status, 400)
-
       const runsRes = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/runs`)
       assert.equal(runsRes.status, 200)
       assert.equal(runsRes.json.length, 2)
@@ -766,8 +750,8 @@ describe('Owlery HTTP E2E flow', () => {
 
       await app.bus.waitForIdle()
 
-      // Non-dispatching system notice posted on user board; architect has 0 runs
-      const msgsAfterSubmit = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=user`)
+      // Non-dispatching system notice posted; architect has 0 runs
+      const msgsAfterSubmit = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages`)
       assert.equal(msgsAfterSubmit.json.length, 1)
       assert.equal(msgsAfterSubmit.json[0].author_type, 'system')
       assert.match(msgsAfterSubmit.json[0].body, /Cache architecture brief/)
@@ -1214,8 +1198,8 @@ describe('Owlery HTTP E2E flow', () => {
       assert.equal(seen[1].agentName, 'reviewer')
       assert.equal(seen[1].args.includes('--disable-subagents'), true)
 
-      // 4. Both replies land directly in channel=user
-      const userMsgs = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)
+      // 4. Both replies land directly in task messages
+      const userMsgs = await requestJson(baseUrl, 'GET', `/api/projects/${projectId}/messages?taskId=${taskId}`)
       assert.ok(userMsgs.json.some((m) => m.author_name === 'engineer' && m.body.includes('Reply from engineer')))
       assert.ok(userMsgs.json.some((m) => m.author_name === 'reviewer' && m.body.includes('Reply from reviewer')))
 

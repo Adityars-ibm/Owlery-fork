@@ -21,31 +21,13 @@ export interface StoredUserProfile {
   updated_at: string | null
 }
 
-export interface PublicUserProfile {
-  handle: string | null
-  display_name: string
-  relay_url: string | null
-  has_relay_token: boolean
-  token_preview: string | null
-  registered_at: string | null
-  updated_at: string | null
-  configured: boolean
-  env_locked: boolean
-}
+import type {
+  PublicUserProfile,
+  SuggestedIdentity,
+  VerifyRelayResult,
+} from '../shared/types/profile.ts'
 
-export interface SuggestedIdentity {
-  handle: string
-  display_name: string
-}
-
-export interface VerifyRelayResult {
-  ok: boolean
-  connected: boolean
-  handle: string | null
-  display_name: string | null
-  relay_url: string | null
-  error: string | null
-}
+export type { PublicUserProfile, SuggestedIdentity, VerifyRelayResult }
 
 export interface ProfileStoreOptions {
   profilePath?: string

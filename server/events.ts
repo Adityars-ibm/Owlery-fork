@@ -1,8 +1,12 @@
+import { parseMentions, selectPrimaryTaskAgent } from '../shared/routing.ts'
+import type { SseEvent } from '../shared/types/events.ts'
+export { parseMentions }
+export type { SseEvent }
+
 import type {
   Agent,
   ApprovalKind,
   Message,
-  MessageChannel,
   OwleryDb,
   Run,
   Task,
@@ -58,15 +62,6 @@ function makeSyntheticEphemeralAgent(
     bob_cumulative_cost_usd: 0,
     created_at: new Date().toISOString(),
   }
-}
-
-export interface SseEvent {
-  type: string
-  projectId: string | null
-  payload?: unknown
-  taskId?: string | null
-  artifact?: unknown
-  artifactId?: string
 }
 
 export type PrStatusProvider = (
@@ -158,35 +153,6 @@ function extractTriggerPrompt(fullPrompt: string): string {
     return match[1].trim()
   }
   return fullPrompt
-}
-
-function selectPrimaryTaskAgent(agents: Agent[]): Agent | null {
-  const active = agents.filter((a) => a.status !== 'paused')
-  if (active.length === 0) return null
-  return (
-    active.find((a) => a.name.toLowerCase() === 'engineer') ??
-    active.find((a) => a.name.toLowerCase() === 'builder') ??
-    active[0] ??
-    null
-  )
-}
-
-export function parseMentions(body: string): string[] {
-  const stripped = body
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ')
-  const mentions: string[] = []
-  const seen = new Set<string>()
-  const regex = /(?:^|[\s([{"'.,;:!?])@([a-zA-Z0-9_-]+)/g
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(stripped)) !== null) {
-    const name = match[1].toLowerCase()
-    if (!seen.has(name)) {
-      seen.add(name)
-      mentions.push(name)
-    }
-  }
-  return mentions
 }
 
 export function createEventBus(options: EventBusOptions) {
@@ -480,7 +446,6 @@ export function createEventBus(options: EventBusOptions) {
     projectId: string,
     taskId: string | null,
     body: string,
-    channel: MessageChannel = 'user',
     runId?: string | null,
   ): Message {
     const msg = db.createMessage({
@@ -490,7 +455,6 @@ export function createEventBus(options: EventBusOptions) {
       author_type: 'system',
       author_name: 'owlery',
       body,
-      channel,
       event_type: null,
       mentions: [],
       hop_count: 0,
@@ -526,7 +490,6 @@ export function createEventBus(options: EventBusOptions) {
       task.project_id,
       task.id,
       `Needs your approval: **${approval.title}**. Review in the Needs You inbox.`,
-      'user',
     )
   }
 
@@ -567,7 +530,6 @@ export function createEventBus(options: EventBusOptions) {
         wf.project_id,
         wf.task_id,
         `Workflow "${wf.name}" paused: budget cap reached (${totalCost.toFixed(2)} / ${effectiveCap.toFixed(2)} Bobcoins).`,
-        'user',
       )
     }
     return updated
@@ -644,7 +606,7 @@ export function createEventBus(options: EventBusOptions) {
             last_error: reason,
           }) ?? wf
         emitTaskWorkflow(paused)
-        postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`, 'user')
+        postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`)
         return paused
       }
     }
@@ -681,7 +643,7 @@ export function createEventBus(options: EventBusOptions) {
       : defaultPromptLines.join('\n')
 
     if (handoffNotice) {
-      postSystemMessage(wf.project_id, wf.task_id, handoffNotice, 'user')
+      postSystemMessage(wf.project_id, wf.task_id, handoffNotice)
     }
 
     const available = getAvailableTaskBudget(task)
@@ -738,7 +700,6 @@ export function createEventBus(options: EventBusOptions) {
       wf.project_id,
       wf.task_id,
       `Workflow "${wf.name}" completed${summaryText}`,
-      'user',
     )
     promoteNextQueuedWorkflow(completed.task_id)
     return completed
@@ -764,7 +725,6 @@ export function createEventBus(options: EventBusOptions) {
       next.project_id,
       next.task_id,
       `Starting queued workflow "${next.name}"...`,
-      'user',
     )
     return startTaskWorkflow(taskId)
   }
@@ -857,7 +817,7 @@ export function createEventBus(options: EventBusOptions) {
     isResumed: boolean,
   ): Message[] {
     const messages = taskId
-      ? db.listMessages(projectId, 15, undefined, taskId)
+      ? db.listMessages(projectId, 15, taskId)
       : db.listMessages(projectId, 15)
     if (!isResumed) return messages
 
@@ -928,7 +888,6 @@ export function createEventBus(options: EventBusOptions) {
       project_id: agent.project_id,
       task_id: taskId,
       agent_id: agent.id,
-      actor_type: 'agent',
       actor_name: agent.name,
       trigger_message_id: triggerMessage?.id ?? null,
       status: 'queued',
@@ -998,7 +957,6 @@ export function createEventBus(options: EventBusOptions) {
       project_id: projectId,
       task_id: taskId,
       agent_id: null,
-      actor_type: 'agent',
       actor_name: opts.name,
       trigger_message_id: null,
       status: 'queued',
@@ -1150,7 +1108,6 @@ export function createEventBus(options: EventBusOptions) {
               author_type: 'system',
               author_name: 'System',
               body: `Worktree setup command failed: ${setupError}`,
-              channel: 'user',
               event_type: null,
               mentions: [],
               hop_count: 0,
@@ -1356,7 +1313,7 @@ export function createEventBus(options: EventBusOptions) {
           fallbackPrompt = buildPrompt({
             ...promptInput,
             recentMessages: item.taskId
-              ? db.listMessages(project.id, 15, undefined, item.taskId)
+              ? db.listMessages(project.id, 15, item.taskId)
               : db.listMessages(project.id, 15),
           })
           freshPrompt = resumeSessionId ? buildContinuationPrompt(promptInput) : fallbackPrompt
@@ -1398,10 +1355,6 @@ export function createEventBus(options: EventBusOptions) {
           }
         }
 
-        const streamChannel: MessageChannel = item.taskId
-          ? 'user'
-          : (item.triggerMessage?.channel ?? 'user')
-
         let lastDeltaText = ''
         let result
         try {
@@ -1428,7 +1381,6 @@ export function createEventBus(options: EventBusOptions) {
                   taskId: item.taskId,
                   agentId: isEphemeral ? null : agent.id,
                   agentName: agent.name,
-                  channel: streamChannel,
                   activity,
                 },
               })
@@ -1449,7 +1401,6 @@ export function createEventBus(options: EventBusOptions) {
                   taskId: item.taskId,
                   agentId: isEphemeral ? null : agent.id,
                   agentName: agent.name,
-                  channel: streamChannel,
                   text,
                   delta: incremental,
                   ...(reset ? { reset: true } : {}),
@@ -1650,7 +1601,6 @@ export function createEventBus(options: EventBusOptions) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Run failed for @${selfName}: ${result.error || 'Unknown error'} (see Runs tab for details)`,
-            channel: item.taskId ? 'user' : (item.triggerMessage?.channel ?? 'user'),
             event_type: null,
             mentions: [],
             hop_count: item.hopCount,
@@ -1660,15 +1610,6 @@ export function createEventBus(options: EventBusOptions) {
           const body = result.output.trim()
           const mentions = parseMentions(body)
           const projectAgents = db.listAgents(project.id)
-          const hasOtherAgentMention = mentions.some(
-            (m) => m !== selfLower && projectAgents.some((a) => a.name.toLowerCase() === m),
-          )
-          // Task Room replies always stream directly to user chat
-          const replyChannel: MessageChannel = item.taskId
-            ? 'user'
-            : hasOtherAgentMention || item.triggerMessage?.channel === 'agents'
-              ? 'agents'
-              : 'user'
 
           const hasRunMsgs = db.hasAgentMessageForRun(
             project.id,
@@ -1706,18 +1647,17 @@ export function createEventBus(options: EventBusOptions) {
             }
           }
 
-          const runUserMessages = runMessages.filter((m) => m.channel === 'user')
-          const lastUserMsg = runUserMessages.at(-1)
+          const lastAgentMsg = runMessages.at(-1)
           const normalizedBody = normalizeText(body)
-          const isDuplicateUserPost =
-            Boolean(lastUserMsg && normalizeText(lastUserMsg.body) === normalizedBody) ||
+          const isDuplicatePost =
+            Boolean(lastAgentMsg && normalizeText(lastAgentMsg.body) === normalizedBody) ||
             runApprovals.some(
               (a) =>
                 normalizeText(a.brief) === normalizedBody ||
                 normalizeText(a.title) === normalizedBody,
             )
 
-          if (!isDuplicateUserPost) {
+          if (!isDuplicatePost) {
             const replyMsg = db.createMessage({
               project_id: project.id,
               task_id: item.taskId,
@@ -1726,7 +1666,6 @@ export function createEventBus(options: EventBusOptions) {
               author_type: 'agent',
               author_name: selfName,
               body,
-              channel: replyChannel,
               event_type: null,
               mentions,
               hop_count: item.hopCount + 1,
@@ -1781,7 +1720,6 @@ export function createEventBus(options: EventBusOptions) {
               project.id,
               item.taskId,
               `Workflow "${currentWf.name}" failed at step ${wfCtx.stepIndex + 1} (${step.agent}): ${errMsg}`,
-              'user',
             )
             continue
           }
@@ -1858,7 +1796,6 @@ export function createEventBus(options: EventBusOptions) {
               project.id,
               item.taskId,
               `Needs your approval: **${approval.title}** (from ${selfName}). Review in the Needs You inbox.`,
-              'user',
             )
           } else {
             // gate === 'auto'
@@ -2044,7 +1981,6 @@ export function createEventBus(options: EventBusOptions) {
         author_type: 'system',
         author_name: 'owlery',
         body: `Loop guard halted dispatch after ${maxHops} hops (triggered by ${message.author_type}:${message.author_name}).`,
-        channel: message.channel,
         event_type: null,
         mentions: [],
         hop_count: message.hop_count,
@@ -2303,7 +2239,7 @@ export function createEventBus(options: EventBusOptions) {
       }) ?? wf
     emitTaskWorkflow(updated)
     if (reason?.trim()) {
-      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${cleanReason}`, 'user')
+      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${cleanReason}`)
     }
     return updated
   }
@@ -2458,7 +2394,6 @@ export function createEventBus(options: EventBusOptions) {
         wf.project_id,
         wf.task_id,
         `Workflow "${wf.name}" paused: max loops reached (${wf.loop_count}/${wf.max_loops}). Feedback was: ${cleanFeedback}`,
-        'user',
       )
       return paused
     }
@@ -2483,7 +2418,6 @@ export function createEventBus(options: EventBusOptions) {
       wf.project_id,
       wf.task_id,
       `Workflow "${wf.name}" sent back to step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}]: ${cleanFeedback}`,
-      'user',
     )
     const prompt = [
       `Revision requested for workflow "${wf.name}" step ${targetIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${wf.max_loops}].`,

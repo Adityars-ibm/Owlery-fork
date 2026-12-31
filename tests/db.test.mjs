@@ -221,30 +221,6 @@ describe('server/db.ts', () => {
         db.listMessages(p.id, 2).map((m) => m.id),
         [m2.id, m3.id],
       )
-
-      // Channel defaults to 'user' and listMessages filters by channel
-      assert.equal(m1.channel, 'user')
-      const m4 = db.createMessage({
-        project_id: p.id,
-        author_type: 'agent',
-        author_name: 'builder',
-        body: '@reviewer handoff',
-        channel: 'agents',
-        hop_count: 1,
-      })
-      assert.equal(m4.channel, 'agents')
-      assert.deepEqual(
-        db.listMessages(p.id, undefined, 'user').map((m) => m.id),
-        [m1.id, m2.id, m3.id],
-      )
-      assert.deepEqual(
-        db.listMessages(p.id, undefined, 'agents').map((m) => m.id),
-        [m4.id],
-      )
-      assert.deepEqual(
-        db.listMessages(p.id, 1, 'user').map((m) => m.id),
-        [m3.id],
-      )
     })
   })
 
@@ -393,11 +369,11 @@ describe('server/db.ts', () => {
       })
 
       assert.deepEqual(
-        db.listMessages(p.id, undefined, undefined, t1.id).map((m) => m.id),
+        db.listMessages(p.id, undefined, t1.id).map((m) => m.id),
         [t1Msg.id],
       )
       assert.deepEqual(
-        db.listMessages(p.id, undefined, undefined, null).map((m) => m.id),
+        db.listMessages(p.id, undefined, null).map((m) => m.id),
         [projMsg.id],
       )
       assert.deepEqual(
@@ -417,9 +393,9 @@ describe('server/db.ts', () => {
       assert.equal(db.deleteTask(t1.id), true)
       assert.equal(db.getTask(t1.id), null)
       assert.deepEqual(db.listTaskSessions(t1.id), [])
-      assert.deepEqual(db.listMessages(p.id, undefined, undefined, t1.id), [])
+      assert.deepEqual(db.listMessages(p.id, undefined, t1.id), [])
       assert.equal(db.getRun(runOnT1.id).task_id, null)
-      assert.equal(db.listMessages(p.id, undefined, undefined, t2.id).length, 1)
+      assert.equal(db.listMessages(p.id, undefined, t2.id).length, 1)
     })
   })
 
@@ -620,7 +596,6 @@ describe('server/db.ts', () => {
         project_id: p.id,
         task_id: t.id,
         agent_id: null,
-        actor_type: 'agent',
         actor_name: 'system-check',
         status: 'completed',
         prompt: 'check',
@@ -628,14 +603,12 @@ describe('server/db.ts', () => {
         cost_usd: 0.15,
       })
       assert.equal(detachedRun.agent_id, null)
-      assert.equal(detachedRun.actor_type, 'agent')
       assert.equal(detachedRun.actor_name, 'system-check')
 
       const workerRun = db.createRun({
         project_id: p.id,
         task_id: t.id,
         agent_id: a.id,
-        actor_type: 'agent',
         actor_name: 'engineer',
         status: 'running',
         prompt: 'build',
@@ -658,7 +631,6 @@ describe('server/db.ts', () => {
         project_id: p.id,
         task_id: t.id,
         agent_id: null,
-        actor_type: 'agent',
         status: 'running',
         prompt: 'in-flight',
       })

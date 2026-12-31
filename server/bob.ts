@@ -387,7 +387,6 @@ function formatMessages(messages: Message[], options: FormatMessagesOptions): st
   let totalChars = 0
   for (let i = candidates.length - 1; i >= 0; i -= 1) {
     const m = candidates[i]
-    const boardLabel = m.channel === 'agents' ? '[agent-board]' : '[user-board]'
     const eventSuffix = m.event_type ? ` [event:${m.event_type}]` : ''
     const hopSuffix = m.hop_count > 0 ? ` (hop ${m.hop_count})` : ''
     const perMsgLimit =
@@ -400,7 +399,7 @@ function formatMessages(messages: Message[], options: FormatMessagesOptions): st
       m.body.length > perMsgLimit
         ? `${m.body.slice(0, perMsgLimit)}… [truncated]`
         : m.body
-    const line = `[${m.created_at}] ${boardLabel} ${m.author_type}:${m.author_name}${eventSuffix}${hopSuffix}: ${body}`
+    const line = `[${m.created_at}] ${m.author_type}:${m.author_name}${eventSuffix}${hopSuffix}: ${body}`
     const addedLen = selected.length === 0 ? line.length : line.length + 1
     if (selected.length > 0 && totalChars + addedLen > maxTotalChars) {
       break
@@ -417,10 +416,9 @@ function formatTrigger(triggerMessage?: Message | null, promptOverride?: string 
     return [promptOverride.trim()]
   }
   if (triggerMessage) {
-    const boardLabel = triggerMessage.channel === 'agents' ? '[agent-board]' : '[user-board]'
     const eventInfo = triggerMessage.event_type ? ` [event:${triggerMessage.event_type}]` : ''
     return [
-      `Triggered by ${boardLabel} ${triggerMessage.author_type}:${triggerMessage.author_name}${eventInfo} (hop ${triggerMessage.hop_count}):`,
+      `Triggered by ${triggerMessage.author_type}:${triggerMessage.author_name}${eventInfo} (hop ${triggerMessage.hop_count}):`,
       triggerMessage.body,
     ]
   }
@@ -490,14 +488,14 @@ function collaborationInstructions(): string[] {
     `- Save private agent memory: \`owlery remember "<key>" "<content>"\``,
     `- Save shared project memory: \`owlery remember "<key>" "<content>" --shared\``,
     `- **Workflows**: Inspect saved templates with \`owlery workflow list\`, check status with \`owlery workflow status\`, or propose a workflow for user approval with \`owlery workflow propose (--template <id-or-name> | --name "<name>" --steps '<json>') [--prompt "<msg>"]\`.`,
-    `- **Status updates**: Optionally post short progress notes via \`owlery post "<msg>" --board user\`.`,
+    `- **Status updates**: Optionally post short progress notes via \`owlery post "<msg>"\`.`,
   ]
 }
 
 function continuationReminder(): string[] {
   return [
     `## Tools`,
-    `- \`owlery post "<msg>" --board user\` | \`owlery remember "<key>" "<content>" [--shared]\` | \`owlery ask "<title>" "<brief>"\` | \`owlery artifact create "<title>" --file <path> [--description "<summary>"]\` (publish artifacts via CLI & clean up temp files; do not write to \`~\` or run \`open\`; HTML/SVG is static/CSS-only)`,
+    `- \`owlery post "<msg>"\` | \`owlery remember "<key>" "<content>" [--shared]\` | \`owlery ask "<title>" "<brief>"\` | \`owlery artifact create "<title>" --file <path> [--description "<summary>"]\` (publish artifacts via CLI & clean up temp files; do not write to \`~\` or run \`open\`; HTML/SVG is static/CSS-only)`,
   ]
 }
 

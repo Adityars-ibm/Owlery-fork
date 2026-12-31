@@ -261,7 +261,6 @@ describe('server/bob.ts', () => {
           id: 'm1',
           project_id: 'p1',
           thread_id: null,
-          channel: 'user',
           author_type: 'user',
           author_name: 'user',
           body: 'Ship it',
@@ -274,7 +273,6 @@ describe('server/bob.ts', () => {
           id: 'm2',
           project_id: 'p1',
           thread_id: null,
-          channel: 'agents',
           author_type: 'agent',
           author_name: 'reviewer',
           body: '@builder LGTM',
@@ -288,10 +286,13 @@ describe('server/bob.ts', () => {
     })
 
     assert.match(prompt, /Resumed Session Update/)
-    assert.match(prompt, /\[user-board\]/)
-    assert.match(prompt, /\[agent-board\]/)
+    assert.match(prompt, /user:user: Ship it/)
+    assert.match(prompt, /agent:reviewer \(hop 1\): @builder LGTM/)
+    assert.doesNotMatch(prompt, /\[user-board\]/)
+    assert.doesNotMatch(prompt, /\[agent-board\]/)
     assert.match(prompt, /## Tools/)
-    assert.match(prompt, /--board user/)
+    assert.match(prompt, /owlery post "<msg>"/)
+    assert.doesNotMatch(prompt, /--board user/)
     assert.doesNotMatch(prompt, /--task-memory/)
     assert.doesNotMatch(prompt, /Task Orchestrator/i)
     assert.doesNotMatch(prompt, /## Report/)
@@ -356,7 +357,6 @@ describe('server/bob.ts', () => {
         id: `rm-${i}`,
         project_id: 'p1',
         thread_id: null,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: i === 4 ? `latest-${longBody}` : `old-${i}`,
@@ -1745,7 +1745,6 @@ describe('server/bob.ts', () => {
           id: 'real-1',
           project_id: 'p1',
           thread_id: null,
-          channel: 'user',
           author_type: 'user',
           author_name: 'user',
           body: 'Please also check edge case',
@@ -1778,7 +1777,6 @@ describe('server/bob.ts', () => {
         id: 'm1',
         project_id: 'p1',
         thread_id: null,
-        channel: 'agents',
         author_type: 'agent',
         author_name: 'reviewer',
         body: reviewerBody,
@@ -1791,7 +1789,6 @@ describe('server/bob.ts', () => {
         id: 'm2',
         project_id: 'p1',
         thread_id: null,
-        channel: 'agents',
         author_type: 'agent',
         author_name: 'builder',
         body: builderBody,
@@ -1804,7 +1801,6 @@ describe('server/bob.ts', () => {
         id: 'm3',
         project_id: 'p1',
         thread_id: null,
-        channel: 'user',
         author_type: 'user',
         author_name: 'reviewer',
         body: userReviewerBody,
@@ -2180,7 +2176,6 @@ describe('server/bob.ts', () => {
       id,
       project_id: 'p1',
       thread_id: null,
-      channel: author_type === 'user' ? 'user' : 'agents',
       author_type,
       author_name,
       body,

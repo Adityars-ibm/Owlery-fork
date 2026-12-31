@@ -581,8 +581,8 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(wf?.steps.every((s) => s.status === 'completed' && s.attempts === 1))
         assert.ok(events.some((e) => e.type === 'task_workflow.updated'))
 
-        // All Task Room outputs & handoff notices stream directly to 'user'.
-        const userMsgs = db.listMessages(project.id, undefined, 'user', task.id)
+        // All Task Room outputs & handoff notices stream directly to task messages.
+        const userMsgs = db.listMessages(project.id, undefined, task.id)
         for (const stepName of stepAgents) {
           assert.ok(
             userMsgs.some((m) => m.author_type === 'agent' && m.author_name === stepName),
@@ -854,7 +854,7 @@ describe('Workflow Engine & REST API', () => {
         assert.ok(engRuns[0].prompt.includes('Only modify src/widget.ts'))
 
         // Verify completion notice posted to user chat
-        const userMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?channel=user&taskId=${taskId}`)).json
+        const userMsgs = (await apiJson(appUrl, 'GET', `/api/projects/${projectId}/messages?taskId=${taskId}`)).json
         const completionMsgs = userMsgs.filter((m) => m.author_type === 'system' && m.body.includes('Workflow "Review Pipeline" completed'))
         assert.equal(completionMsgs.length, 1)
 
@@ -919,14 +919,14 @@ describe('Workflow Engine & REST API', () => {
         db.updateTaskWorkflow(wf.id, { status: 'paused', current_step_index: 0 })
         db.updateTask(task.id, { status: 'done' })
         const beforeWf = db.getTaskWorkflow(task.id)
-        const beforeMsgs = db.listMessages(project.id, undefined, undefined, task.id).length
+        const beforeMsgs = db.listMessages(project.id, undefined, task.id).length
 
         assert.throws(() => bus.advanceTaskWorkflow(task.id, 'note'), (err) => err.statusCode === 409)
         assert.throws(() => bus.skipTaskWorkflowStep(task.id), (err) => err.statusCode === 409)
         assert.throws(() => bus.sendBackTaskWorkflow(task.id, 0, 'fix'), (err) => err.statusCode === 409)
 
         assert.deepEqual(db.getTaskWorkflow(task.id), beforeWf)
-        assert.equal(db.listMessages(project.id, undefined, undefined, task.id).length, beforeMsgs)
+        assert.equal(db.listMessages(project.id, undefined, task.id).length, beforeMsgs)
       } finally {
         db.close()
       }
@@ -1658,7 +1658,6 @@ describe('Workflow Engine & REST API', () => {
       db.createMessage({
         project_id: project.id,
         task_id: task.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'SECRET_PRIOR_CHAT_MUST_NOT_LEAK_TO_EPHEMERAL',
@@ -1741,7 +1740,7 @@ describe('Workflow Engine & REST API', () => {
         assert.equal(db.getAgentByName(project.id, 'security-audit'), null)
 
         // Ephemeral step posted summary straight to Chat and recorded agent_id=null run
-        const userMsgs = db.listMessages(project.id, 20, 'user', task.id)
+        const userMsgs = db.listMessages(project.id, 20, task.id)
         assert.ok(userMsgs.some((m) => m.author_name === 'security-audit' && m.body.includes('security-audit finished cleanly.')))
         const ephRun = db.listRuns(project.id, task.id).find((r) => r.actor_name === 'security-audit')
         assert.ok(ephRun)

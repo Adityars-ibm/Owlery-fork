@@ -1227,7 +1227,6 @@ export function App() {
             id?: unknown;
             status?: unknown;
             agent_id?: unknown;
-            actor_type?: unknown;
             actor_name?: unknown;
             error?: unknown;
             project_id?: unknown;
@@ -1827,10 +1826,7 @@ export function App() {
     );
   }, [messages, activeProject, activeTask]);
 
-  const taskChatMessages = useMemo(
-    () => taskMessages.filter((m) => (m.channel ?? 'user') === 'user'),
-    [taskMessages]
-  );
+  const taskChatMessages = taskMessages;
 
   const taskApprovals = useMemo(() => {
     if (!activeProject || !activeTask) return [];
@@ -2412,7 +2408,6 @@ export function App() {
         try {
           const posted = await postMessage(projectId, {
             task_id: created.id,
-            channel: 'user',
             body: trimmedPrompt,
           });
           if (activeProjectIdRef.current === projectId) {
@@ -3076,7 +3071,6 @@ export function App() {
       try {
         const posted = await postMessage(activeProject.id, {
           task_id: task.id,
-          channel: 'user',
           body: promptLines.join('\n\n'),
         });
         if (activeProjectIdRef.current === activeProject.id) {

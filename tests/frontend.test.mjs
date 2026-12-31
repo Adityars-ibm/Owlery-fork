@@ -763,14 +763,14 @@ test('ProjectSettings: Worktree & Environment section, validation, and payload w
 
 test('ProjectBoard: myPrs promotion, queue filters, deduplication, badges, and workflow defaults', () => {
   const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
-  const apiSrc = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
+  const githubTypesSrc = readFileSync(new URL('../shared/types/github.ts', import.meta.url), 'utf8');
 
   // API contract extensions
-  assert.match(apiSrc, /ciSummary\?:\s*CiSummary;/);
-  assert.match(apiSrc, /failedCheckCount\?:\s*number;/);
-  assert.match(apiSrc, /pendingCheckCount\?:\s*number;/);
-  assert.match(apiSrc, /mergeable\?:\s*string \| null;/);
-  assert.match(apiSrc, /myPrs\?:\s*GitHubPullRequest\[\];/);
+  assert.match(githubTypesSrc, /ciSummary\?:\s*CiSummary\b/);
+  assert.match(githubTypesSrc, /failedCheckCount\?:\s*number\b/);
+  assert.match(githubTypesSrc, /pendingCheckCount\?:\s*number\b/);
+  assert.match(githubTypesSrc, /mergeable\?:\s*string \| null\b/);
+  assert.match(githubTypesSrc, /myPrs\??:\s*GitHubPullRequest\[\]/);
 
   // Extract and execute shouldPromoteMyPr from ProjectBoard.tsx
   const sf = ts.createSourceFile(

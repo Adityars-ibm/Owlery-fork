@@ -39,6 +39,7 @@ import {
   type Run,
   type Task,
 } from './api';
+import { parseMentions, selectPrimaryTaskAgent } from '../shared/routing';
 import { Markdown } from './Markdown';
 import { getBudgetGuardrailStats, validateBudgetCeiling } from './guardrailUtils';
 import './ux-enhancements.css';
@@ -172,24 +173,6 @@ function extractFailedAgentName(body: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-function parseMentions(body: string): string[] {
-  const stripped = body
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ');
-  const mentions: string[] = [];
-  const seen = new Set<string>();
-  const regex = /(?:^|[\s([{"'.,;:!?])@([a-zA-Z0-9_-]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(stripped)) !== null) {
-    const name = match[1].toLowerCase();
-    if (!seen.has(name)) {
-      seen.add(name);
-      mentions.push(name);
-    }
-  }
-  return mentions;
-}
-
 interface MentionQueryState {
   start: number;
   end: number;
@@ -219,18 +202,6 @@ function formatAgentMentionHint(agent: Agent, isDefault: boolean): string {
   return parts.join(' · ');
 }
 
-function pickPrimaryAgent(agents: Agent[]): Agent | null {
-  return (
-    agents.find((a) => a.name.toLowerCase() === 'engineer' && a.status !== 'paused') ??
-    agents.find((a) => a.name.toLowerCase() === 'builder' && a.status !== 'paused') ??
-    agents.find((a) => a.status !== 'paused') ??
-    agents.find((a) => a.name.toLowerCase() === 'engineer') ??
-    agents.find((a) => a.name.toLowerCase() === 'builder') ??
-    agents[0] ??
-    null
-  );
-}
-
 export function Board({
   projectId,
   projectPath,
@@ -255,7 +226,10 @@ export function Board({
 }: BoardProps) {
   const isTaskDone = task.status === 'done';
   const draftKey = task.id;
-  const primaryAgent = useMemo(() => pickPrimaryAgent(agents), [agents]);
+  const primaryAgent = useMemo(
+    () => selectPrimaryTaskAgent(agents, { fallbackToPaused: true }),
+    [agents]
+  );
   const hasReviewer = useMemo(
     () => agents.some((a) => a.name.toLowerCase() === 'reviewer'),
     [agents]
@@ -791,7 +765,6 @@ export function Board({
       await postMessage(projectId, {
         body: trimmed,
         task_id: task.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         event_type: null,
@@ -848,7 +821,7 @@ export function Board({
   };
 
   return (
-    <div className="board-layout board-channel-user">
+    <div className="board-layout">
       {activeRuns.length > 0 && !isTaskDone && (
         <div className="working-bar" role="status" aria-live="polite">
           <span className="working-bar-label">Currently working:</span>

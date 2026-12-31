@@ -272,7 +272,7 @@ describe('server/events.ts', () => {
     })
   })
 
-  it('routes @peer replies to agents board, final replies to user board, and resumes saved session', async () => {
+  it('dispatches @peer mentions, posts replies, and resumes saved session', async () => {
     await withTempEnv(async (db) => {
       const p = db.createProject({ name: 'Channels', path: '/tmp/channels' })
       const alpha = db.createAgent({ project_id: p.id, name: 'alpha', role_prompt: 'Alpha' })
@@ -336,15 +336,13 @@ describe('server/events.ts', () => {
       const msgs = db.listMessages(p.id)
       const alphaReply = msgs.find((m) => m.author_name === 'alpha')
       const betaReply = msgs.find((m) => m.author_name === 'beta')
-      assert.equal(alphaReply.channel, 'agents')
-      // Triggered from the agents board, so beta's reply stays on the agents board
-      assert.equal(betaReply.channel, 'agents')
+      assert.ok(alphaReply)
+      assert.ok(betaReply)
       assert.equal(db.getAgent(alpha.id).bob_session_id, 'sess-alpha-1')
 
-      // Triggered from the user board with no peer mention -> reply routes to user board
+      // Direct mention dispatches and posts reply
       const userDirect = db.createMessage({
         project_id: p.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: '@beta give a quick user summary',
@@ -357,9 +355,9 @@ describe('server/events.ts', () => {
         .listMessages(p.id)
         .filter((m) => m.author_name === 'beta')
         .at(-1)
-      assert.equal(betaUserReply.channel, 'user')
+      assert.ok(betaUserReply)
 
-      // Second run for alpha (manual wake, no trigger) resumes sess-alpha-1 and posts final reply to user board
+      // Second run for alpha (manual wake, no trigger) resumes sess-alpha-1 and posts final reply
       bus.wakeAgent(alpha.id, 'Follow-up check')
       await bus.waitForIdle()
 
@@ -367,7 +365,7 @@ describe('server/events.ts', () => {
         .listMessages(p.id)
         .filter((m) => m.author_name === 'alpha')
         .at(-1)
-      assert.equal(alphaSecondReply.channel, 'user')
+      assert.ok(alphaSecondReply)
 
       const alphaCalls = seenCalls.filter((c) => c.agent === 'alpha')
       assert.equal(alphaCalls.length, 2)
@@ -468,9 +466,9 @@ describe('server/events.ts', () => {
       // PR URL auto-captured on Task A
       assert.equal(db.getTask(tA.id).pr_url, 'https://github.com/org/repo/pull/42')
 
-      // Task Room outputs stream directly to User Chat
-      assert.equal(db.listMessages(p.id, undefined, 'user', tA.id).filter((m) => m.author_name === 'builder').length, 1)
-      assert.equal(db.listMessages(p.id, undefined, 'user', tB.id).filter((m) => m.author_name === 'builder').length, 1)
+      // Task Room outputs stream directly to task messages
+      assert.equal(db.listMessages(p.id, undefined, tA.id).filter((m) => m.author_name === 'builder').length, 1)
+      assert.equal(db.listMessages(p.id, undefined, tB.id).filter((m) => m.author_name === 'builder').length, 1)
 
       // Completed tasks reject wakeAgent and skip dispatch
       db.updateTask(tA.id, { status: 'done', closed_at: new Date().toISOString() })
@@ -515,7 +513,7 @@ describe('server/events.ts', () => {
       bus.wakeAgent(researcher.id, 'check logs', task.id)
       await bus.waitForIdle()
 
-      const msgs = db.listMessages(p.id, undefined, 'user', task.id)
+      const msgs = db.listMessages(p.id, undefined, task.id)
       const notice = msgs.find((m) => m.author_type === 'system')
       assert.ok(notice, 'expected system failure notice on user board')
       assert.match(notice.body, /Run failed for @researcher/)
@@ -616,7 +614,6 @@ describe('server/events.ts', () => {
         taskId: task.id,
         agentId: a.id,
         agentName: 'builder',
-        channel: 'user',
         activity: 'Reading index.ts',
       })
     })
@@ -660,7 +657,6 @@ describe('server/events.ts', () => {
         taskId: task.id,
         agentId: a.id,
         agentName: 'builder',
-        channel: 'user',
         text: 'Hello world',
         delta: 'world',
       })
@@ -686,10 +682,9 @@ describe('server/events.ts', () => {
             if (input.agent.name === 'alpha') {
               alphaRuns += 1
               if (alphaRuns === 1) {
-                // Simulate `owlery post "Final summary\nline 2" --board user` during run
+                // Simulate `owlery post "Final summary\nline 2"` during run
                 db.createMessage({
                   project_id: p.id,
-                  channel: 'user',
                   author_type: 'agent',
                   author_name: 'alpha',
                   body: 'Final summary\nline 2',
@@ -704,10 +699,9 @@ describe('server/events.ts', () => {
                 }
               }
               if (alphaRuns === 2) {
-                // Simulate `owlery post "@beta check this" --board agents` during run
+                // Simulate `owlery post "@beta check this"` during run
                 const handoff = db.createMessage({
                   project_id: p.id,
-                  channel: 'agents',
                   author_type: 'agent',
                   author_name: 'alpha',
                   body: '@beta check this',
@@ -745,11 +739,11 @@ describe('server/events.ts', () => {
         },
       })
 
-      // 1. Duplicate user board post skipped
+      // 1. Duplicate post skipped
       bus.wakeAgent(alpha.id, 'Produce summary')
       await bus.waitForIdle()
-      const userMsgsAfter1 = db.listMessages(p.id, undefined, 'user')
-      assert.equal(userMsgsAfter1.length, 1, 'should not duplicate user message already posted during run')
+      const userMsgsAfter1 = db.listMessages(p.id)
+      assert.equal(userMsgsAfter1.length, 1, 'should not duplicate message already posted during run')
 
       // 2. Already-notified @beta is excluded from second wakeup, while @gamma still wakes once
       wokenAgents.length = 0
@@ -759,10 +753,10 @@ describe('server/events.ts', () => {
       assert.equal(wokenAgents.filter((n) => n === 'gamma').length, 1, 'gamma should still wake once')
 
       // 3. Final reply matching approval brief is skipped
-      const userCountBefore3 = db.listMessages(p.id, undefined, 'user').length
+      const userCountBefore3 = db.listMessages(p.id).length
       bus.wakeAgent(alpha.id, 'Submit approval')
       await bus.waitForIdle()
-      assert.equal(db.listMessages(p.id, undefined, 'user').length, userCountBefore3)
+      assert.equal(db.listMessages(p.id).length, userCountBefore3)
     })
   })
 
@@ -863,7 +857,6 @@ describe('server/events.ts', () => {
       const m1 = db.createMessage({
         project_id: p1.id,
         task_id: t1.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'Please implement caching',
@@ -876,7 +869,6 @@ describe('server/events.ts', () => {
       const m2 = db.createMessage({
         project_id: p1.id,
         task_id: t1.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'Check this @reviewer please',
@@ -894,7 +886,6 @@ describe('server/events.ts', () => {
       const m3 = db.createMessage({
         project_id: p2.id,
         task_id: t2.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'Fix bug',
@@ -912,7 +903,6 @@ describe('server/events.ts', () => {
       const m4 = db.createMessage({
         project_id: p3.id,
         task_id: t3.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'Run checks',
@@ -929,8 +919,8 @@ describe('server/events.ts', () => {
         { projectId: p3.id, taskId: t3.id, agent: 'qa' },
       ])
 
-      // Replies land directly in channel='user'
-      const userMsgs = db.listMessages(p1.id, 20, 'user', t1.id)
+      // Replies land directly in task messages
+      const userMsgs = db.listMessages(p1.id, 20, t1.id)
       assert.ok(userMsgs.some((m) => m.author_name === 'engineer' && m.body === 'Handled by engineer'))
       assert.ok(userMsgs.some((m) => m.author_name === 'reviewer' && m.body === 'Handled by reviewer'))
     })
@@ -974,7 +964,7 @@ describe('server/events.ts', () => {
       await bus.waitForIdle()
 
       assert.equal(db.getTaskSession(task.id, builder.id).cumulative_cost_usd, 1.25)
-      const workerRuns = db.listRuns(p.id, task.id).filter((r) => r.actor_type === 'agent')
+      const workerRuns = db.listRuns(p.id, task.id)
       assert.ok(Math.abs(workerRuns.reduce((s, r) => s + r.cost_usd, 0) - 1.25) < 1e-9)
 
       // $0 max-cost abort rotates (deletes) the worker session
@@ -1072,7 +1062,6 @@ describe('server/events.ts', () => {
         project_id: p.id,
         task_id: task.id,
         agent_id: agent.id,
-        actor_type: 'agent',
         actor_name: 'reviewer',
         status: 'running',
         prompt: 'stuck',
@@ -1100,7 +1089,6 @@ describe('server/events.ts', () => {
         project_id: p.id,
         task_id: task.id,
         agent_id: agent.id,
-        actor_type: 'agent',
         actor_name: 'reviewer',
         status: 'running',
         prompt: 'stuck-live',
@@ -1127,7 +1115,6 @@ describe('server/events.ts', () => {
         project_id: p.id,
         task_id: task.id,
         agent_id: agent.id,
-        actor_type: 'agent',
         actor_name: 'reviewer',
         status: 'queued',
         prompt: 'queued-step',
@@ -1233,7 +1220,6 @@ describe('server/events.ts', () => {
         project_id: p.id,
         task_id: openTask.id,
         agent_id: a.id,
-        actor_type: 'agent',
         status: 'queued',
         prompt: 'stale queued',
       })
@@ -1504,7 +1490,6 @@ describe('server/events.ts', () => {
       const m = db.createMessage({
         project_id: p.id,
         task_id: task.id,
-        channel: 'user',
         author_type: 'user',
         author_name: 'user',
         body: 'Switch course',

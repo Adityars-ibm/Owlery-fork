@@ -3,56 +3,64 @@ import type { SQLInputValue, StatementSync } from 'node:sqlite'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import type {
+  Agent,
+  AgentStatus,
+  Approval,
+  ApprovalKind,
+  ApprovalStatus,
+  Memory,
+  Message,
+  MessageAuthorType,
+  Notification,
+  NotificationKind,
+  Project,
+  ResetProjectDeletedCounts,
+  ResetProjectOptions,
+  Run,
+  RunStatus,
+  Task,
+  TaskArtifact,
+  TaskArtifactSummary,
+  TaskSession,
+  TaskStatus,
+  TaskWorkflow,
+  TaskWorkflowStatus,
+  TaskWorkflowStepState,
+  TaskWorkflowStepStatus,
+  Workflow,
+  WorkflowStepDef,
+  WorkflowStepGate,
+} from '../shared/types/domain.ts'
 
-export type AgentStatus = 'idle' | 'running' | 'paused'
-export type MessageAuthorType = 'user' | 'agent' | 'system'
-export type MessageChannel = 'user' | 'agents'
-export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
-export type TaskStatus = 'open' | 'done'
-export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
-export type WorkflowStepGate = 'auto' | 'approval'
-export type TaskWorkflowStatus =
-  | 'idle'
-  | 'queued'
-  | 'running'
-  | 'paused'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-export type TaskWorkflowStepStatus =
-  | 'pending'
-  | 'running'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'skipped'
-export type RunActorType = 'agent'
-export type ApprovalKind = 'standard' | 'guardrail_budget' | 'workflow_proposal'
-
-export type NotificationKind =
-  | 'pr_merged'
-  | 'pr_closed'
-  | 'pr_ci_failed'
-  | 'pr_changes_requested'
-  | 'pr_comment'
-  | 'pr_review_requested'
-  | 'approval_requested'
-  | 'run_completed'
-  | 'run_failed'
-
-export interface Notification {
-  id: string
-  project_id: string
-  task_id: string | null
-  kind: NotificationKind
-  title: string
-  body: string
-  metadata_json: string | null
-  dedupe_key: string | null
-  read_at: string | null
-  dismissed_at: string | null
-  created_at: string
+export type {
+  Agent,
+  AgentStatus,
+  Approval,
+  ApprovalKind,
+  ApprovalStatus,
+  Memory,
+  Message,
+  MessageAuthorType,
+  Notification,
+  NotificationKind,
+  Project,
+  ResetProjectDeletedCounts,
+  ResetProjectOptions,
+  Run,
+  RunStatus,
+  Task,
+  TaskArtifact,
+  TaskArtifactSummary,
+  TaskSession,
+  TaskStatus,
+  TaskWorkflow,
+  TaskWorkflowStatus,
+  TaskWorkflowStepState,
+  TaskWorkflowStepStatus,
+  Workflow,
+  WorkflowStepDef,
+  WorkflowStepGate,
 }
 
 export interface CreateNotificationInput {
@@ -73,27 +81,6 @@ export interface ListNotificationsOptions {
   limit?: number
 }
 
-export interface WorkflowStepDef {
-  agent: string
-  instruction?: string
-  gate: WorkflowStepGate
-  ephemeral?: boolean
-  role_prompt?: string
-  fresh_session?: boolean
-}
-
-export interface Workflow {
-  id: string
-  project_id: string
-  name: string
-  description: string
-  max_loops: number
-  max_cost_usd: number | null
-  steps: WorkflowStepDef[]
-  created_at: string
-  updated_at: string
-}
-
 export interface CreateWorkflowInput {
   project_id: string
   name: string
@@ -109,37 +96,6 @@ export interface UpdateWorkflowInput {
   max_loops?: number
   max_cost_usd?: number | null
   steps?: WorkflowStepDef[]
-}
-
-export interface TaskWorkflowStepState {
-  agent: string
-  instruction?: string
-  gate: WorkflowStepGate
-  ephemeral?: boolean
-  role_prompt?: string
-  fresh_session?: boolean
-  status: TaskWorkflowStepStatus
-  run_id?: string | null
-  summary?: string | null
-  attempts: number
-}
-
-export interface TaskWorkflow {
-  id: string
-  project_id: string
-  task_id: string
-  workflow_id: string | null
-  name: string
-  status: TaskWorkflowStatus
-  current_step_index: number
-  loop_count: number
-  max_loops: number
-  max_cost_usd: number | null
-  steps: TaskWorkflowStepState[]
-  last_error: string | null
-  created_at: string
-  updated_at: string
-  completed_at: string | null
 }
 
 export interface CreateTaskWorkflowInput {
@@ -168,122 +124,6 @@ export interface UpdateTaskWorkflowInput {
   last_error?: string | null
   completed_at?: string | null
 }
-
-export interface Project {
-  id: string
-  name: string
-  path: string
-  description: string
-  github_issues_repo: string | null
-  github_queue_limit: number | null
-  worktree_setup_command: string | null
-  created_at: string
-}
-
-export interface Agent {
-  id: string
-  project_id: string
-  name: string
-  role_prompt: string
-  subscriptions: string[]
-  status: AgentStatus
-  max_turns: number | null
-  max_cost_usd: number | null
-  allow_mcp: boolean
-  bob_session_id: string | null
-  bob_cumulative_cost_usd: number
-  created_at: string
-}
-
-export interface Memory {
-  id: string
-  project_id: string
-  agent_id: string | null
-  key: string
-  content: string
-  updated_at: string
-}
-
-export interface Message {
-  id: string
-  project_id: string
-  task_id: string | null
-  run_id: string | null
-  thread_id: string | null
-  author_type: MessageAuthorType
-  author_name: string
-  body: string
-  channel: MessageChannel
-  event_type: string | null
-  mentions: string[]
-  hop_count: number
-  created_at: string
-}
-
-export interface Run {
-  id: string
-  project_id: string
-  task_id: string | null
-  agent_id: string | null
-  actor_type: RunActorType
-  actor_name: string
-  trigger_message_id: string | null
-  status: RunStatus
-  prompt: string
-  output: string
-  error: string | null
-  cost_usd: number
-  max_turns_override: number | null
-  max_cost_override_usd: number | null
-  started_at: string
-  finished_at: string | null
-}
-
-export interface Task {
-  id: string
-  project_id: string
-  title: string
-  description: string
-  scope: string
-  status: TaskStatus
-  branch_name: string | null
-  worktree_path: string | null
-  pr_url: string | null
-  pr_comments_seen_at: string | null
-  pr_watcher_state_json: string | null
-  source_url: string | null
-  max_cost_usd: number | null
-  created_at: string
-  closed_at: string | null
-}
-
-export interface TaskSession {
-  task_id: string
-  agent_id: string
-  bob_session_id: string
-  cumulative_cost_usd: number
-  last_pr_head_sha: string | null
-  updated_at: string
-}
-
-export interface TaskArtifact {
-  id: string
-  task_id: string
-  project_id: string
-  artifact_id: string | null
-  title: string
-  description: string
-  media_type: string
-  content: string
-  is_base64: boolean
-  size_bytes: number
-  agent_name: string | null
-  run_id: string | null
-  created_at: string
-  updated_at: string
-}
-
-export type TaskArtifactSummary = Omit<TaskArtifact, 'content'>
 
 export interface CreateTaskArtifactInput {
   project_id: string
@@ -329,26 +169,6 @@ export interface UpdateTaskInput {
   closed_at?: string | null
 }
 
-export interface Approval {
-  id: string
-  project_id: string
-  task_id: string | null
-  agent_id: string | null
-  agent_name: string
-  kind: ApprovalKind
-  title: string
-  brief: string
-  next_agent: string | null
-  next_prompt: string | null
-  next_event: string | null
-  workflow_step_index: number | null
-  payload_json: string | null
-  status: ApprovalStatus
-  decision_note: string | null
-  created_at: string
-  decided_at: string | null
-}
-
 export interface CreateApprovalInput {
   project_id: string
   task_id?: string | null
@@ -384,22 +204,6 @@ export interface UpdateProjectInput {
   github_issues_repo?: string | null
   github_queue_limit?: number | null
   worktree_setup_command?: string | null
-}
-
-export interface ResetProjectOptions {
-  includeAgentsAndWorkflows?: boolean
-}
-
-export interface ResetProjectDeletedCounts {
-  tasks: number
-  task_workflows: number
-  task_sessions: number
-  messages: number
-  runs: number
-  approvals: number
-  memories: number
-  agents: number
-  workflows: number
 }
 
 export interface CreateAgentInput {
@@ -448,7 +252,6 @@ export interface CreateMessageInput {
   author_type: MessageAuthorType
   author_name: string
   body: string
-  channel?: MessageChannel
   event_type?: string | null
   mentions?: string[]
   hop_count?: number
@@ -458,7 +261,6 @@ export interface CreateRunInput {
   project_id: string
   task_id?: string | null
   agent_id?: string | null
-  actor_type?: RunActorType
   actor_name?: string
   trigger_message_id?: string | null
   status?: RunStatus
@@ -670,7 +472,6 @@ function toMessage(row: Record<string, unknown>): Message {
   const rawAuthorType = String(row.author_type)
   const author_type: MessageAuthorType =
     rawAuthorType === 'agent' || rawAuthorType === 'system' ? rawAuthorType : 'user'
-  const channel: MessageChannel = row.channel === 'agents' ? 'agents' : 'user'
   return {
     id: String(row.id),
     project_id: String(row.project_id),
@@ -680,7 +481,6 @@ function toMessage(row: Record<string, unknown>): Message {
     author_type,
     author_name: String(row.author_name),
     body: String(row.body),
-    channel,
     event_type:
       row.event_type === null || row.event_type === undefined ? null : String(row.event_type),
     mentions: parseJsonStringArray(row.mentions),
@@ -698,7 +498,6 @@ function toRun(row: Record<string, unknown>): Run {
     rawStatus === 'cancelled'
       ? rawStatus
       : 'queued'
-  const actor_type: RunActorType = 'agent'
   const agent_id =
     row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id)
   return {
@@ -706,7 +505,6 @@ function toRun(row: Record<string, unknown>): Run {
     project_id: String(row.project_id),
     task_id: row.task_id === null || row.task_id === undefined ? null : String(row.task_id),
     agent_id,
-    actor_type,
     actor_name: typeof row.actor_name === 'string' ? row.actor_name : '',
     trigger_message_id:
       row.trigger_message_id === null || row.trigger_message_id === undefined
@@ -1593,14 +1391,12 @@ export function createDb(dbPath?: string) {
       WHERE status IN ('idle', 'running', 'paused', 'waiting_approval');
     CREATE INDEX IF NOT EXISTS idx_messages_project_task_created
       ON messages (project_id, task_id, created_at);
-    CREATE INDEX IF NOT EXISTS idx_messages_project_channel_task_created
-      ON messages (project_id, channel, task_id, created_at);
+    DROP INDEX IF EXISTS idx_messages_project_channel_task_created;
     CREATE INDEX IF NOT EXISTS idx_messages_run_id
       ON messages (run_id);
     CREATE INDEX IF NOT EXISTS idx_runs_project_task_started
       ON runs (project_id, task_id, started_at);
-    CREATE INDEX IF NOT EXISTS idx_runs_task_actor
-      ON runs (task_id, actor_type);
+    DROP INDEX IF EXISTS idx_runs_task_actor;
     CREATE INDEX IF NOT EXISTS idx_approvals_project_status_created
       ON approvals (project_id, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_approvals_task_kind_status
@@ -2463,16 +2259,11 @@ export function createDb(dbPath?: string) {
   function listMessages(
     projectId: string,
     limit?: number,
-    channel?: MessageChannel,
     taskId?: string | null,
   ): Message[] {
     const conditions: string[] = ['project_id = ?']
     const params: SQLInputValue[] = [projectId]
 
-    if (channel === 'user' || channel === 'agents') {
-      conditions.push('channel = ?')
-      params.push(channel)
-    }
     if (taskId === null) {
       conditions.push('task_id IS NULL')
     } else if (typeof taskId === 'string') {
@@ -2619,7 +2410,6 @@ export function createDb(dbPath?: string) {
     const task_id = input.task_id ?? null
     const run_id = input.run_id ?? null
     const thread_id = input.thread_id ?? null
-    const channel: MessageChannel = input.channel === 'agents' ? 'agents' : 'user'
     const event_type = input.event_type ? input.event_type.trim() || null : null
     const mentions = normalizeStringList(
       Array.isArray(input.mentions)
@@ -2630,8 +2420,8 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO messages
-        (id, project_id, task_id, run_id, thread_id, author_type, author_name, body, channel, event_type, mentions, hop_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, task_id, run_id, thread_id, author_type, author_name, body, event_type, mentions, hop_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       task_id,
@@ -2640,7 +2430,6 @@ export function createDb(dbPath?: string) {
       input.author_type,
       input.author_name,
       input.body,
-      channel,
       event_type,
       JSON.stringify(mentions),
       hop_count,
@@ -2655,7 +2444,6 @@ export function createDb(dbPath?: string) {
       author_type: input.author_type,
       author_name: input.author_name,
       body: input.body,
-      channel,
       event_type,
       mentions,
       hop_count,
@@ -2686,7 +2474,7 @@ export function createDb(dbPath?: string) {
 
   function listRunSummaries(projectId: string, taskId?: string | null): Run[] {
     const cols =
-      "id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, '' AS prompt, '' AS output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at"
+      "id, project_id, task_id, agent_id, actor_name, trigger_message_id, status, '' AS prompt, '' AS output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at"
     if (taskId === null) {
       return allRows(
         `SELECT ${cols} FROM runs WHERE project_id = ? AND task_id IS NULL ORDER BY started_at DESC, rowid DESC`,
@@ -2715,7 +2503,6 @@ export function createDb(dbPath?: string) {
     const id = crypto.randomUUID()
     const task_id = input.task_id ?? null
     const agent_id = input.agent_id ?? null
-    const actor_type: RunActorType = 'agent'
     const actor_name = input.actor_name?.trim() || ''
     const started_at = input.started_at ?? new Date().toISOString()
     const status: RunStatus = input.status ?? 'queued'
@@ -2735,13 +2522,12 @@ export function createDb(dbPath?: string) {
 
     runSql(
       `INSERT INTO runs
-        (id, project_id, task_id, agent_id, actor_type, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, task_id, agent_id, actor_name, trigger_message_id, status, prompt, output, error, cost_usd, max_turns_override, max_cost_override_usd, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.project_id,
       task_id,
       agent_id,
-      actor_type,
       actor_name,
       trigger_message_id,
       status,
@@ -2759,7 +2545,6 @@ export function createDb(dbPath?: string) {
       project_id: input.project_id,
       task_id,
       agent_id,
-      actor_type,
       actor_name,
       trigger_message_id,
       status,

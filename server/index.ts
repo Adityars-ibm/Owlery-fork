@@ -15,7 +15,6 @@ import type {
   Approval,
   ApprovalStatus,
   MessageAuthorType,
-  MessageChannel,
   NotificationKind,
   Run,
   Task,
@@ -1032,7 +1031,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'System',
             body: `Worktree setup command failed: ${worktreeSetupError}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -1894,7 +1892,6 @@ export function createApp(options: CreateAppOptions = {}) {
         author_type: 'system',
         author_name: 'owlery',
         body: `Needs your approval: **${approval.title}** (from ${approval.agent_name}). Review in the Needs You inbox.`,
-        channel: 'user',
         event_type: null,
         mentions: [],
         hop_count: 0,
@@ -2143,17 +2140,8 @@ export function createApp(options: CreateAppOptions = {}) {
       if (method === 'GET') {
         const limitParam = parsedUrl.searchParams.get('limit')
         const limit = limitParam ? Number(limitParam) : undefined
-        const rawChannel = parsedUrl.searchParams.get('channel')
-        let channel: MessageChannel | undefined
-        if (rawChannel !== null && rawChannel !== '') {
-          if (rawChannel !== 'user' && rawChannel !== 'agents') {
-            sendError(res, 400, 'channel must be user or agents')
-            return
-          }
-          channel = rawChannel
-        }
         const taskId = parseTaskIdQuery(parsedUrl.searchParams.get('taskId'))
-        sendJson(res, 200, db.listMessages(project.id, limit, channel, taskId))
+        sendJson(res, 200, db.listMessages(project.id, limit, taskId))
         return
       }
       if (method === 'POST') {
@@ -2180,15 +2168,6 @@ export function createApp(options: CreateAppOptions = {}) {
             : author_type === 'system'
               ? 'owlery'
               : 'user'
-        let channel: MessageChannel
-        if (body.channel === undefined || body.channel === null || body.channel === '') {
-          channel = author_type === 'agent' ? 'agents' : 'user'
-        } else if (body.channel === 'user' || body.channel === 'agents') {
-          channel = body.channel
-        } else {
-          sendError(res, 400, 'channel must be user or agents')
-          return
-        }
         const event_type =
           typeof body.event_type === 'string' && body.event_type.trim()
             ? body.event_type.trim()
@@ -2215,7 +2194,6 @@ export function createApp(options: CreateAppOptions = {}) {
           author_type,
           author_name,
           body: body.body,
-          channel,
           event_type,
           mentions,
           hop_count,
@@ -2403,7 +2381,6 @@ export function createApp(options: CreateAppOptions = {}) {
           author_type: 'system',
           author_name: 'owlery',
           body: `Needs your approval: **${approval.title}** (from ${approval.agent_name}). Review in the Needs You inbox.`,
-          channel: 'user',
           event_type: null,
           mentions: [],
           hop_count: 0,
@@ -2587,7 +2564,6 @@ export function createApp(options: CreateAppOptions = {}) {
               : trimmedNote
                 ? `Rejected "${existing.title}"${noteSuffix}`
                 : `Rejected "${existing.title}".`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2617,7 +2593,6 @@ export function createApp(options: CreateAppOptions = {}) {
                   author_type: 'system',
                   author_name: 'owlery',
                   body: `Could not wake @${targetAgent.name} for "${existing.title}" (${reason}).`,
-                  channel: 'user',
                   event_type: null,
                   mentions: [],
                   hop_count: 0,
@@ -2634,7 +2609,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Approved "${existing.title}" — starting workflow.${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2655,7 +2629,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Approved "${existing.title}"${detail}${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2678,7 +2651,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Rejected "${existing.title}". Dispatch remains paused.`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2693,7 +2665,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Dismissed stale approval "${existing.title}".`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2707,7 +2678,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Skipped step on "${existing.title}"${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2722,7 +2692,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Dismissed "${existing.title}"${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2737,7 +2706,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Approved "${existing.title}"${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2751,7 +2719,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Changes requested on "${existing.title}": ${trimmedNote}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2765,7 +2732,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Rejected "${existing.title}".`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2794,7 +2760,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Dismissed "${existing.title}"${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2808,7 +2773,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Approved "${existing.title}"${noteSuffix}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2837,7 +2801,6 @@ export function createApp(options: CreateAppOptions = {}) {
                 author_type: 'system',
                 author_name: 'owlery',
                 body: `Could not wake @${targetLabel} for "${existing.title}" (${reason}).`,
-                channel: 'user',
                 event_type: null,
                 mentions: [],
                 hop_count: 0,
@@ -2851,7 +2814,6 @@ export function createApp(options: CreateAppOptions = {}) {
               author_type: 'system',
               author_name: 'owlery',
               body: `Could not wake @${targetLabel} for "${existing.title}" (${!targetAgent ? 'agent not found' : 'agent is paused'}).`,
-              channel: 'user',
               event_type: null,
               mentions: [],
               hop_count: 0,
@@ -2865,7 +2827,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'user',
             author_name: 'user',
             body: `Changes requested on "${existing.title}": ${trimmedNote}`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2890,7 +2851,6 @@ export function createApp(options: CreateAppOptions = {}) {
                 author_type: 'system',
                 author_name: 'owlery',
                 body: `Could not wake @${targetLabel} for "${existing.title}" (${reason}).`,
-                channel: 'user',
                 event_type: null,
                 mentions: [],
                 hop_count: 0,
@@ -2904,7 +2864,6 @@ export function createApp(options: CreateAppOptions = {}) {
               author_type: 'system',
               author_name: 'owlery',
               body: `Could not wake @${targetLabel} for "${existing.title}" (${!targetAgent ? 'agent not found' : 'agent is paused'}).`,
-              channel: 'user',
               event_type: null,
               mentions: [],
               hop_count: 0,
@@ -2918,7 +2877,6 @@ export function createApp(options: CreateAppOptions = {}) {
             author_type: 'system',
             author_name: 'owlery',
             body: `Rejected "${existing.title}".`,
-            channel: 'user',
             event_type: null,
             mentions: [],
             hop_count: 0,
@@ -2938,7 +2896,6 @@ export function createApp(options: CreateAppOptions = {}) {
           author_type: 'user',
           author_name: 'user',
           body: msgBody,
-          channel: 'user',
           event_type: existing.next_event ?? null,
           mentions: parseMentions(msgBody),
           hop_count: 0,
@@ -2953,7 +2910,6 @@ export function createApp(options: CreateAppOptions = {}) {
           author_type: 'user',
           author_name: 'user',
           body: msgBody,
-          channel: 'user',
           event_type: null,
           mentions: parseMentions(msgBody),
           hop_count: 0,
@@ -2967,7 +2923,6 @@ export function createApp(options: CreateAppOptions = {}) {
           author_type: 'system',
           author_name: 'owlery',
           body: `Rejected "${existing.title}".`,
-          channel: 'user',
           event_type: null,
           mentions: [],
           hop_count: 0,
