@@ -7,6 +7,7 @@ import type {
   ResetProjectOptions,
   Run,
 } from '../../shared/types/domain.ts';
+import type { DiscoveredSkill } from '../../shared/types/skills.ts';
 import { apiFetch } from './client.ts';
 
 export interface Health {
@@ -40,6 +41,9 @@ export interface CreateProjectInput {
   github_issues_repo?: string | null;
   github_queue_limit?: number | null;
   worktree_setup_command?: string | null;
+  ci_auto_fix_enabled?: boolean;
+  ci_auto_fix_max_attempts?: number;
+  ci_log_command?: string | null;
 }
 
 export interface UpdateProjectInput {
@@ -48,6 +52,9 @@ export interface UpdateProjectInput {
   github_issues_repo?: string | null;
   github_queue_limit?: number | null;
   worktree_setup_command?: string | null;
+  ci_auto_fix_enabled?: boolean;
+  ci_auto_fix_max_attempts?: number;
+  ci_log_command?: string | null;
 }
 
 export interface ResetProjectResult {
@@ -204,4 +211,17 @@ export function deleteMemory(memId: string): Promise<void> {
   return apiFetch<void>(`/api/memories/${encodeURIComponent(memId)}`, {
     method: 'DELETE',
   });
+}
+
+export function fetchProjectSkills(
+  projectId: string,
+  taskId?: string
+): Promise<DiscoveredSkill[]> {
+  const params = new URLSearchParams();
+  if (taskId && taskId.trim()) {
+    params.set('taskId', taskId.trim());
+  }
+  const qs = params.toString();
+  const base = `/api/projects/${encodeURIComponent(projectId)}/skills`;
+  return apiFetch<DiscoveredSkill[]>(qs ? `${base}?${qs}` : base);
 }

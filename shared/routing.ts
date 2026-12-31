@@ -16,6 +16,24 @@ export function parseMentions(body: string): string[] {
   return mentions
 }
 
+export function parseSkillInvocations(body: string): string[] {
+  const stripped = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+  const skills: string[] = []
+  const seen = new Set<string>()
+  const regex = /(?:^|[\s([{"'])\/([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=$|[\s)\]}"'.,;:!?])/g
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(stripped)) !== null) {
+    const name = match[1].toLowerCase()
+    if (!seen.has(name)) {
+      seen.add(name)
+      skills.push(name)
+    }
+  }
+  return skills
+}
+
 export function selectPrimaryTaskAgent<T extends { name: string; status: string }>(
   agents: T[],
   options?: { fallbackToPaused?: boolean },

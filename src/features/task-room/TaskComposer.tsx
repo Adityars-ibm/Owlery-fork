@@ -15,16 +15,39 @@ import {
   Square,
 } from 'lucide-react';
 import { AgentIcon, ICON_SIZE, ICON_STROKE } from '../../ui/icons';
-import { postMessage, type Agent } from '../../api';
-import { parseMentions } from '../../../shared/routing';
+import {
+  fetchProjectSkills,
+  postMessage,
+  type Agent,
+  type DiscoveredSkill,
+} from '../../api';
+import { parseMentions, parseSkillInvocations } from '../../../shared/routing';
 import {
   detectMentionQuery,
+  detectSlashQuery,
   formatAgentMentionHint,
   type MentionQueryState,
+  type SlashQueryState,
 } from './boardUtils';
 
 export interface TaskComposerHandle {
   applyStarter: (prompt: string) => void;
+}
+
+function scrollActiveOptionIntoView(container: HTMLElement | null, activeIndex: number): void {
+  if (!container || activeIndex < 0) return;
+  const activeItem = container.children[activeIndex] as HTMLElement | undefined;
+  if (!activeItem) return;
+  const padding = 4;
+  const containerRect = container.getBoundingClientRect();
+  const itemRect = activeItem.getBoundingClientRect();
+  const visibleTop = containerRect.top + container.clientTop + padding;
+  const visibleBottom = containerRect.top + container.clientTop + container.clientHeight - padding;
+  if (itemRect.top < visibleTop) {
+    container.scrollTop += itemRect.top - visibleTop;
+  } else if (itemRect.bottom > visibleBottom) {
+    container.scrollTop += itemRect.bottom - visibleBottom;
+  }
 }
 
 export interface TaskComposerProps {
@@ -67,10 +90,16 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
     const [sending, setSending] = useState(false);
     const [mentionQuery, setMentionQuery] = useState<MentionQueryState | null>(null);
     const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+    const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
+    const [slashQuery, setSlashQuery] = useState<SlashQueryState | null>(null);
+    const [slashActiveIndex, setSlashActiveIndex] = useState(0);
 
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const mentionListboxRef = useRef<HTMLDivElement | null>(null);
+    const slashListboxRef = useRef<HTMLDivElement | null>(null);
     const draftsRef = useRef<Map<string, string>>(new Map());
     const activeDraftKeyRef = useRef(draftKey);
+    const prevProjectIdRef = useRef(projectId);
 
     const setDraftBody = (nextBody: string) => {
       setBody(nextBody);
@@ -154,6 +183,65 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
 
     const isMentionMenuOpen = mentionQuery !== null && mentionSuggestions.length > 0;
 
+    const skillsByName = useMemo(() => {
+      const map = new Map<string, DiscoveredSkill>();
+      for (const skill of skills) {
+        map.set(skill.name.toLowerCase(), skill);
+      }
+      return map;
+    }, [skills]);
+
+    const invokedSkillNames = useMemo(() => parseSkillInvocations(body), [body]);
+    const invokedSkills = useMemo(() => {
+      const matched: DiscoveredSkill[] = [];
+      for (const name of invokedSkillNames) {
+        const skill = skillsByName.get(name);
+        if (skill) matched.push(skill);
+      }
+      return matched;
+    }, [invokedSkillNames, skillsByName]);
+
+    const slashSuggestions = useMemo(() => {
+      if (!slashQuery) return [];
+      const q = slashQuery.query.toLowerCase();
+      if (!q) return skills;
+      const namePrefixMatches: DiscoveredSkill[] = [];
+      const nameSubstringMatches: DiscoveredSkill[] = [];
+      const descSubstringMatches: DiscoveredSkill[] = [];
+      for (const skill of skills) {
+        const lowerName = skill.name.toLowerCase();
+        if (lowerName.startsWith(q)) {
+          namePrefixMatches.push(skill);
+        } else if (lowerName.includes(q)) {
+          nameSubstringMatches.push(skill);
+        } else if (skill.description.toLowerCase().includes(q)) {
+          descSubstringMatches.push(skill);
+        }
+      }
+      return [...namePrefixMatches, ...nameSubstringMatches, ...descSubstringMatches];
+    }, [skills, slashQuery]);
+
+    const isSlashMenuOpen =
+      slashQuery !== null && !isMentionMenuOpen && slashSuggestions.length > 0;
+
+    useEffect(() => {
+      let cancelled = false;
+      if (prevProjectIdRef.current !== projectId) {
+        prevProjectIdRef.current = projectId;
+        setSkills([]);
+      }
+      fetchProjectSkills(projectId, taskId)
+        .then((result) => {
+          if (!cancelled) setSkills(Array.isArray(result) ? result : []);
+        })
+        .catch(() => {
+          if (!cancelled) setSkills([]);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [projectId, taskId]);
+
     useEffect(() => {
       setMentionActiveIndex((prev) => {
         if (mentionSuggestions.length === 0) return 0;
@@ -162,8 +250,27 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
     }, [mentionSuggestions.length]);
 
     useEffect(() => {
+      setSlashActiveIndex((prev) => {
+        if (slashSuggestions.length === 0) return 0;
+        return prev >= slashSuggestions.length ? 0 : prev;
+      });
+    }, [slashSuggestions.length]);
+
+    useEffect(() => {
+      if (!isMentionMenuOpen) return;
+      scrollActiveOptionIntoView(mentionListboxRef.current, mentionActiveIndex);
+    }, [isMentionMenuOpen, mentionActiveIndex]);
+
+    useEffect(() => {
+      if (!isSlashMenuOpen) return;
+      scrollActiveOptionIntoView(slashListboxRef.current, slashActiveIndex);
+    }, [isSlashMenuOpen, slashActiveIndex]);
+
+    useEffect(() => {
       setMentionQuery(null);
       setMentionActiveIndex(0);
+      setSlashQuery(null);
+      setSlashActiveIndex(0);
     }, [draftKey]);
 
     useEffect(() => {
@@ -179,25 +286,43 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
       return () => window.cancelAnimationFrame(rafId);
     }, [focusComposerToken, isTaskDone]);
 
-    const updateMentionQueryFromInput = (value: string, cursorPos: number | null) => {
+    const updateAutocompleteQueries = (value: string, cursorPos: number | null) => {
       if (cursorPos === null) {
         setMentionQuery(null);
+        setSlashQuery(null);
         return;
       }
-      const next = detectMentionQuery(value, cursorPos);
+      const nextMention = detectMentionQuery(value, cursorPos);
+      const nextSlash = nextMention ? null : detectSlashQuery(value, cursorPos);
+
       setMentionQuery((prev) => {
-        if (!next && !prev) return prev;
+        if (!nextMention && !prev) return prev;
         if (
-          next &&
+          nextMention &&
           prev &&
-          next.start === prev.start &&
-          next.end === prev.end &&
-          next.query === prev.query
+          nextMention.start === prev.start &&
+          nextMention.end === prev.end &&
+          nextMention.query === prev.query
         ) {
           return prev;
         }
         setMentionActiveIndex(0);
-        return next;
+        return nextMention;
+      });
+
+      setSlashQuery((prev) => {
+        if (!nextSlash && !prev) return prev;
+        if (
+          nextSlash &&
+          prev &&
+          nextSlash.start === prev.start &&
+          nextSlash.end === prev.end &&
+          nextSlash.query === prev.query
+        ) {
+          return prev;
+        }
+        setSlashActiveIndex(0);
+        return nextSlash;
       });
     };
 
@@ -210,6 +335,29 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
       const nextBody = `${before}${inserted}${after}`;
       const nextCursor = before.length + inserted.length;
       setDraftBody(nextBody);
+      setMentionQuery(null);
+      setMentionActiveIndex(0);
+      setSlashQuery(null);
+      setSlashActiveIndex(0);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      });
+    };
+
+    const applySlashSuggestion = (skill: DiscoveredSkill) => {
+      if (!slashQuery) return;
+      const before = body.slice(0, slashQuery.start);
+      const after = body.slice(slashQuery.end);
+      const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+      const inserted = `/${skill.name}${needsTrailingSpace ? ' ' : ''}`;
+      const nextBody = `${before}${inserted}${after}`;
+      const nextCursor = before.length + inserted.length;
+      setDraftBody(nextBody);
+      setSlashQuery(null);
+      setSlashActiveIndex(0);
       setMentionQuery(null);
       setMentionActiveIndex(0);
       window.requestAnimationFrame(() => {
@@ -240,6 +388,8 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
       setDraftBody(nextBody);
       setMentionQuery(null);
       setMentionActiveIndex(0);
+      setSlashQuery(null);
+      setSlashActiveIndex(0);
       window.requestAnimationFrame(() => {
         const target = textareaRef.current;
         if (!target) return;
@@ -269,6 +419,8 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
           setBody('');
           setMentionQuery(null);
           setMentionActiveIndex(0);
+          setSlashQuery(null);
+          setSlashActiveIndex(0);
         }
         onMessageSent?.();
         onRefresh();
@@ -305,6 +457,34 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
           e.preventDefault();
           setMentionQuery(null);
           setMentionActiveIndex(0);
+          return;
+        }
+      }
+      if (isSlashMenuOpen) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSlashActiveIndex((prev) => (prev + 1) % slashSuggestions.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSlashActiveIndex(
+            (prev) => (prev - 1 + slashSuggestions.length) % slashSuggestions.length
+          );
+          return;
+        }
+        if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          const selected = slashSuggestions[slashActiveIndex] ?? slashSuggestions[0];
+          if (selected) {
+            applySlashSuggestion(selected);
+          }
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSlashQuery(null);
+          setSlashActiveIndex(0);
           return;
         }
       }
@@ -386,6 +566,24 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
               ) : (
                 <span className="badge badge-warning badge-mono">No active agent</span>
               )}
+              {invokedSkills.length > 0 && (
+                <span className="composer-invoked-skills" aria-label="Invoked skills">
+                  <span className="composer-label composer-skills-label">Skills:</span>
+                  {invokedSkills.map((skill) => (
+                    <span
+                      key={skill.name}
+                      className="badge badge-mono composer-skill-pill"
+                      title={
+                        skill.description
+                          ? `/${skill.name} (${skill.scope}) — ${skill.description}`
+                          : `/${skill.name} (${skill.scope})`
+                      }
+                    >
+                      /{skill.name}
+                    </span>
+                  ))}
+                </span>
+              )}
             </div>
 
             {otherActiveAgents.length > 0 && (
@@ -419,6 +617,7 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
           <div className="composer-textarea-wrap">
             {isMentionMenuOpen && (
               <div
+                ref={mentionListboxRef}
                 id={`mention-listbox-${taskId}`}
                 className="mention-autocomplete"
                 role="listbox"
@@ -453,31 +652,85 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
                 })}
               </div>
             )}
+            {isSlashMenuOpen && (
+              <div
+                ref={slashListboxRef}
+                id={`slash-listbox-${taskId}`}
+                className="mention-autocomplete slash-autocomplete"
+                role="listbox"
+                aria-label="Invoke a skill"
+              >
+                {slashSuggestions.map((skill, idx) => {
+                  const isActive = idx === slashActiveIndex;
+                  return (
+                    <button
+                      key={skill.name}
+                      id={`slash-option-${taskId}-${skill.name}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`mention-autocomplete-item slash-autocomplete-item${isActive ? ' active' : ''}`}
+                      onMouseEnter={() => setSlashActiveIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashSuggestion(skill);
+                      }}
+                    >
+                      <span className="slash-autocomplete-header">
+                        <span className="mention-autocomplete-name slash-autocomplete-name">
+                          /{skill.name}
+                        </span>
+                        <span
+                          className={`slash-autocomplete-scope slash-autocomplete-scope--${skill.scope}`}
+                        >
+                          {skill.scope}
+                        </span>
+                      </span>
+                      {skill.description && (
+                        <span className="mention-autocomplete-hint slash-autocomplete-desc">
+                          {skill.description}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               className="textarea composer-textarea"
               placeholder={
                 defaultTarget
-                  ? `Message @${defaultTarget.name} directly — type @ to mention another agent`
+                  ? skills.length > 0
+                    ? `Message @${defaultTarget.name} directly — type @ for agents, / for skills`
+                    : `Message @${defaultTarget.name} directly — type @ to mention another agent`
                   : 'Add an active agent to this project to start messaging...'
               }
               role="combobox"
               aria-autocomplete="list"
-              aria-expanded={isMentionMenuOpen}
-              aria-controls={isMentionMenuOpen ? `mention-listbox-${taskId}` : undefined}
+              aria-expanded={isMentionMenuOpen || isSlashMenuOpen}
+              aria-controls={
+                isMentionMenuOpen
+                  ? `mention-listbox-${taskId}`
+                  : isSlashMenuOpen
+                    ? `slash-listbox-${taskId}`
+                    : undefined
+              }
               aria-activedescendant={
                 isMentionMenuOpen && mentionSuggestions[mentionActiveIndex]
                   ? `mention-option-${taskId}-${mentionSuggestions[mentionActiveIndex].id}`
-                  : undefined
+                  : isSlashMenuOpen && slashSuggestions[slashActiveIndex]
+                    ? `slash-option-${taskId}-${slashSuggestions[slashActiveIndex].name}`
+                    : undefined
               }
               value={body}
               onChange={(e) => {
                 setDraftBody(e.target.value);
-                updateMentionQueryFromInput(e.target.value, e.target.selectionStart);
+                updateAutocompleteQueries(e.target.value, e.target.selectionStart);
               }}
               onClick={(e) => {
                 const target = e.currentTarget;
-                updateMentionQueryFromInput(target.value, target.selectionStart);
+                updateAutocompleteQueries(target.value, target.selectionStart);
               }}
               onKeyUp={(e) => {
                 if (
@@ -490,11 +743,13 @@ export const TaskComposer = forwardRef<TaskComposerHandle, TaskComposerProps>(
                   return;
                 }
                 const target = e.currentTarget;
-                updateMentionQueryFromInput(target.value, target.selectionStart);
+                updateAutocompleteQueries(target.value, target.selectionStart);
               }}
               onBlur={() => {
                 setMentionQuery(null);
                 setMentionActiveIndex(0);
+                setSlashQuery(null);
+                setSlashActiveIndex(0);
               }}
               onKeyDown={handleKeyDown}
             />

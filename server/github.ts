@@ -4,6 +4,7 @@ export type {
   GitHubPullRequest,
   GitHubQueueSnapshot,
   PrCheck,
+  PrCiAutoFixState,
   PrComment,
   PrCommentSummary,
   PrReview,
@@ -12,9 +13,11 @@ export type {
 
 export type {
   ExecFileFn,
+  FetchCiFailureContextOptions,
   FetchPrStatusOptions,
   ListGitHubIssuesOptions,
   ListGitHubPrsOptions,
+  ParsedGitHubRepoRef,
 } from './github/client.ts'
 
 export {
@@ -22,10 +25,12 @@ export {
   checkGhAvailable,
   checkGhAvailableAsync,
   extractPrRefFromText,
+  fetchCiFailureContext,
   fetchPrStatus,
   findLinkedPrForIssue,
   listGitHubIssues,
   listGitHubPrs,
+  parseGitHubRepoFromUrl,
   resolveCurrentGitHubUser,
 } from './github/client.ts'
 

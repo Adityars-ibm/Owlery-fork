@@ -82,6 +82,14 @@ export interface QueuedTask {
   } | null
 }
 
+export interface ActiveCommandHandle {
+  runId: string
+  taskId: string
+  projectId: string
+  cancel: (opts?: { skipWorkflowPause?: boolean }) => void
+  done: Promise<void>
+}
+
 export interface ActiveWorkerMeta {
   agentId: string
   agentName: string
@@ -119,8 +127,9 @@ export function formatStepsSummary(steps: TaskWorkflowStepState[], currentIndex:
   return steps
     .map((s, idx) => {
       const marker = idx === currentIndex ? '→ ' : '  '
+      const tag = s.type === 'command' ? `cmd, ${s.gate}` : s.gate
       const summary = s.summary ? ` — ${truncateSummary(s.summary, 120)}` : ''
-      return `${marker}${idx}. ${s.agent} [${s.gate}] (${s.status})${summary}`
+      return `${marker}${idx}. ${s.agent} [${tag}] (${s.status})${summary}`
     })
     .join('\n')
 }
@@ -150,6 +159,7 @@ export interface RuntimeContext {
   inFlightWorkerCountByTask: Map<string, number>
   workerPromises: Set<Promise<void>>
   activeRunIdsByAgent: Map<string, Set<string>>
+  activeCommands: Map<string, ActiveCommandHandle>
   reservedCostByRunId: Map<string, { taskId: string; reservedUsd: number }>
   getPrStatusProvider: () => PrStatusProvider | null
   setPrStatusProvider: (provider: PrStatusProvider | null) => void
@@ -228,6 +238,7 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
   const inFlightWorkerCountByTask = new Map<string, number>()
   const workerPromises = new Set<Promise<void>>()
   const activeRunIdsByAgent = new Map<string, Set<string>>()
+  const activeCommands = new Map<string, ActiveCommandHandle>()
   const reservedCostByRunId = new Map<string, { taskId: string; reservedUsd: number }>()
   let prStatusProvider: PrStatusProvider | null = options.getPrStatus ?? null
   let shuttingDown = false
@@ -258,6 +269,7 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
     const activeWf = db.getTaskWorkflow(task.id)
     if (!activeWf) return false
     return !activeWf.steps.some((s) => {
+      if (s.type === 'command') return false
       const lower = s.agent.toLowerCase()
       return lower === 'engineer' || lower === 'builder'
     })
@@ -322,6 +334,9 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
     if ((inFlightWorkerCountByTask.get(taskId) ?? 0) > 0) return true
     const active = activeWorkersByTask.get(taskId)
     if (active && active.size > 0) return true
+    for (const cmd of activeCommands.values()) {
+      if (cmd.taskId === taskId) return true
+    }
     for (const queue of queues.values()) {
       if (queue.some((item) => item.taskId === taskId)) return true
     }
@@ -532,6 +547,7 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
     inFlightWorkerCountByTask,
     workerPromises,
     activeRunIdsByAgent,
+    activeCommands,
     reservedCostByRunId,
     getPrStatusProvider: () => prStatusProvider,
     setPrStatusProvider: (provider: PrStatusProvider | null) => {

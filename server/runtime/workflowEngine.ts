@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import process from 'node:process'
 import type {
   Agent,
   Message,
@@ -8,12 +11,116 @@ import type {
 } from '../db.ts'
 import { DEFAULT_EPHEMERAL_STEP_ROLE_PROMPT } from '../bob.ts'
 import type { WorkflowContext } from '../bob.ts'
+import { createTaskWorktreeAsync, isGitRepo } from '../worktree.ts'
 import {
   formatStepsSummary,
   makeHttpError,
   truncateSummary,
 } from './state.ts'
 import type { RuntimeContext } from './state.ts'
+
+const MAX_COMMAND_OUTPUT_BYTES = 64 * 1024
+const COMMAND_HEAD_KEEP_BYTES = 16 * 1024
+const COMMAND_TAIL_KEEP_BYTES = 48 * 1024
+const DEFAULT_COMMAND_TIMEOUT_SEC = 300
+const COMMAND_SIGKILL_GRACE_MS = 1500
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const secs = ms / 1000
+  if (secs < 60) return `${secs.toFixed(1)}s`
+  const mins = Math.floor(secs / 60)
+  const remSecs = Math.round(secs - mins * 60)
+  return `${mins}m ${remSecs}s`
+}
+
+function makeFence(text: string): string {
+  let maxLen = 3
+  const matches = text.match(/`+/g)
+  if (matches) {
+    for (const m of matches) {
+      if (m.length + 1 > maxLen) maxLen = m.length + 1
+    }
+  }
+  return '`'.repeat(Math.max(4, maxLen))
+}
+
+function createBoundedOutputBuffer() {
+  let totalBytes = 0
+  let truncated = false
+  let headChunks: Buffer[] = []
+  let headBytes = 0
+  let tailBuf = Buffer.alloc(0)
+  let rawBuf = Buffer.alloc(0)
+
+  const append = (chunk: Buffer): string => {
+    const chunkStr = chunk.toString('utf8')
+    totalBytes += chunk.length
+    if (!truncated) {
+      if (rawBuf.length + chunk.length <= MAX_COMMAND_OUTPUT_BYTES) {
+        rawBuf = Buffer.concat([rawBuf, chunk])
+        return chunkStr
+      }
+      truncated = true
+      const headSlice = rawBuf.subarray(0, Math.min(rawBuf.length, COMMAND_HEAD_KEEP_BYTES))
+      headChunks = [Buffer.from(headSlice)]
+      headBytes = headSlice.length
+      tailBuf = Buffer.from(rawBuf)
+      rawBuf = Buffer.alloc(0)
+    }
+    if (headBytes < COMMAND_HEAD_KEEP_BYTES) {
+      const need = COMMAND_HEAD_KEEP_BYTES - headBytes
+      const take = chunk.subarray(0, need)
+      headChunks.push(Buffer.from(take))
+      headBytes += take.length
+    }
+    const combined = Buffer.concat([tailBuf, chunk])
+    tailBuf =
+      combined.length > COMMAND_TAIL_KEEP_BYTES
+        ? combined.subarray(combined.length - COMMAND_TAIL_KEEP_BYTES)
+        : combined
+    return chunkStr
+  }
+
+  const getText = (): string => {
+    if (!truncated) {
+      return rawBuf.toString('utf8')
+    }
+    const head = Buffer.concat(headChunks).toString('utf8')
+    const tail = tailBuf.toString('utf8')
+    return `${head}\n... [output truncated: ${totalBytes} bytes total] ...\n${tail}`
+  }
+
+  const isTruncated = (): boolean => truncated
+
+  return { append, getText, isTruncated }
+}
+
+function tailOutputForNote(text: string, maxLines = 20, maxChars = 1500): string {
+  const trimmed = text.trim()
+  if (!trimmed) return '(no output)'
+  const lines = trimmed.split(/\r?\n/)
+  const sliced = lines.slice(-maxLines).join('\n')
+  if (sliced.length <= maxChars) return sliced
+  return `…${sliced.slice(sliced.length - (maxChars - 1))}`
+}
+
+function killProcessTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (process.platform !== 'win32' && pid && pid > 0) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch {
+      // Fall back to killing the direct child handle below.
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Process may already have exited.
+  }
+}
 
 export interface WorkflowEngineDeps {
   enqueueTask: (
@@ -54,6 +161,14 @@ export function createWorkflowEngine(ctx: RuntimeContext, deps: WorkflowEngineDe
     getAvailableTaskBudget,
     autoResolveWorkflowApprovals,
     autoResolveWorkflowProposalApprovals,
+    activeCommands,
+    workerPromises,
+    getApiUrl,
+    worktreeRoot,
+    computeReadOnlyPr,
+    isShuttingDown,
+    incrementInFlightTaskWorker,
+    decrementInFlightTaskWorker,
   } = ctx
 
   function pauseWorkflowIfActiveStepRun(
@@ -235,6 +350,10 @@ export function createWorkflowEngine(ctx: RuntimeContext, deps: WorkflowEngineDe
       throw makeHttpError(`Invalid workflow step index: ${stepIndex}`, 400)
     }
 
+    if (step.type === 'command') {
+      return dispatchCommandStep(wf, task, stepIndex, step, handoffNotice)
+    }
+
     const isEphemeral = step.ephemeral === true
     let agent: Agent | null = null
     if (!isEphemeral) {
@@ -314,6 +433,582 @@ export function createWorkflowEngine(ctx: RuntimeContext, deps: WorkflowEngineDe
       }) ?? updatedWf
     emitTaskWorkflow(withRun)
     return withRun
+  }
+
+  function dispatchCommandStep(
+    wf: TaskWorkflow,
+    initialTask: Task,
+    stepIndex: number,
+    step: TaskWorkflowStepState,
+    handoffNotice?: string | null,
+  ): TaskWorkflow {
+    const label = (step.agent || 'verify').trim() || 'verify'
+    const command = (step.command || '').trim()
+    const timeoutSec = step.timeout_sec ?? DEFAULT_COMMAND_TIMEOUT_SEC
+    const onFail = step.on_fail ?? 'pause'
+    const saveArtifact = step.save_artifact !== false
+
+    if (!command) {
+      const reason = `Command step ${stepIndex + 1} (${label}) is missing a command`
+      const paused =
+        db.updateTaskWorkflow(wf.id, {
+          status: 'paused',
+          current_step_index: stepIndex,
+          last_error: reason,
+        }) ?? wf
+      emitTaskWorkflow(paused)
+      postSystemMessage(wf.project_id, wf.task_id, `Workflow "${wf.name}" paused: ${reason}.`)
+      return paused
+    }
+
+    const run = db.createRun({
+      project_id: wf.project_id,
+      task_id: wf.task_id,
+      agent_id: null,
+      actor_name: label,
+      status: 'running',
+      prompt: command,
+      cost_usd: 0,
+    })
+    safeEmit({ type: 'run.created', projectId: wf.project_id, payload: run })
+
+    const nextSteps: TaskWorkflowStepState[] = wf.steps.map((s, idx) =>
+      idx === stepIndex
+        ? {
+            ...s,
+            status: 'running' as const,
+            attempts: (s.attempts ?? 0) + 1,
+            run_id: run.id,
+            summary: null,
+            exit_code: null,
+            duration_ms: null,
+            artifact_id: null,
+          }
+        : s,
+    )
+    const updatedWf =
+      db.updateTaskWorkflow(wf.id, {
+        status: 'running',
+        current_step_index: stepIndex,
+        steps: nextSteps,
+        last_error: null,
+      }) ?? wf
+    emitTaskWorkflow(updatedWf)
+
+    if (handoffNotice) {
+      postSystemMessage(wf.project_id, wf.task_id, handoffNotice)
+    }
+
+    let cancelled = false
+    let skipWorkflowPause = false
+    let timedOut = false
+    let activeChild: ReturnType<typeof spawn> | null = null
+    let killGraceTimer: ReturnType<typeof setTimeout> | null = null
+
+    const triggerKill = () => {
+      if (!activeChild) return
+      killProcessTree(activeChild, 'SIGTERM')
+      if (!killGraceTimer) {
+        killGraceTimer = setTimeout(() => {
+          if (activeChild) killProcessTree(activeChild, 'SIGKILL')
+        }, COMMAND_SIGKILL_GRACE_MS)
+        killGraceTimer.unref?.()
+      }
+    }
+
+    incrementInFlightTaskWorker(wf.task_id)
+
+    const donePromise = (async () => {
+      const startMs = Date.now()
+      const outputBuf = createBoundedOutputBuffer()
+      let cwd = ''
+      let exitCode: number | null = null
+      let spawnError: string | null = null
+
+      try {
+        const project = db.getProject(wf.project_id)
+        if (!project) {
+          throw new Error('Project not found')
+        }
+
+        let task: Task | null = db.getTask(wf.task_id) ?? initialTask
+        if (task.worktree_path && fs.existsSync(task.worktree_path)) {
+          cwd = task.worktree_path
+        } else if (task.worktree_path === null && isGitRepo(project.path)) {
+          const { worktreePath, branchName, setupError } = await createTaskWorktreeAsync(
+            project.path,
+            task.id,
+            task.title,
+            worktreeRoot,
+            task.branch_name,
+            {
+              prUrl: task.pr_url,
+              readOnlyPr: computeReadOnlyPr(task),
+              setupCommand: project.worktree_setup_command,
+            },
+          )
+          if (worktreePath || branchName) {
+            task =
+              db.updateTask(task.id, {
+                worktree_path: worktreePath,
+                branch_name: branchName,
+              }) ?? task
+            safeEmit({
+              type: 'task.updated',
+              projectId: project.id,
+              payload: {
+                ...task,
+                sessions: db.listTaskSessions(task.id),
+                workflow: db.getTaskWorkflow(task.id),
+              },
+            })
+          }
+          if (setupError && db.getTask(task.id)) {
+            postSystemMessage(
+              project.id,
+              task.id,
+              `Worktree setup command failed: ${setupError}`,
+            )
+          }
+          cwd = worktreePath && fs.existsSync(worktreePath) ? worktreePath : project.path
+        } else {
+          cwd = project.path
+        }
+
+        if (cancelled || isShuttingDown()) {
+          cancelled = true
+        } else {
+          await new Promise<void>((resolve) => {
+            let settled = false
+            let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+            const settle = () => {
+              if (settled) return
+              settled = true
+              if (timeoutTimer) clearTimeout(timeoutTimer)
+              if (killGraceTimer) {
+                clearTimeout(killGraceTimer)
+                killGraceTimer = null
+              }
+              activeChild = null
+              resolve()
+            }
+
+            let child: ReturnType<typeof spawn>
+            try {
+              child = spawn('/bin/sh', ['-lc', command], {
+                cwd,
+                env: {
+                  ...process.env,
+                  OWLERY_PROJECT_ID: wf.project_id,
+                  OWLERY_TASK_ID: wf.task_id,
+                  OWLERY_RUN_ID: run.id,
+                  OWLERY_API_URL: getApiUrl(),
+                },
+                stdio: ['ignore', 'pipe', 'pipe'],
+                detached: process.platform !== 'win32',
+              })
+            } catch (err) {
+              spawnError = err instanceof Error ? err.message : String(err)
+              exitCode = 1
+              settle()
+              return
+            }
+
+            activeChild = child
+            const emitChunk = (chunk: Buffer) => {
+              const delta = outputBuf.append(chunk)
+              safeEmit({
+                type: 'run.delta',
+                projectId: wf.project_id,
+                payload: {
+                  runId: run.id,
+                  taskId: wf.task_id,
+                  agentId: null,
+                  agentName: label,
+                  text: outputBuf.getText(),
+                  delta,
+                },
+              })
+            }
+
+            child.stdout?.on('data', emitChunk)
+            child.stderr?.on('data', emitChunk)
+
+            timeoutTimer = setTimeout(() => {
+              timedOut = true
+              triggerKill()
+            }, timeoutSec * 1000)
+            timeoutTimer.unref?.()
+
+            child.once('error', (err) => {
+              spawnError = err instanceof Error ? err.message : String(err)
+              exitCode = 1
+              settle()
+            })
+            child.once('close', (code, signal) => {
+              if (timedOut) {
+                exitCode = code !== null && code !== 0 ? code : 124
+              } else if (code !== null) {
+                exitCode = code
+              } else if (signal) {
+                exitCode = 1
+              } else {
+                exitCode = 0
+              }
+              settle()
+            })
+
+            if (cancelled) {
+              triggerKill()
+            }
+          })
+        }
+      } catch (err) {
+        spawnError = err instanceof Error ? err.message : String(err)
+        exitCode = 1
+      }
+
+      const durationMs = Math.max(0, Date.now() - startMs)
+      const finishedAt = new Date().toISOString()
+      const outputText = outputBuf.getText()
+      const finalOutput = spawnError
+        ? `${outputText}${outputText ? '\n' : ''}${spawnError}`
+        : outputText
+      const resolvedExitCode = exitCode ?? (cancelled ? null : 1)
+      const passed = !cancelled && !timedOut && resolvedExitCode === 0
+
+      if (cancelled || isShuttingDown()) {
+        const updatedRun = db.updateRun(run.id, {
+          status: 'cancelled',
+          output: finalOutput,
+          error: 'Cancelled',
+          cost_usd: 0,
+          finished_at: finishedAt,
+        })
+        if (updatedRun) {
+          safeEmit({ type: 'run.updated', projectId: wf.project_id, payload: updatedRun })
+        }
+        if (!skipWorkflowPause) {
+          const curWf = db.getTaskWorkflowById(wf.id)
+          const curStep = curWf?.steps[stepIndex]
+          if (
+            curWf &&
+            curWf.status === 'running' &&
+            curWf.current_step_index === stepIndex &&
+            curStep?.run_id === run.id
+          ) {
+            const pausedSteps = curWf.steps.map((s, idx) =>
+              idx === stepIndex
+                ? {
+                    ...s,
+                    status: 'failed' as const,
+                    exit_code: resolvedExitCode,
+                    duration_ms: durationMs,
+                    summary: 'Cancelled',
+                  }
+                : s,
+            )
+            const pausedWf = db.updateTaskWorkflow(curWf.id, {
+              status: 'paused',
+              steps: pausedSteps,
+              last_error: 'Step run cancelled',
+            })
+            if (pausedWf) emitTaskWorkflow(pausedWf)
+          }
+        }
+        return
+      }
+
+      let artifactId: string | null = null
+      if (saveArtifact && db.getTask(wf.task_id)) {
+        try {
+          const statusLabel = passed ? 'PASS' : timedOut ? 'TIMEOUT' : 'FAIL'
+          const bodyText = finalOutput.trim() || '(no output)'
+          const fence = makeFence(bodyText)
+          const mdLines = [
+            `# Proof of Work: ${label} (${statusLabel})`,
+            '',
+            `- **Workflow:** ${wf.name} (step ${stepIndex + 1}/${wf.steps.length})`,
+            `- **Command:** \`${command}\``,
+            `- **Status:** ${statusLabel} (exit ${resolvedExitCode ?? 'unknown'})`,
+            `- **Duration:** ${formatDurationMs(durationMs)}`,
+            `- **Working directory:** \`${cwd || '(unknown)'}\``,
+            ...(outputBuf.isTruncated()
+              ? ['- **Note:** Output exceeded 64 KB and was truncated (head + tail kept).']
+              : []),
+            '',
+            '## Output',
+            '',
+            `${fence}text`,
+            bodyText,
+            fence,
+            '',
+          ]
+          const summary = db.createTaskArtifact({
+            project_id: wf.project_id,
+            task_id: wf.task_id,
+            title: `Proof of Work: ${label} (${passed ? 'PASS' : 'FAIL'})`,
+            description: `${command} (exit ${resolvedExitCode ?? 'unknown'}, ${formatDurationMs(durationMs)})`,
+            media_type: 'text/markdown',
+            content: mdLines.join('\n'),
+            is_base64: false,
+            agent_name: label,
+            run_id: run.id,
+          })
+          artifactId = summary.id
+          safeEmit({
+            type: 'task_artifact_created',
+            projectId: wf.project_id,
+            taskId: wf.task_id,
+            artifact: summary,
+          })
+        } catch (err) {
+          console.error(`[events] failed to save Proof-of-Work artifact run=${run.id}:`, err)
+        }
+      }
+
+      if (passed) {
+        const summary = `exit 0 (${formatDurationMs(durationMs)})`
+        const updatedRun = db.updateRun(run.id, {
+          status: 'completed',
+          output: finalOutput,
+          error: null,
+          cost_usd: 0,
+          finished_at: finishedAt,
+        })
+        if (updatedRun) {
+          safeEmit({ type: 'run.updated', projectId: wf.project_id, payload: updatedRun })
+        }
+
+        const curWf = db.getTaskWorkflowById(wf.id)
+        const curStep = curWf?.steps[stepIndex]
+        if (
+          !curWf ||
+          curWf.status !== 'running' ||
+          curWf.current_step_index !== stepIndex ||
+          (curStep?.run_id && curStep.run_id !== run.id)
+        ) {
+          return
+        }
+
+        const completedSteps = curWf.steps.map((s, idx) =>
+          idx === stepIndex
+            ? {
+                ...s,
+                status: step.gate === 'approval' ? ('waiting_approval' as const) : ('completed' as const),
+                summary,
+                exit_code: 0,
+                duration_ms: durationMs,
+                artifact_id: artifactId,
+              }
+            : s,
+        )
+
+        if (step.gate === 'approval') {
+          const waitingWf =
+            db.updateTaskWorkflow(curWf.id, {
+              status: 'waiting_approval',
+              steps: completedSteps,
+              last_error: null,
+            }) ?? curWf
+          emitTaskWorkflow(waitingWf)
+          const nextStep = waitingWf.steps[stepIndex + 1]
+          const briefLines = [
+            `Command \`${command}\` **passed** (exit 0 in ${formatDurationMs(durationMs)}).`,
+            ...(finalOutput.trim()
+              ? ['', '```text', tailOutputForNote(finalOutput), '```']
+              : []),
+          ]
+          const approval = db.createApproval({
+            project_id: wf.project_id,
+            task_id: wf.task_id,
+            agent_id: null,
+            agent_name: label,
+            kind: 'standard',
+            title: `${waitingWf.name}: Step ${stepIndex + 1} (${label}) approval`,
+            brief: briefLines.join('\n'),
+            next_agent: nextStep ? nextStep.agent : null,
+            workflow_step_index: stepIndex,
+          })
+          safeEmit({ type: 'approval.created', projectId: wf.project_id, payload: approval })
+          postSystemMessage(
+            wf.project_id,
+            wf.task_id,
+            `Needs your approval: **${approval.title}** (from ${label}). Review in the Needs You inbox.`,
+          )
+        } else {
+          const savedWf =
+            db.updateTaskWorkflow(curWf.id, {
+              steps: completedSteps,
+              last_error: null,
+            }) ?? curWf
+          if (stepIndex + 1 < savedWf.steps.length) {
+            const nextStep = savedWf.steps[stepIndex + 1]
+            dispatchWorkflowStep(
+              savedWf,
+              stepIndex + 1,
+              null,
+              null,
+              `Workflow "${savedWf.name}": Step ${stepIndex + 1} (${label}) passed [exit 0] → Step ${stepIndex + 2} (${nextStep.agent})`,
+            )
+          } else {
+            finishWorkflowCompleted(savedWf, summary)
+          }
+        }
+        return
+      }
+
+      // Failed or timed out
+      const errMsg = timedOut
+        ? `Command timed out after ${timeoutSec}s`
+        : spawnError && resolvedExitCode === 1 && !outputText
+          ? spawnError
+          : `Command exited with code ${resolvedExitCode ?? 'unknown'}`
+      const updatedRun = db.updateRun(run.id, {
+        status: 'failed',
+        output: finalOutput,
+        error: errMsg,
+        cost_usd: 0,
+        finished_at: finishedAt,
+      })
+      if (updatedRun) {
+        safeEmit({ type: 'run.updated', projectId: wf.project_id, payload: updatedRun })
+      }
+
+      const curWf = db.getTaskWorkflowById(wf.id)
+      const curStep = curWf?.steps[stepIndex]
+      if (
+        !curWf ||
+        curWf.status !== 'running' ||
+        curWf.current_step_index !== stepIndex ||
+        (curStep?.run_id && curStep.run_id !== run.id)
+      ) {
+        return
+      }
+
+      const failedSteps = curWf.steps.map((s, idx) =>
+        idx === stepIndex
+          ? {
+              ...s,
+              status: 'failed' as const,
+              summary: `${errMsg} (${formatDurationMs(durationMs)})`,
+              exit_code: resolvedExitCode,
+              duration_ms: durationMs,
+              artifact_id: artifactId,
+            }
+          : s,
+      )
+
+      if (onFail === 'send_back') {
+        let prevAgentIdx = -1
+        for (let i = stepIndex - 1; i >= 0; i -= 1) {
+          if (curWf.steps[i].type !== 'command') {
+            prevAgentIdx = i
+            break
+          }
+        }
+        if (prevAgentIdx !== -1 && curWf.loop_count < curWf.max_loops) {
+          const nextLoopCount = curWf.loop_count + 1
+          const targetStep = curWf.steps[prevAgentIdx]
+          const resetSteps: TaskWorkflowStepState[] = failedSteps.map((s, idx) => {
+            if (idx >= prevAgentIdx) {
+              return {
+                ...s,
+                status: 'pending' as const,
+                run_id: null,
+                summary: null,
+                exit_code: null,
+                duration_ms: null,
+                artifact_id: null,
+              }
+            }
+            return s
+          })
+          const loopWf =
+            db.updateTaskWorkflow(curWf.id, {
+              loop_count: nextLoopCount,
+              current_step_index: prevAgentIdx,
+              steps: resetSteps,
+              last_error: null,
+            }) ?? curWf
+
+          const outputTail = tailOutputForNote(finalOutput)
+          const reviewNote = [
+            `Verification command \`${command}\` failed (${errMsg}, ${formatDurationMs(durationMs)}).`,
+            'Tail of output:',
+            outputTail,
+          ].join('\n')
+          postSystemMessage(
+            wf.project_id,
+            wf.task_id,
+            `Workflow "${curWf.name}" command step ${stepIndex + 1} (${label}) failed (${errMsg}) — sending back to step ${prevAgentIdx + 1} (${targetStep.agent}) [loop ${nextLoopCount}/${curWf.max_loops}].`,
+          )
+          const prompt = [
+            `Verification failed for workflow "${curWf.name}" at step ${stepIndex + 1} (${label}) [loop ${nextLoopCount}/${curWf.max_loops}].`,
+            reviewNote,
+            targetStep.instruction ? `Original step instruction: ${targetStep.instruction}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+          dispatchWorkflowStep(loopWf, prevAgentIdx, prompt, reviewNote)
+          return
+        }
+
+        const pauseReason =
+          prevAgentIdx === -1
+            ? `Paused: ${errMsg} (no prior agent step to loop back to)`
+            : `Paused: ${errMsg} (max loops reached ${curWf.loop_count}/${curWf.max_loops})`
+        const pausedWf =
+          db.updateTaskWorkflow(curWf.id, {
+            status: 'paused',
+            steps: failedSteps,
+            last_error: pauseReason,
+          }) ?? curWf
+        emitTaskWorkflow(pausedWf)
+        postSystemMessage(
+          wf.project_id,
+          wf.task_id,
+          `Workflow "${curWf.name}" command step ${stepIndex + 1} (${label}) failed: ${pauseReason}.`,
+        )
+        return
+      }
+
+      const pausedWf =
+        db.updateTaskWorkflow(curWf.id, {
+          status: 'paused',
+          steps: failedSteps,
+          last_error: errMsg,
+        }) ?? curWf
+      emitTaskWorkflow(pausedWf)
+      postSystemMessage(
+        wf.project_id,
+        wf.task_id,
+        `Workflow "${curWf.name}" paused at command step ${stepIndex + 1} (${label}): ${errMsg}.`,
+      )
+    })()
+
+    activeCommands.set(run.id, {
+      runId: run.id,
+      taskId: wf.task_id,
+      projectId: wf.project_id,
+      cancel: (cancelOpts) => {
+        cancelled = true
+        if (cancelOpts?.skipWorkflowPause) {
+          skipWorkflowPause = true
+        }
+        triggerKill()
+      },
+      done: donePromise,
+    })
+
+    workerPromises.add(donePromise)
+    donePromise.finally(() => {
+      activeCommands.delete(run.id)
+      workerPromises.delete(donePromise)
+      decrementInFlightTaskWorker(wf.task_id)
+    })
+
+    return updatedWf
   }
 
   function finishWorkflowCompleted(
@@ -490,6 +1185,9 @@ export function createWorkflowEngine(ctx: RuntimeContext, deps: WorkflowEngineDe
       run_id: null,
       summary: null,
       attempts: 0,
+      ...(s.type === 'command'
+        ? { exit_code: null, duration_ms: null, artifact_id: null }
+        : {}),
     }))
     const resetWf =
       db.updateTaskWorkflow(wf.id, {

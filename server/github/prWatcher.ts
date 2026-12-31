@@ -1,9 +1,11 @@
-import type { CreateNotificationInput, OwleryDb } from '../db.ts'
+import { selectPrimaryTaskAgent } from '../../shared/routing.ts'
+import type { CreateNotificationInput, OwleryDb, Project } from '../db.ts'
 import type { SseEvent } from '../events.ts'
-import type { PrStatusSnapshot } from '../../shared/types/github.ts'
+import type { PrCiAutoFixState, PrStatusSnapshot } from '../../shared/types/github.ts'
 import {
   computeUnaddressedComments,
   extractPrNumberFromUrl,
+  fetchCiFailureContext,
   fetchPrStatus,
   findLatestChangesRequestedReview,
   formatError,
@@ -11,14 +13,24 @@ import {
   truncateText,
 } from './client.ts'
 
+export interface CiAutoFixDispatchInput {
+  projectId: string
+  taskId: string
+  agentName: string
+  body: string
+  prompt: string
+}
+
 export interface PrWatcherOptions {
   db: OwleryDb
   emit: (event: SseEvent) => void
   pollIntervalMs?: number
   ghBin?: string
   fetchPrStatusFn?: typeof fetchPrStatus
+  fetchCiFailureContextFn?: typeof fetchCiFailureContext
   getCurrentUserFn?: () => Promise<string | null>
   isTaskWorkerActiveFn?: (taskId: string) => boolean
+  dispatchCiAutoFixFn?: (input: CiAutoFixDispatchInput) => void | Promise<void>
 }
 
 export interface PrWatcher {
@@ -33,6 +45,7 @@ export interface PrWatcher {
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000
 const EXTERNAL_PR_SCOPE_RE = /Review Mode:\s*External PR review/i
+const ACTIVE_WORKFLOW_STATUSES = new Set(['idle', 'running', 'paused', 'waiting_approval'])
 
 interface PrFingerprint {
   key: string
@@ -42,6 +55,10 @@ interface PrFingerprint {
   latestChangesRequestedReviewId: string | null
   unaddressedKey: string
   reviewRequestedFromMe: boolean
+  ciAutoFixAttempts: number
+  ciAutoFixLastHeadSha: string | null
+  ciAutoFixLastKey: string | null
+  ciLastEscalatedKey: string | null
 }
 
 function buildFingerprintKey(
@@ -74,6 +91,24 @@ function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprin
       return null
     }
     if (typeof unaddressedKey !== 'string') return null
+    const ciAutoFixAttempts =
+      typeof rec.ciAutoFixAttempts === 'number' &&
+      Number.isInteger(rec.ciAutoFixAttempts) &&
+      rec.ciAutoFixAttempts >= 0
+        ? rec.ciAutoFixAttempts
+        : 0
+    const ciAutoFixLastHeadSha =
+      typeof rec.ciAutoFixLastHeadSha === 'string' && rec.ciAutoFixLastHeadSha.trim()
+        ? rec.ciAutoFixLastHeadSha.trim()
+        : null
+    const ciAutoFixLastKey =
+      typeof rec.ciAutoFixLastKey === 'string' && rec.ciAutoFixLastKey.trim()
+        ? rec.ciAutoFixLastKey.trim()
+        : null
+    const ciLastEscalatedKey =
+      typeof rec.ciLastEscalatedKey === 'string' && rec.ciLastEscalatedKey.trim()
+        ? rec.ciLastEscalatedKey.trim()
+        : null
     const base: Omit<PrFingerprint, 'key'> = {
       state,
       failedKey,
@@ -81,6 +116,10 @@ function parsePersistedFingerprint(raw: string | null | undefined): PrFingerprin
       latestChangesRequestedReviewId,
       unaddressedKey,
       reviewRequestedFromMe: reviewRequestedFromMe === true,
+      ciAutoFixAttempts,
+      ciAutoFixLastHeadSha,
+      ciAutoFixLastKey,
+      ciLastEscalatedKey,
     }
     return {
       ...base,
@@ -99,10 +138,17 @@ function serializeFingerprint(fp: PrFingerprint): string {
     latestChangesRequestedReviewId: fp.latestChangesRequestedReviewId,
     unaddressedKey: fp.unaddressedKey,
     reviewRequestedFromMe: fp.reviewRequestedFromMe,
+    ciAutoFixAttempts: fp.ciAutoFixAttempts,
+    ciAutoFixLastHeadSha: fp.ciAutoFixLastHeadSha,
+    ciAutoFixLastKey: fp.ciAutoFixLastKey,
+    ciLastEscalatedKey: fp.ciLastEscalatedKey,
   })
 }
 
-function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
+function buildFingerprint(
+  snapshot: PrStatusSnapshot,
+  prev?: PrFingerprint,
+): PrFingerprint {
   const state = snapshot.state.trim().toUpperCase()
   const failedKey = snapshot.failedChecks
     .map((c) => c.name)
@@ -127,10 +173,31 @@ function buildFingerprint(snapshot: PrStatusSnapshot): PrFingerprint {
     latestChangesRequestedReviewId,
     unaddressedKey,
     reviewRequestedFromMe,
+    ciAutoFixAttempts: prev?.ciAutoFixAttempts ?? 0,
+    ciAutoFixLastHeadSha: prev?.ciAutoFixLastHeadSha ?? null,
+    ciAutoFixLastKey: prev?.ciAutoFixLastKey ?? null,
+    ciLastEscalatedKey: prev?.ciLastEscalatedKey ?? null,
   }
   return {
     ...base,
     key: buildFingerprintKey(base),
+  }
+}
+
+function buildCiAutoFixState(
+  project: Project | null | undefined,
+  fp: PrFingerprint | undefined,
+): PrCiAutoFixState {
+  const enabled = Boolean(project?.ci_auto_fix_enabled)
+  const maxAttempts = project?.ci_auto_fix_max_attempts ?? 2
+  const attempts = fp?.ciAutoFixAttempts ?? 0
+  const lastHeadSha = fp?.ciAutoFixLastHeadSha ?? null
+  return {
+    enabled,
+    attempts,
+    maxAttempts,
+    lastHeadSha,
+    exhausted: enabled && attempts >= maxAttempts,
   }
 }
 
@@ -167,8 +234,22 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const ghBin = options.ghBin ?? 'gh'
   const fetchFn = options.fetchPrStatusFn ?? fetchPrStatus
+  const fetchCiContextFn = options.fetchCiFailureContextFn ?? fetchCiFailureContext
   const getCurrentUserFn =
     options.getCurrentUserFn ?? (() => resolveCurrentGitHubUser({ ghBin }))
+
+  function resolvePrimaryAgent(projectId: string) {
+    try {
+      const agents = db.listAgents?.(projectId) ?? []
+      return selectPrimaryTaskAgent(agents)
+    } catch {
+      return null
+    }
+  }
+
+  function resolvePrimaryAgentName(projectId: string): string {
+    return resolvePrimaryAgent(projectId)?.name ?? 'engineer'
+  }
 
   const cache = new Map<string, PrStatusSnapshot>()
   const fingerprints = new Map<string, PrFingerprint>()
@@ -310,32 +391,57 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     return false
   }
 
-  function handleTransitions(
-    projectId: string,
+  async function handleTransitions(
+    project: Project,
     taskId: string,
     snapshot: PrStatusSnapshot,
     persistedStateJson?: string | null,
-  ): void {
+  ): Promise<PrCiAutoFixState> {
+    const projectId = project.id
     const prev =
       fingerprints.get(taskId) ?? parsePersistedFingerprint(persistedStateJson) ?? undefined
-    const next = buildFingerprint(snapshot)
-    if (prev && prev.key === next.key) {
-      fingerprints.set(taskId, prev)
-      return
+    const next = buildFingerprint(snapshot, prev)
+
+    const shouldResetAttempts =
+      snapshot.ciSummary === 'passing' && (prev?.ciAutoFixAttempts ?? 0) > 0
+    if (shouldResetAttempts) {
+      next.ciAutoFixAttempts = 0
+      next.ciAutoFixLastHeadSha = null
+      next.ciAutoFixLastKey = null
+      next.ciLastEscalatedKey = null
     }
 
     const isOpenPr = next.state !== 'MERGED' && next.state !== 'CLOSED'
     const isExternalPr = isExternalPrTask(taskId, snapshot)
     const prLabel = snapshot.number > 0 ? `PR #${snapshot.number}` : 'PR'
-    let taskTitle: string | null = null
+    let task = null
     try {
-      taskTitle = db.getTask?.(taskId)?.title ?? null
+      task = db.getTask?.(taskId) ?? null
     } catch {
-      taskTitle = null
+      task = null
+    }
+    const taskTitle: string | null = task?.title ?? null
+
+    const headSha = snapshot.headRefOid ?? null
+    const ciAttemptKey = headSha ? `${headSha}:${next.failedKey}` : null
+    const isNewHeadFailure =
+      isOpenPr &&
+      Boolean(project.ci_auto_fix_enabled) &&
+      next.failedKey !== '' &&
+      Boolean(headSha) &&
+      headSha !== (prev?.ciAutoFixLastHeadSha ?? null) &&
+      ciAttemptKey !== (prev?.ciAutoFixLastKey ?? null) &&
+      ciAttemptKey !== (prev?.ciLastEscalatedKey ?? null)
+
+    if (prev && prev.key === next.key && !shouldResetAttempts && !isNewHeadFailure) {
+      fingerprints.set(taskId, prev)
+      return buildCiAutoFixState(project, prev)
     }
 
     const hasNewCiFailure =
-      isOpenPr && next.failedKey !== '' && next.failedKey !== (prev?.failedKey ?? '')
+      isOpenPr &&
+      next.failedKey !== '' &&
+      (next.failedKey !== (prev?.failedKey ?? '') || isNewHeadFailure)
     const deferCiFailure =
       hasNewCiFailure &&
       (snapshot.pendingChecks.some((c) => c.status.toUpperCase() !== 'ACTION_REQUIRED') ||
@@ -397,16 +503,72 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     // 2. New CI failure (deferred while checks are pending or task worker is active)
     if (!isExternalPr && hasNewCiFailure && !deferCiFailure) {
       const title = `CI failed on ${prLabel}`
-      if (!hasPendingApproval(projectId, taskId, title)) {
-        const checkNames = snapshot.failedChecks.map((c) => c.name)
-        const checkDetails = snapshot.failedChecks
-          .map((c) => (c.detailsUrl ? `- ${c.name}: ${c.detailsUrl}` : `- ${c.name}`))
-          .join('\n')
+      const checkNames = snapshot.failedChecks.map((c) => c.name)
+      const checkDetails = snapshot.failedChecks
+        .map((c) => {
+          const desc = c.description ? ` — ${c.description}` : ''
+          return c.detailsUrl ? `- ${c.name}${desc}: ${c.detailsUrl}` : `- ${c.name}${desc}`
+        })
+        .join('\n')
+
+      const primaryAgent = resolvePrimaryAgent(projectId)
+      const targetAgentName = primaryAgent?.name ?? 'engineer'
+
+      const isDuplicateAttempt = Boolean(ciAttemptKey && prev?.ciAutoFixLastKey === ciAttemptKey)
+      const maxAttempts = project.ci_auto_fix_max_attempts ?? 2
+      const currentAttempts = nextToStore.ciAutoFixAttempts
+      let hasActiveWorkflow = false
+      try {
+        const wf = db.getTaskWorkflow?.(taskId)
+        hasActiveWorkflow = Boolean(wf && ACTIVE_WORKFLOW_STATUSES.has(wf.status))
+      } catch {
+        hasActiveWorkflow = false
+      }
+      let withinBudget = true
+      if (task && task.max_cost_usd !== null && task.max_cost_usd !== undefined) {
+        try {
+          withinBudget = (db.getTaskTotalCostUsd?.(taskId) ?? 0) < task.max_cost_usd
+        } catch {
+          withinBudget = true
+        }
+      }
+
+      const canAutoFix =
+        Boolean(project.ci_auto_fix_enabled) &&
+        Boolean(options.dispatchCiAutoFixFn) &&
+        (!task || task.status === 'open') &&
+        !hasActiveWorkflow &&
+        Boolean(primaryAgent) &&
+        withinBudget &&
+        !isDuplicateAttempt &&
+        currentAttempts < maxAttempts
+
+      if (canAutoFix && primaryAgent && options.dispatchCiAutoFixFn) {
+        let ciContext = ''
+        try {
+          ciContext = await fetchCiContextFn(project.path, snapshot, {
+            ghBin,
+            ciLogCommand: project.ci_log_command,
+            worktreePath: task?.worktree_path ?? null,
+          })
+        } catch {
+          ciContext = ''
+        }
+
+        const nextAttempts = currentAttempts + 1
+        nextToStore = {
+          ...nextToStore,
+          ciAutoFixAttempts: nextAttempts,
+          ciAutoFixLastHeadSha: headSha,
+          ciAutoFixLastKey: ciAttemptKey ?? `${headSha ?? 'no-sha'}:${next.failedKey}`,
+        }
+        fingerprints.set(taskId, nextToStore)
+        persistFingerprint(taskId, nextToStore)
 
         postTaskSystemMessage(
           projectId,
           taskId,
-          `CI failed on ${prLabel}: ${checkNames.join(', ')}.`,
+          `Auto-fixing CI failure on ${prLabel} (attempt ${nextAttempts}/${maxAttempts}): ${checkNames.join(', ')}.`,
         )
 
         emitNotification({
@@ -414,7 +576,79 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
           task_id: taskId,
           kind: 'pr_ci_failed',
           title,
-          body: checkNames.join(', '),
+          body: `Auto-fixing (${nextAttempts}/${maxAttempts}): ${checkNames.join(', ')}`,
+          dedupe_key: `pr_ci_failed:${taskId}:${headSha ?? 'no-sha'}:${next.failedKey}`,
+          metadata_json: JSON.stringify({
+            pr_number: snapshot.number,
+            pr_url: snapshot.url,
+            task_title: taskTitle,
+            auto_fix_attempt: nextAttempts,
+            auto_fix_max_attempts: maxAttempts,
+          }),
+        })
+
+        const prompt = [
+          `CI failed on ${prLabel} (${snapshot.url}) — auto-remediation attempt ${nextAttempts}/${maxAttempts}.`,
+          ciContext || `Failing checks:\n${checkDetails}`,
+          'Investigate the failures, fix the root cause, verify tests/build locally, and push updates to the branch.',
+        ].join('\n\n')
+
+        await options.dispatchCiAutoFixFn({
+          projectId,
+          taskId,
+          agentName: targetAgentName,
+          body: prompt,
+          prompt,
+        })
+      } else if (
+        !isDuplicateAttempt &&
+        !(ciAttemptKey && prev?.ciLastEscalatedKey === ciAttemptKey) &&
+        !hasPendingApproval(projectId, taskId, title)
+      ) {
+        let ciContext = ''
+        if (project.ci_auto_fix_enabled || project.ci_log_command || snapshot.headRefOid) {
+          try {
+            ciContext = await fetchCiContextFn(project.path, snapshot, {
+              ghBin,
+              ciLogCommand: project.ci_log_command,
+              worktreePath: task?.worktree_path ?? null,
+            })
+          } catch {
+            ciContext = ''
+          }
+        }
+
+        const escalatedKey = ciAttemptKey ?? `${headSha ?? 'no-sha'}:${next.failedKey}`
+        nextToStore = {
+          ...nextToStore,
+          ciLastEscalatedKey: escalatedKey,
+        }
+        fingerprints.set(taskId, nextToStore)
+        persistFingerprint(taskId, nextToStore)
+
+        const isExhausted = Boolean(project.ci_auto_fix_enabled && currentAttempts >= maxAttempts)
+        const exhaustedNotice = isExhausted
+          ? `Auto-fix attempts exhausted (${currentAttempts}/${maxAttempts}).`
+          : !withinBudget && project.ci_auto_fix_enabled
+            ? 'Auto-fix skipped: task budget ceiling reached.'
+            : ''
+
+        postTaskSystemMessage(
+          projectId,
+          taskId,
+          exhaustedNotice
+            ? `CI failed on ${prLabel}: ${checkNames.join(', ')}. ${exhaustedNotice}`
+            : `CI failed on ${prLabel}: ${checkNames.join(', ')}.`,
+        )
+
+        emitNotification({
+          project_id: projectId,
+          task_id: taskId,
+          kind: 'pr_ci_failed',
+          title,
+          body: exhaustedNotice
+            ? `${checkNames.join(', ')} (${exhaustedNotice})`
+            : checkNames.join(', '),
           dedupe_key: `pr_ci_failed:${taskId}:${next.failedKey}`,
           metadata_json: JSON.stringify({
             pr_number: snapshot.number,
@@ -423,10 +657,16 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
           }),
         })
 
-        const brief = `Failing checks on ${prLabel} (${snapshot.url}):\n${checkDetails}`
+        const brief = [
+          exhaustedNotice,
+          `Failing checks on ${prLabel} (${snapshot.url}):\n${checkDetails}`,
+          ciContext,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
         const nextPrompt = [
           `Fix the failing CI checks on ${prLabel} (${snapshot.url}).`,
-          `Failing checks:\n${checkDetails}`,
+          ciContext || `Failing checks:\n${checkDetails}`,
           'Investigate the failures, push fixes to the branch, and verify tests pass.',
         ].join('\n\n')
 
@@ -435,7 +675,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
           taskId,
           title,
           brief,
-          nextAgent: 'builder',
+          nextAgent: targetAgentName,
           nextPrompt,
         })
       }
@@ -537,7 +777,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
           taskId,
           title,
           brief,
-          nextAgent: 'builder',
+          nextAgent: resolvePrimaryAgentName(projectId),
           nextPrompt,
         })
       }
@@ -596,6 +836,8 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         }),
       })
     }
+
+    return buildCiAutoFixState(project, nextToStore)
   }
 
   async function refreshTask(taskId: string): Promise<PrStatusSnapshot | null> {
@@ -625,20 +867,35 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
         rawSnapshot,
         currentUser,
       )
+      const currentFp =
+        fingerprints.get(task.id) ??
+        parsePersistedFingerprint(currentTask.pr_watcher_state_json) ??
+        undefined
       const snapshot: PrStatusSnapshot = {
         ...applyUnaddressedToSnapshot(rawSnapshot, seenCutoff, currentUser),
         isOwnPr,
         reviewRequestedFromMe,
         reReviewRequested,
+        ciAutoFix: buildCiAutoFixState(project, currentFp),
       }
       cache.set(task.id, snapshot)
+      const updatedCiAutoFix = await handleTransitions(
+        project,
+        task.id,
+        snapshot,
+        currentTask.pr_watcher_state_json,
+      )
+      const finalSnapshot: PrStatusSnapshot = {
+        ...snapshot,
+        ciAutoFix: updatedCiAutoFix,
+      }
+      cache.set(task.id, finalSnapshot)
       emit({
         type: 'task.pr_status',
         projectId: task.project_id,
-        payload: { task_id: task.id, status: snapshot },
+        payload: { task_id: task.id, status: finalSnapshot },
       })
-      handleTransitions(task.project_id, task.id, snapshot, currentTask.pr_watcher_state_json)
-      return snapshot
+      return finalSnapshot
     } catch (err) {
       if (stopped) return null
       const currentTask = db.getTask(task.id)
@@ -697,7 +954,7 @@ export function createPrWatcher(options: PrWatcherOptions): PrWatcher {
     cache.set(taskId, updated)
     const prev =
       fingerprints.get(taskId) ?? parsePersistedFingerprint(task.pr_watcher_state_json) ?? undefined
-    const next = buildFingerprint(updated)
+    const next = buildFingerprint(updated, prev)
     let nextFp: PrFingerprint
     if (prev && prev.failedKey !== next.failedKey) {
       const preserved = { ...next, failedKey: prev.failedKey }

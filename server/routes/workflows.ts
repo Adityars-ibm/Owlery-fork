@@ -22,6 +22,21 @@ function formatWorkflowProposalBrief(
   }
   lines.push('**Steps:**')
   wf.steps.forEach((step, idx) => {
+    if (step.type === 'command') {
+      const tags: string[] = ['CMD']
+      if (step.on_fail === 'send_back') tags.push('auto-loop')
+      if (step.timeout_sec !== undefined) tags.push(`${step.timeout_sec}s`)
+      lines.push(
+        `${idx + 1}. **${step.agent}** \`[${tags.join(', ')}]\` — gate: \`${step.gate}\``,
+      )
+      if (step.command) {
+        lines.push(`   - Command: \`${step.command}\``)
+      }
+      if (step.instruction && step.instruction.trim()) {
+        lines.push(`   - Instruction: ${step.instruction.trim()}`)
+      }
+      return
+    }
     const tags: string[] = []
     if (step.ephemeral) tags.push('0-context')
     else if (step.fresh_session) tags.push('fresh session')

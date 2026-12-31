@@ -14,7 +14,7 @@ import {
   createGitHubQueueWatcher,
   createPrWatcher,
 } from './github.ts'
-import type { ExecFileFn, fetchPrStatus } from './github.ts'
+import type { ExecFileFn, fetchCiFailureContext, fetchPrStatus } from './github.ts'
 import type { RouteContext } from './http/context.ts'
 import {
   ALLOWED_HOST_RE,
@@ -53,6 +53,7 @@ export interface CreateAppOptions {
   ghBin?: string
   ghExecFn?: ExecFileFn
   fetchPrStatusFn?: typeof fetchPrStatus
+  fetchCiFailureContextFn?: typeof fetchCiFailureContext
   profilePath?: string
   fetchFn?: typeof fetch
 }
@@ -220,7 +221,22 @@ export function createApp(options: CreateAppOptions = {}) {
     pollIntervalMs: options.prPollIntervalMs,
     ghBin: options.ghBin,
     fetchPrStatusFn: options.fetchPrStatusFn,
+    fetchCiFailureContextFn: options.fetchCiFailureContextFn,
     isTaskWorkerActiveFn: (tid) => bus.hasActiveWorkersForTask(tid),
+    dispatchCiAutoFixFn: async ({ projectId, taskId, agentName, body }) => {
+      const msg = db.createMessage({
+        project_id: projectId,
+        task_id: taskId,
+        author_type: 'user',
+        author_name: 'ci-auto-fix',
+        body,
+        event_type: null,
+        mentions: agentName ? [agentName] : [],
+        hop_count: 0,
+      })
+      emit({ type: 'message.created', projectId, payload: msg })
+      bus.dispatchMessage(msg)
+    },
   })
 
   const githubQueueWatcher = createGitHubQueueWatcher({

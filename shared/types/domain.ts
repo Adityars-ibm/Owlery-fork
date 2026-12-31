@@ -5,6 +5,8 @@ export type RunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancell
 export type TaskStatus = 'open' | 'done'
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
 export type WorkflowStepGate = 'auto' | 'approval'
+export type WorkflowStepType = 'agent' | 'command'
+export type WorkflowCommandOnFail = 'pause' | 'send_back'
 export type TaskWorkflowStatus =
   | 'idle'
   | 'queued'
@@ -51,8 +53,13 @@ export interface Notification {
 export type AppNotification = Notification
 
 export interface WorkflowStepDef {
+  type?: WorkflowStepType
   agent: string
   instruction?: string
+  command?: string
+  timeout_sec?: number
+  on_fail?: WorkflowCommandOnFail
+  save_artifact?: boolean
   gate: WorkflowStepGate
   ephemeral?: boolean
   role_prompt?: string
@@ -71,17 +78,14 @@ export interface Workflow {
   updated_at: string
 }
 
-export interface TaskWorkflowStepState {
-  agent: string
-  instruction?: string
-  gate: WorkflowStepGate
-  ephemeral?: boolean
-  role_prompt?: string
-  fresh_session?: boolean
+export interface TaskWorkflowStepState extends WorkflowStepDef {
   status: TaskWorkflowStepStatus
   run_id?: string | null
   summary?: string | null
   attempts: number
+  exit_code?: number | null
+  duration_ms?: number | null
+  artifact_id?: string | null
 }
 
 export interface TaskWorkflow {
@@ -110,6 +114,9 @@ export interface Project {
   github_issues_repo: string | null
   github_queue_limit: number | null
   worktree_setup_command: string | null
+  ci_auto_fix_enabled: boolean
+  ci_auto_fix_max_attempts: number
+  ci_log_command: string | null
   created_at: string
 }
 

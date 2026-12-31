@@ -71,6 +71,55 @@ export interface TaskGitStatus {
   hasUncommittedChanges?: boolean;
 }
 
+export interface TaskDiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
+export interface TaskDiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: TaskDiffLine[];
+}
+
+export interface TaskDiffFile {
+  path: string;
+  oldPath: string | null;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+  truncated: boolean;
+  hunks: TaskDiffHunk[];
+}
+
+export interface TaskDiffCommit {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  relativeDate: string;
+}
+
+export interface TaskDiffResponse {
+  available: boolean;
+  reason?: string;
+  mode: 'branch' | 'working';
+  worktreePath: string | null;
+  currentBranch: string | null;
+  baseBranch: string | null;
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated: boolean;
+  files: TaskDiffFile[];
+  commits: TaskDiffCommit[];
+}
+
 export function listTasks(projectId: string): Promise<Task[]> {
   return apiFetch<Task[]>(`/api/projects/${encodeURIComponent(projectId)}/tasks`);
 }
@@ -138,6 +187,14 @@ export function getTaskArtifactViewUrl(
 
 export function getTaskGitStatus(taskId: string): Promise<TaskGitStatus> {
   return apiFetch<TaskGitStatus>(`/api/tasks/${encodeURIComponent(taskId)}/git`);
+}
+
+export function fetchTaskDiff(
+  taskId: string,
+  mode: 'branch' | 'working' = 'branch'
+): Promise<TaskDiffResponse> {
+  const qs = `?mode=${encodeURIComponent(mode)}`;
+  return apiFetch<TaskDiffResponse>(`/api/tasks/${encodeURIComponent(taskId)}/diff${qs}`);
 }
 
 export function listApprovals(projectId: string, status?: ApprovalStatus): Promise<Approval[]> {

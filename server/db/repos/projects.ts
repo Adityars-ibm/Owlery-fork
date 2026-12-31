@@ -5,7 +5,11 @@ import type {
   ResetProjectOptions,
 } from '../../../shared/types/domain.ts'
 import {
+  CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT,
   makeDbError,
+  normalizeCiAutoFixEnabled,
+  normalizeCiAutoFixMaxAttempts,
+  normalizeCiLogCommand,
   normalizeGitHubQueueLimit,
   normalizeGitHubRepo,
   normalizeWorktreeSetupCommand,
@@ -50,9 +54,19 @@ export function createProjectsRepo(ctx: DbContext) {
       input.worktree_setup_command !== undefined
         ? normalizeWorktreeSetupCommand(input.worktree_setup_command)
         : null
+    const ci_auto_fix_enabled =
+      input.ci_auto_fix_enabled !== undefined
+        ? normalizeCiAutoFixEnabled(input.ci_auto_fix_enabled)
+        : false
+    const ci_auto_fix_max_attempts =
+      input.ci_auto_fix_max_attempts !== undefined
+        ? normalizeCiAutoFixMaxAttempts(input.ci_auto_fix_max_attempts)
+        : CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT
+    const ci_log_command =
+      input.ci_log_command !== undefined ? normalizeCiLogCommand(input.ci_log_command) : null
 
     runSql(
-      'INSERT INTO projects (id, name, path, description, github_issues_repo, github_queue_limit, worktree_setup_command, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO projects (id, name, path, description, github_issues_repo, github_queue_limit, worktree_setup_command, ci_auto_fix_enabled, ci_auto_fix_max_attempts, ci_log_command, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       id,
       name,
       projectPath,
@@ -60,6 +74,9 @@ export function createProjectsRepo(ctx: DbContext) {
       github_issues_repo,
       github_queue_limit,
       worktree_setup_command,
+      ci_auto_fix_enabled ? 1 : 0,
+      ci_auto_fix_max_attempts,
+      ci_log_command,
       created_at,
     )
     return {
@@ -70,6 +87,9 @@ export function createProjectsRepo(ctx: DbContext) {
       github_issues_repo,
       github_queue_limit,
       worktree_setup_command,
+      ci_auto_fix_enabled,
+      ci_auto_fix_max_attempts,
+      ci_log_command,
       created_at,
     }
   }
@@ -99,13 +119,31 @@ export function createProjectsRepo(ctx: DbContext) {
         ? normalizeWorktreeSetupCommand(input.worktree_setup_command)
         : existing.worktree_setup_command
 
+    const ci_auto_fix_enabled =
+      input.ci_auto_fix_enabled !== undefined
+        ? normalizeCiAutoFixEnabled(input.ci_auto_fix_enabled)
+        : existing.ci_auto_fix_enabled
+
+    const ci_auto_fix_max_attempts =
+      input.ci_auto_fix_max_attempts !== undefined
+        ? normalizeCiAutoFixMaxAttempts(input.ci_auto_fix_max_attempts)
+        : existing.ci_auto_fix_max_attempts
+
+    const ci_log_command =
+      input.ci_log_command !== undefined
+        ? normalizeCiLogCommand(input.ci_log_command)
+        : existing.ci_log_command
+
     runSql(
-      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ?, github_queue_limit = ?, worktree_setup_command = ? WHERE id = ?',
+      'UPDATE projects SET name = ?, description = ?, github_issues_repo = ?, github_queue_limit = ?, worktree_setup_command = ?, ci_auto_fix_enabled = ?, ci_auto_fix_max_attempts = ?, ci_log_command = ? WHERE id = ?',
       name,
       description,
       github_issues_repo,
       github_queue_limit,
       worktree_setup_command,
+      ci_auto_fix_enabled ? 1 : 0,
+      ci_auto_fix_max_attempts,
+      ci_log_command,
       id,
     )
     return getProject(id)

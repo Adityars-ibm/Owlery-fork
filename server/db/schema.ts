@@ -10,6 +10,9 @@ export function initializeSchema(sqlite: DatabaseSync): void {
       github_issues_repo TEXT,
       github_queue_limit INTEGER,
       worktree_setup_command TEXT,
+      ci_auto_fix_enabled INTEGER NOT NULL DEFAULT 0,
+      ci_auto_fix_max_attempts INTEGER NOT NULL DEFAULT 2,
+      ci_log_command TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -230,6 +233,15 @@ export function initializeSchema(sqlite: DatabaseSync): void {
   }
   if (!hasColumn('projects', 'worktree_setup_command')) {
     sqlite.exec('ALTER TABLE projects ADD COLUMN worktree_setup_command TEXT;')
+  }
+  if (!hasColumn('projects', 'ci_auto_fix_enabled')) {
+    sqlite.exec('ALTER TABLE projects ADD COLUMN ci_auto_fix_enabled INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!hasColumn('projects', 'ci_auto_fix_max_attempts')) {
+    sqlite.exec('ALTER TABLE projects ADD COLUMN ci_auto_fix_max_attempts INTEGER NOT NULL DEFAULT 2;')
+  }
+  if (!hasColumn('projects', 'ci_log_command')) {
+    sqlite.exec('ALTER TABLE projects ADD COLUMN ci_log_command TEXT;')
   }
   if (!hasColumn('tasks', 'scope')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN scope TEXT NOT NULL DEFAULT '';")

@@ -22,6 +22,9 @@ import type {
   Workflow,
 } from '../../shared/types/domain.ts'
 import {
+  CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT,
+  CI_AUTO_FIX_MAX_ATTEMPTS_MAX,
+  CI_AUTO_FIX_MAX_ATTEMPTS_MIN,
   GITHUB_QUEUE_LIMIT_MAX,
   GITHUB_QUEUE_LIMIT_MIN,
   VALID_APPROVAL_KINDS,
@@ -49,6 +52,18 @@ export function toProject(row: Record<string, unknown>): Project {
     typeof row.worktree_setup_command === 'string' && row.worktree_setup_command.trim()
       ? row.worktree_setup_command.trim()
       : null
+  const ci_auto_fix_enabled = Boolean(row.ci_auto_fix_enabled)
+  const rawMaxAttempts =
+    row.ci_auto_fix_max_attempts === null || row.ci_auto_fix_max_attempts === undefined
+      ? CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT
+      : Number(row.ci_auto_fix_max_attempts)
+  const ci_auto_fix_max_attempts = Number.isInteger(rawMaxAttempts)
+    ? Math.min(CI_AUTO_FIX_MAX_ATTEMPTS_MAX, Math.max(CI_AUTO_FIX_MAX_ATTEMPTS_MIN, rawMaxAttempts))
+    : CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT
+  const ci_log_command =
+    typeof row.ci_log_command === 'string' && row.ci_log_command.trim()
+      ? row.ci_log_command.trim()
+      : null
   return {
     id: String(row.id),
     name: String(row.name),
@@ -57,6 +72,9 @@ export function toProject(row: Record<string, unknown>): Project {
     github_issues_repo: rawIssuesRepo,
     github_queue_limit,
     worktree_setup_command,
+    ci_auto_fix_enabled,
+    ci_auto_fix_max_attempts,
+    ci_log_command,
     created_at: String(row.created_at),
   }
 }

@@ -24,6 +24,7 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
     inFlightWorkerCountByTask,
     workerPromises,
     activeRunIdsByAgent,
+    activeCommands,
     activeCountByAgent,
     reservedCostByRunId,
     setShuttingDown,
@@ -71,6 +72,11 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
     }
 
     if (existing.status === 'running') {
+      const activeCmd = activeCommands.get(runId)
+      if (activeCmd) {
+        activeCmd.cancel({ skipWorkflowPause: opts?.skipWorkflowPause })
+        return existing
+      }
       const signalled = runner.cancelRun(runId)
       if (!signalled) {
         const laneKey = makeLaneKey(workerKey, existing.task_id)
@@ -194,11 +200,16 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
 
     if (runningRunIds.size > 0) {
       await Promise.allSettled(
-        [...runningRunIds].map((runId) =>
-          typeof runner.cancelRunAndWait === 'function'
+        [...runningRunIds].map((runId) => {
+          const activeCmd = activeCommands.get(runId)
+          if (activeCmd) {
+            activeCmd.cancel({ skipWorkflowPause: true })
+            return activeCmd.done
+          }
+          return typeof runner.cancelRunAndWait === 'function'
             ? runner.cancelRunAndWait(runId)
-            : Promise.resolve(runner.cancelRun(runId)),
-        ),
+            : Promise.resolve(runner.cancelRun(runId))
+        }),
       )
     }
 
@@ -295,11 +306,16 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
 
     if (runningRunIds.size > 0) {
       await Promise.allSettled(
-        [...runningRunIds].map((runId) =>
-          typeof runner.cancelRunAndWait === 'function'
+        [...runningRunIds].map((runId) => {
+          const activeCmd = activeCommands.get(runId)
+          if (activeCmd) {
+            activeCmd.cancel({ skipWorkflowPause: true })
+            return activeCmd.done
+          }
+          return typeof runner.cancelRunAndWait === 'function'
             ? runner.cancelRunAndWait(runId)
-            : Promise.resolve(runner.cancelRun(runId)),
-        ),
+            : Promise.resolve(runner.cancelRun(runId))
+        }),
       )
     }
 
@@ -360,6 +376,14 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
     }
 
     try {
+      const cmdCancels: Promise<void>[] = []
+      for (const cmd of activeCommands.values()) {
+        cmd.cancel({ skipWorkflowPause: true })
+        cmdCancels.push(cmd.done)
+      }
+      if (cmdCancels.length > 0) {
+        await Promise.allSettled(cmdCancels)
+      }
       if (typeof runner.cancelAllRunsAndWait === 'function') {
         await runner.cancelAllRunsAndWait()
       } else {
@@ -449,11 +473,16 @@ export function createLifecycleManager(ctx: RuntimeContext, deps: LifecycleDeps)
     }
 
     await Promise.allSettled(
-      [...runningRunIds].map((runId) =>
-        typeof runner.cancelRunAndWait === 'function'
+      [...runningRunIds].map((runId) => {
+        const activeCmd = activeCommands.get(runId)
+        if (activeCmd) {
+          activeCmd.cancel({ skipWorkflowPause: true })
+          return activeCmd.done
+        }
+        return typeof runner.cancelRunAndWait === 'function'
           ? runner.cancelRunAndWait(runId)
-          : Promise.resolve(runner.cancelRun(runId)),
-      ),
+          : Promise.resolve(runner.cancelRun(runId))
+      }),
     )
 
     for (const [runId, entry] of reservedCostByRunId.entries()) {

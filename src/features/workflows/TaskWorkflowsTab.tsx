@@ -11,6 +11,7 @@ import {
   Clock,
   ExternalLink,
   FastForward,
+  FileText,
   Flag,
   GitBranch,
   Loader2,
@@ -21,6 +22,7 @@ import {
   RotateCcw,
   SkipForward,
   Square,
+  Terminal,
   Trash2,
   Unlink,
   UserCheck,
@@ -46,8 +48,10 @@ import {
   type TaskWorkflowStepState,
   type TaskWorkflowStepStatus,
   type Workflow,
+  type WorkflowCommandOnFail,
   type WorkflowStepDef,
   type WorkflowStepGate,
+  type WorkflowStepType,
 } from '../../api';
 import { ConfirmDialog } from '../../ui/ConfirmDialog';
 import { AgentIcon, BobcoinIcon, ICON_SIZE, ICON_STROKE } from '../../ui/icons';
@@ -58,9 +62,12 @@ import {
   TERMINAL_WORKFLOW_STATUSES,
   buildRestartWorkflowInput,
   buildWorkflowFlowchart,
+  formatCommandDuration,
   formatWorkflowDuration,
   getWorkflowProgress,
   getWorkflowRunNumbers,
+  isCommandStep,
+  serializeWorkflowStepDef,
   sortTaskWorkflows,
   summarizeWorkflowRuns,
   type FlowchartEdge,
@@ -76,6 +83,7 @@ export interface TaskWorkflowsTabProps {
   openAttachRequestSeq?: number;
   onWorkflowUpdated: (wf: TaskWorkflow | null) => void;
   onOpenRuns: () => void;
+  onOpenArtifact?: (artifactId: string) => void;
   onRefresh: () => void;
   onError: (err: unknown) => void;
 }
@@ -92,8 +100,12 @@ function makeCustomStep(agent: string): CustomStepDraft {
   customStepSeq += 1;
   return {
     id: `twf-custom-step-${customStepSeq}`,
+    type: 'agent',
     agent,
     instruction: '',
+    command: '',
+    on_fail: 'pause',
+    save_artifact: true,
     gate: 'auto',
     ephemeral: false,
     role_prompt: '',
@@ -259,13 +271,17 @@ function FlowchartNodeView({
 
   const stepIndex = node.stepIndex ?? 0;
   const step = node.step;
-  const agentName = step?.agent ?? node.label;
+  const isCmd = isCommandStep(step);
+  const agentName = step?.agent || node.label || (isCmd ? 'verify' : '');
   const gate: WorkflowStepGate = step?.gate ?? 'auto';
   const attempts = step?.attempts ?? 0;
+  const hasExitCode = typeof step?.exit_code === 'number';
+  const durationLabel = formatCommandDuration(step?.duration_ms);
 
   const className = [
     'twf-node',
     'twf-node-step',
+    isCmd ? 'twf-node-command' : '',
     `status-${node.status}`,
     node.isCurrent ? 'is-current' : '',
     selected ? 'is-selected' : '',
@@ -279,18 +295,43 @@ function FlowchartNodeView({
       className={className}
       aria-pressed={selected}
       onClick={() => onSelectStep(stepIndex)}
-      title={`Step ${stepIndex + 1}: @${agentName} (${statusLabel(node.status)}). Click to inspect details.`}
+      title={`Step ${stepIndex + 1}: ${isCmd ? `${agentName} (${step?.command ?? ''})` : `@${agentName}`} (${statusLabel(node.status)}). Click to inspect details.`}
     >
       <div className="twf-node-head">
         <span className="twf-node-title">
           <StepStatusIcon status={node.status} />
           <span>#{stepIndex + 1}</span>
-          <AgentIcon name={agentName} size={ICON_SIZE.sm} />
-          <span>@{agentName}</span>
+          {isCmd ? (
+            <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+          ) : (
+            <AgentIcon name={agentName} size={ICON_SIZE.sm} />
+          )}
+          <span>{isCmd ? agentName : `@${agentName}`}</span>
         </span>
       </div>
+      {isCmd && step?.command && (
+        <span className="twf-node-command-preview" title={step.command}>
+          {step.command}
+        </span>
+      )}
       <div className="twf-node-meta">
-        {step?.ephemeral ? (
+        {isCmd ? (
+          <>
+            <span className="wf-cmd-badge">CMD</span>
+            {step?.on_fail === 'send_back' && (
+              <span className="wf-autoloop-badge" title="Loops back to previous agent on failure">
+                <Repeat size={10} strokeWidth={ICON_STROKE} />
+                auto-loop
+              </span>
+            )}
+            {hasExitCode && (
+              <span className={`wf-exit-badge ${step!.exit_code === 0 ? 'is-pass' : 'is-fail'}`}>
+                exit {step!.exit_code}
+              </span>
+            )}
+            {durationLabel && <span className="wf-duration-badge">{durationLabel}</span>}
+          </>
+        ) : step?.ephemeral ? (
           <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
             0-context
           </span>
@@ -313,20 +354,32 @@ function StepInspector({
   step,
   stepIndex,
   onOpenRuns,
+  onOpenArtifact,
   onClose,
 }: {
   step: TaskWorkflowStepState;
   stepIndex: number;
   onOpenRuns: () => void;
+  onOpenArtifact?: (artifactId: string) => void;
   onClose: () => void;
 }): JSX.Element {
+  const isCmd = isCommandStep(step);
+  const hasExitCode = typeof step.exit_code === 'number';
+  const durationLabel = formatCommandDuration(step.duration_ms);
+  const label = step.agent || (isCmd ? 'verify' : '');
+
   return (
     <div className="twf-step-inspector" role="region" aria-label={`Step ${stepIndex + 1} details`}>
       <div className="twf-step-inspector-header">
         <div className="twf-step-inspector-title">
           <span className="wf-detail-step-num">Step {stepIndex + 1}</span>
-          <AgentIcon name={step.agent} size={ICON_SIZE.sm} />
-          <span className="wf-detail-step-agent">@{step.agent}</span>
+          {isCmd ? (
+            <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+          ) : (
+            <AgentIcon name={label} size={ICON_SIZE.sm} />
+          )}
+          <span className="wf-detail-step-agent">{isCmd ? label : `@${label}`}</span>
+          {isCmd && <span className="wf-cmd-badge">CMD</span>}
           <span className={`badge badge-status wf-status-pill ${statusBadgeClass(step.status)}`}>
             <StepStatusIcon status={step.status} />
             {statusLabel(step.status)}
@@ -334,11 +387,23 @@ function StepInspector({
         </div>
 
         <div className="twf-step-inspector-meta">
-          {step.ephemeral ? (
+          {isCmd && step.on_fail === 'send_back' && (
+            <span className="wf-autoloop-badge" title="Loops back to previous agent on failure">
+              <Repeat size={10} strokeWidth={ICON_STROKE} />
+              auto-loop
+            </span>
+          )}
+          {hasExitCode && (
+            <span className={`wf-exit-badge ${step.exit_code === 0 ? 'is-pass' : 'is-fail'}`}>
+              exit {step.exit_code}
+            </span>
+          )}
+          {durationLabel && <span className="wf-duration-badge">{durationLabel}</span>}
+          {!isCmd && step.ephemeral ? (
             <span className="wf-ephemeral-badge" title="Zero-context ephemeral step">
               0-context
             </span>
-          ) : step.fresh_session ? (
+          ) : !isCmd && step.fresh_session ? (
             <span className="wf-ephemeral-badge" title="Runs in a fresh session">
               fresh session
             </span>
@@ -350,6 +415,17 @@ function StepInspector({
           <span className="hop-badge">
             {step.attempts} {step.attempts === 1 ? 'attempt' : 'attempts'}
           </span>
+          {step.artifact_id && onOpenArtifact && (
+            <button
+              type="button"
+              className="wf-proof-btn"
+              onClick={() => onOpenArtifact(step.artifact_id!)}
+              title="Open Proof-of-Work artifact"
+            >
+              <FileText size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+              Proof of Work
+            </button>
+          )}
           {step.run_id && (
             <button type="button" className="btn btn-sm" onClick={onOpenRuns}>
               <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
@@ -367,14 +443,24 @@ function StepInspector({
         </div>
       </div>
 
+      {isCmd && step.command && (
+        <div className="twf-step-inspector-section">
+          <span className="twf-step-inspector-label">Shell Command</span>
+          <pre className="twf-step-command-code">{step.command}</pre>
+        </div>
+      )}
+
       <div className="twf-step-inspector-section">
-        <span className="twf-step-inspector-label">Instruction</span>
+        <span className="twf-step-inspector-label">{isCmd ? 'Notes' : 'Instruction'}</span>
         <p className="twf-step-inspector-text">
-          {step.instruction || 'No instruction provided for this step.'}
+          {step.instruction ||
+            (isCmd
+              ? `On failure: ${step.on_fail === 'send_back' ? 'loop back to previous agent' : 'pause workflow'}${step.timeout_sec ? ` · Timeout: ${step.timeout_sec}s` : ''}`
+              : 'No instruction provided for this step.')}
         </p>
       </div>
 
-      {step.ephemeral && step.role_prompt && (
+      {!isCmd && step.ephemeral && step.role_prompt && (
         <div className="twf-step-inspector-section">
           <span className="twf-step-inspector-label">Role Prompt</span>
           <p className="twf-step-inspector-text">{step.role_prompt}</p>
@@ -399,6 +485,7 @@ export function TaskWorkflowsTab({
   openAttachRequestSeq = 0,
   onWorkflowUpdated,
   onOpenRuns,
+  onOpenArtifact,
   onRefresh,
   onError,
 }: TaskWorkflowsTabProps): JSX.Element {
@@ -698,15 +785,10 @@ export function TaskWorkflowsTab({
         });
       } else {
         const cleanSteps: WorkflowStepDef[] = customSteps
-          .map((s) => ({
-            agent: s.agent.trim(),
-            gate: s.gate,
-            ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
-            ...(s.ephemeral ? { ephemeral: true } : {}),
-            ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
-            ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
-          }))
-          .filter((s) => s.agent.length > 0);
+          .map((s) => serializeWorkflowStepDef(s))
+          .filter((s) =>
+            isCommandStep(s) ? Boolean(s.command?.trim()) : s.agent.length > 0
+          );
         if (cleanSteps.length === 0) return;
 
         const trimmedName = customName.trim();
@@ -775,7 +857,10 @@ export function TaskWorkflowsTab({
   const canAttachSaved = attachMode === 'saved' && Boolean(selectedWorkflowId);
   const canAttachCustom =
     attachMode === 'custom' &&
-    customSteps.some((s) => s.agent.trim().length > 0) &&
+    customSteps.length > 0 &&
+    customSteps.every((s) =>
+      isCommandStep(s) ? Boolean(s.command?.trim()) : s.agent.trim().length > 0
+    ) &&
     !missingTemplateName;
   const canSubmitAttach = !attaching && (canAttachSaved || canAttachCustom);
   const canShowAttachPanel = attachOpen && canOpenAttachPanel;
@@ -1074,7 +1159,9 @@ export function TaskWorkflowsTab({
                     {workflows.map((w) => {
                       const isSelected = w.id === selectedWorkflowId;
                       const isQuickBusy = busyKey === `quick:${w.id}`;
-                      const chainPreview = w.steps.map((s) => `@${s.agent}`).join(' → ');
+                      const chainPreview = w.steps
+                        .map((s) => (isCommandStep(s) ? `⌘${s.agent || 'verify'}` : `@${s.agent}`))
+                        .join(' → ');
                       return (
                         <div
                           key={w.id}
@@ -1143,24 +1230,43 @@ export function TaskWorkflowsTab({
                 {selectedWorkflow && (
                   <div className="wf-attach-preview">
                     <div className="wf-chain">
-                      {selectedWorkflow.steps.map((step, idx) => (
-                        <span key={`${selectedWorkflow.id}-${idx}`} className="wf-chain-segment">
-                          {idx > 0 && (
-                            <ArrowRight
-                              size={ICON_SIZE.xs}
-                              strokeWidth={ICON_STROKE}
-                              className="wf-chain-arrow"
-                            />
-                          )}
-                          <span className="wf-step-pill">
-                            <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
-                            <span className="wf-step-pill-agent">{step.agent}</span>
-                            <span className={`wf-gate-badge gate-${step.gate}`}>
-                              {gateLabel(step.gate)}
+                      {selectedWorkflow.steps.map((step, idx) => {
+                        const isCmd = isCommandStep(step);
+                        return (
+                          <span key={`${selectedWorkflow.id}-${idx}`} className="wf-chain-segment">
+                            {idx > 0 && (
+                              <ArrowRight
+                                size={ICON_SIZE.xs}
+                                strokeWidth={ICON_STROKE}
+                                className="wf-chain-arrow"
+                              />
+                            )}
+                            <span
+                              className={`wf-step-pill${isCmd ? ' is-command' : ''}`}
+                              title={isCmd ? step.command : undefined}
+                            >
+                              {isCmd ? (
+                                <span className="wf-cmd-badge">
+                                  <Terminal size={10} strokeWidth={ICON_STROKE} />
+                                  CMD
+                                </span>
+                              ) : (
+                                <AgentIcon name={step.agent} size={ICON_SIZE.xs} />
+                              )}
+                              <span className="wf-step-pill-agent">{step.agent}</span>
+                              {isCmd && step.on_fail === 'send_back' && (
+                                <span className="wf-autoloop-badge">
+                                  <Repeat size={10} strokeWidth={ICON_STROKE} />
+                                  auto-loop
+                                </span>
+                              )}
+                              <span className={`wf-gate-badge gate-${step.gate}`}>
+                                {gateLabel(step.gate)}
+                              </span>
                             </span>
                           </span>
-                        </span>
-                      ))}
+                        );
+                      })}
                     </div>
                     <div className="wf-card-badges">
                       <span className="hop-badge">loops: {selectedWorkflow.max_loops}</span>
@@ -1198,127 +1304,235 @@ export function TaskWorkflowsTab({
                 />
 
                 <div className="wf-step-rows">
-                  {customSteps.map((step, idx) => (
-                    <div key={step.id} className="wf-step-row compact">
-                      <div className="wf-step-row-top">
-                        <span className="wf-step-index">{idx + 1}</span>
-                        {step.ephemeral || agents.length === 0 ? (
-                          <input
-                            className="input input-mono wf-step-agent-field"
-                            aria-label={`Custom step ${idx + 1} agent name`}
-                            placeholder={
-                              step.ephemeral ? 'e.g. research-pass / security-audit' : 'Agent name'
-                            }
-                            value={step.agent}
-                            onChange={(e) =>
-                              handleUpdateCustomStep(step.id, { agent: e.target.value })
-                            }
-                          />
-                        ) : (
+                  {customSteps.map((step, idx) => {
+                    const isCmd = isCommandStep(step);
+                    return (
+                      <div key={step.id} className="wf-step-row compact">
+                        <div className="wf-step-row-top">
+                          <span className="wf-step-index">{idx + 1}</span>
                           <SelectDropdown
-                            className="wf-step-agent-field"
-                            ariaLabel={`Custom step ${idx + 1} agent`}
-                            value={step.agent}
-                            options={agents.map((a) => ({ value: a.name, label: `@${a.name}` }))}
-                            onChange={(nextAgent) =>
-                              handleUpdateCustomStep(step.id, { agent: nextAgent })
-                            }
-                          />
-                        )}
-                        <SelectDropdown
-                          className="wf-step-gate-field"
-                          ariaLabel={`Custom step ${idx + 1} gate`}
-                          value={step.gate}
-                          options={[
-                            { value: 'auto', label: 'Auto' },
-                            { value: 'approval', label: 'Needs You' },
-                          ]}
-                          onChange={(nextGate) =>
-                            handleUpdateCustomStep(step.id, {
-                              gate: nextGate as WorkflowStepGate,
-                            })
-                          }
-                        />
-                        <div className="wf-step-row-controls">
-                          <button
-                            type="button"
-                            className="btn-icon"
-                            disabled={idx === 0}
-                            aria-label={`Move step ${idx + 1} up`}
-                            onClick={() => handleMoveCustomStep(idx, -1)}
-                          >
-                            <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-icon"
-                            disabled={idx === customSteps.length - 1}
-                            aria-label={`Move step ${idx + 1} down`}
-                            onClick={() => handleMoveCustomStep(idx, 1)}
-                          >
-                            <ArrowDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-icon danger"
-                            disabled={customSteps.length <= 1}
-                            aria-label={`Remove step ${idx + 1}`}
-                            onClick={() => handleRemoveCustomStep(step.id)}
-                          >
-                            <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                          </button>
-                        </div>
-                      </div>
-                      <input
-                        className="input wf-step-instruction-input"
-                        placeholder="Optional instruction..."
-                        value={step.instruction ?? ''}
-                        onChange={(e) =>
-                          handleUpdateCustomStep(step.id, { instruction: e.target.value })
-                        }
-                      />
-                      <div className="wf-step-options-row">
-                        <label className="checkbox-row wf-step-option-toggle">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(step.ephemeral)}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              handleUpdateCustomStep(step.id, {
-                                ephemeral: checked,
-                                ...(checked ? { fresh_session: false } : {}),
-                              });
+                            className="wf-step-type-field"
+                            ariaLabel={`Custom step ${idx + 1} type`}
+                            value={isCmd ? 'command' : 'agent'}
+                            options={[
+                              { value: 'agent', label: 'Agent' },
+                              { value: 'command', label: 'Command' },
+                            ]}
+                            onChange={(nextType) => {
+                              const t = nextType as WorkflowStepType;
+                              if (t === 'command') {
+                                handleUpdateCustomStep(step.id, {
+                                  type: 'command',
+                                  agent: 'verify',
+                                  on_fail: step.on_fail ?? 'pause',
+                                  save_artifact: step.save_artifact !== false,
+                                  ephemeral: false,
+                                  fresh_session: false,
+                                  role_prompt: '',
+                                });
+                              } else {
+                                handleUpdateCustomStep(step.id, {
+                                  type: 'agent',
+                                  agent: agents[0]?.name ?? 'engineer',
+                                });
+                              }
                             }}
                           />
-                          <span>Fresh (0-context)</span>
-                        </label>
-                        {!step.ephemeral && (
-                          <label className="checkbox-row wf-step-option-toggle">
+                          {isCmd || step.ephemeral || agents.length === 0 ? (
                             <input
-                              type="checkbox"
-                              checked={Boolean(step.fresh_session)}
+                              className="input input-mono wf-step-agent-field"
+                              aria-label={
+                                isCmd
+                                  ? `Custom step ${idx + 1} command label`
+                                  : `Custom step ${idx + 1} agent name`
+                              }
+                              placeholder={
+                                isCmd
+                                  ? 'verify'
+                                  : step.ephemeral
+                                    ? 'e.g. research-pass / security-audit'
+                                    : 'Agent name'
+                              }
+                              value={step.agent}
                               onChange={(e) =>
-                                handleUpdateCustomStep(step.id, { fresh_session: e.target.checked })
+                                handleUpdateCustomStep(step.id, { agent: e.target.value })
                               }
                             />
-                            <span>Fresh session</span>
-                          </label>
+                          ) : (
+                            <SelectDropdown
+                              className="wf-step-agent-field"
+                              ariaLabel={`Custom step ${idx + 1} agent`}
+                              value={step.agent}
+                              options={agents.map((a) => ({ value: a.name, label: `@${a.name}` }))}
+                              onChange={(nextAgent) =>
+                                handleUpdateCustomStep(step.id, { agent: nextAgent })
+                              }
+                            />
+                          )}
+                          <SelectDropdown
+                            className="wf-step-gate-field"
+                            ariaLabel={`Custom step ${idx + 1} gate`}
+                            value={step.gate}
+                            options={[
+                              { value: 'auto', label: 'Auto' },
+                              { value: 'approval', label: 'Needs You' },
+                            ]}
+                            onChange={(nextGate) =>
+                              handleUpdateCustomStep(step.id, {
+                                gate: nextGate as WorkflowStepGate,
+                              })
+                            }
+                          />
+                          <div className="wf-step-row-controls">
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              disabled={idx === 0}
+                              aria-label={`Move step ${idx + 1} up`}
+                              onClick={() => handleMoveCustomStep(idx, -1)}
+                            >
+                              <ArrowUp size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon"
+                              disabled={idx === customSteps.length - 1}
+                              aria-label={`Move step ${idx + 1} down`}
+                              onClick={() => handleMoveCustomStep(idx, 1)}
+                            >
+                              <ArrowDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon danger"
+                              disabled={customSteps.length <= 1}
+                              aria-label={`Remove step ${idx + 1}`}
+                              onClick={() => handleRemoveCustomStep(step.id)}
+                            >
+                              <Trash2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                            </button>
+                          </div>
+                        </div>
+                        {isCmd && (
+                          <div className="wf-cmd-fields">
+                            <input
+                              className="input wf-cmd-input"
+                              aria-label={`Custom step ${idx + 1} shell command`}
+                              placeholder="e.g. npm test && npm run build"
+                              value={step.command ?? ''}
+                              onChange={(e) =>
+                                handleUpdateCustomStep(step.id, { command: e.target.value })
+                              }
+                            />
+                            <div className="wf-step-options-row">
+                              <SelectDropdown
+                                className="wf-step-onfail-field"
+                                ariaLabel={`Custom step ${idx + 1} on failure`}
+                                value={step.on_fail ?? 'pause'}
+                                options={[
+                                  { value: 'pause', label: 'On fail: Pause' },
+                                  { value: 'send_back', label: 'On fail: Loop back' },
+                                ]}
+                                onChange={(val) =>
+                                  handleUpdateCustomStep(step.id, {
+                                    on_fail: val as WorkflowCommandOnFail,
+                                  })
+                                }
+                              />
+                              <label className="wf-inline-num-label">
+                                <span>Timeout (s)</span>
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={3600}
+                                  step={1}
+                                  placeholder="300"
+                                  className="input input-mono wf-num-input"
+                                  value={step.timeout_sec ?? ''}
+                                  onChange={(e) => {
+                                    const raw = e.target.value.trim();
+                                    const parsed = raw ? Number.parseInt(raw, 10) : undefined;
+                                    handleUpdateCustomStep(step.id, {
+                                      timeout_sec:
+                                        parsed !== undefined && Number.isFinite(parsed)
+                                          ? parsed
+                                          : undefined,
+                                    });
+                                  }}
+                                />
+                              </label>
+                              <label className="checkbox-row wf-step-option-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={step.save_artifact !== false}
+                                  onChange={(e) =>
+                                    handleUpdateCustomStep(step.id, {
+                                      save_artifact: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>Proof-of-Work</span>
+                              </label>
+                            </div>
+                          </div>
                         )}
-                      </div>
-                      {step.ephemeral && (
-                        <textarea
-                          className="textarea wf-step-role-prompt-input"
-                          rows={2}
-                          aria-label={`Custom step ${idx + 1} ephemeral role prompt`}
-                          placeholder="Optional role prompt for this zero-context session..."
-                          value={step.role_prompt ?? ''}
+                        <input
+                          className="input wf-step-instruction-input"
+                          placeholder={isCmd ? 'Optional notes...' : 'Optional instruction...'}
+                          value={step.instruction ?? ''}
                           onChange={(e) =>
-                            handleUpdateCustomStep(step.id, { role_prompt: e.target.value })
+                            handleUpdateCustomStep(step.id, { instruction: e.target.value })
                           }
                         />
-                      )}
-                    </div>
-                  ))}
+                        {!isCmd && (
+                          <>
+                            <div className="wf-step-options-row">
+                              <label className="checkbox-row wf-step-option-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(step.ephemeral)}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    handleUpdateCustomStep(step.id, {
+                                      ephemeral: checked,
+                                      ...(checked ? { fresh_session: false } : {}),
+                                    });
+                                  }}
+                                />
+                                <span>Fresh (0-context)</span>
+                              </label>
+                              {!step.ephemeral && (
+                                <label className="checkbox-row wf-step-option-toggle">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(step.fresh_session)}
+                                    onChange={(e) =>
+                                      handleUpdateCustomStep(step.id, {
+                                        fresh_session: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>Fresh session</span>
+                                </label>
+                              )}
+                            </div>
+                            {step.ephemeral && (
+                              <textarea
+                                className="textarea wf-step-role-prompt-input"
+                                rows={2}
+                                aria-label={`Custom step ${idx + 1} ephemeral role prompt`}
+                                placeholder="Optional role prompt for this zero-context session..."
+                                value={step.role_prompt ?? ''}
+                                onChange={(e) =>
+                                  handleUpdateCustomStep(step.id, { role_prompt: e.target.value })
+                                }
+                              />
+                            )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
 
                 <div className="wf-custom-footer-row">
@@ -1692,6 +1906,7 @@ export function TaskWorkflowsTab({
                         step={selectedStep}
                         stepIndex={selectedStepIndex}
                         onOpenRuns={onOpenRuns}
+                        onOpenArtifact={onOpenArtifact}
                         onClose={() =>
                           setSelectedSteps((prev) => ({ ...prev, [wf.id]: null }))
                         }

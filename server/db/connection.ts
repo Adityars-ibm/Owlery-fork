@@ -9,8 +9,10 @@ import type {
   TaskWorkflowStatus,
   TaskWorkflowStepState,
   TaskWorkflowStepStatus,
+  WorkflowCommandOnFail,
   WorkflowStepDef,
   WorkflowStepGate,
+  WorkflowStepType,
 } from '../../shared/types/domain.ts'
 
 export interface CreateNotificationInput {
@@ -146,6 +148,9 @@ export interface CreateProjectInput {
   github_issues_repo?: string | null
   github_queue_limit?: number | null
   worktree_setup_command?: string | null
+  ci_auto_fix_enabled?: boolean
+  ci_auto_fix_max_attempts?: number
+  ci_log_command?: string | null
 }
 
 export interface UpdateProjectInput {
@@ -154,6 +159,9 @@ export interface UpdateProjectInput {
   github_issues_repo?: string | null
   github_queue_limit?: number | null
   worktree_setup_command?: string | null
+  ci_auto_fix_enabled?: boolean
+  ci_auto_fix_max_attempts?: number
+  ci_log_command?: string | null
 }
 
 export interface CreateAgentInput {
@@ -412,7 +420,64 @@ export function normalizeWorktreeSetupCommand(raw: unknown): string | null {
   return trimmed
 }
 
+export const CI_AUTO_FIX_MAX_ATTEMPTS_MIN = 1
+export const CI_AUTO_FIX_MAX_ATTEMPTS_MAX = 5
+export const CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT = 2
+export const CI_LOG_COMMAND_MAX_LENGTH = 1000
+
+export function normalizeCiAutoFixEnabled(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false
+  if (typeof raw !== 'boolean') {
+    throw makeDbError('ci_auto_fix_enabled must be a boolean', 400)
+  }
+  return raw
+}
+
+export function normalizeCiAutoFixMaxAttempts(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT
+  if (typeof raw === 'boolean') {
+    throw makeDbError(
+      `ci_auto_fix_max_attempts must be an integer between ${CI_AUTO_FIX_MAX_ATTEMPTS_MIN} and ${CI_AUTO_FIX_MAX_ATTEMPTS_MAX}`,
+      400,
+    )
+  }
+  const num = Number(raw)
+  if (
+    !Number.isInteger(num) ||
+    num < CI_AUTO_FIX_MAX_ATTEMPTS_MIN ||
+    num > CI_AUTO_FIX_MAX_ATTEMPTS_MAX
+  ) {
+    throw makeDbError(
+      `ci_auto_fix_max_attempts must be an integer between ${CI_AUTO_FIX_MAX_ATTEMPTS_MIN} and ${CI_AUTO_FIX_MAX_ATTEMPTS_MAX}`,
+      400,
+    )
+  }
+  return num
+}
+
+export function normalizeCiLogCommand(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'string') {
+    throw makeDbError('ci_log_command must be a string', 400)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.length > CI_LOG_COMMAND_MAX_LENGTH) {
+    throw makeDbError(
+      `ci_log_command must be at most ${CI_LOG_COMMAND_MAX_LENGTH} characters`,
+      400,
+    )
+  }
+  return trimmed
+}
+
 export const VALID_GATES = new Set<WorkflowStepGate>(['auto', 'approval'])
+export const VALID_STEP_TYPES = new Set<WorkflowStepType>(['agent', 'command'])
+export const VALID_COMMAND_ON_FAIL = new Set<WorkflowCommandOnFail>(['pause', 'send_back'])
+export const COMMAND_MAX_LENGTH = 4000
+export const COMMAND_TIMEOUT_MIN_SEC = 5
+export const COMMAND_TIMEOUT_MAX_SEC = 3600
+export const DEFAULT_COMMAND_AGENT_LABEL = 'verify'
 
 export const VALID_WORKFLOW_STATUSES = new Set<TaskWorkflowStatus>([
   'idle',
@@ -526,6 +591,167 @@ export function parseOptionalStepFlags(obj: Record<string, unknown>): {
   }
 }
 
+function extractStepTypeAndCommandFields(
+  obj: Record<string, unknown>,
+  idx: number,
+): {
+  type?: WorkflowStepType
+  command?: string
+  timeout_sec?: number
+  on_fail?: WorkflowCommandOnFail
+  save_artifact?: boolean
+} {
+  let type: WorkflowStepType | undefined
+  if (obj.type !== undefined && obj.type !== null && obj.type !== '') {
+    if (typeof obj.type !== 'string' || !VALID_STEP_TYPES.has(obj.type as WorkflowStepType)) {
+      throw makeDbError(`steps[${idx}].type must be one of: agent, command`, 400)
+    }
+    type = obj.type as WorkflowStepType
+  }
+
+  if (type === 'command') {
+    if (typeof obj.command !== 'string') {
+      throw makeDbError(`steps[${idx}].command is required for command steps`, 400)
+    }
+    const command = obj.command.trim()
+    if (!command) {
+      throw makeDbError(`steps[${idx}].command cannot be empty`, 400)
+    }
+    if (command.length > COMMAND_MAX_LENGTH) {
+      throw makeDbError(
+        `steps[${idx}].command must be at most ${COMMAND_MAX_LENGTH} characters`,
+        400,
+      )
+    }
+
+    let timeout_sec: number | undefined
+    if (obj.timeout_sec !== undefined && obj.timeout_sec !== null && obj.timeout_sec !== '') {
+      if (typeof obj.timeout_sec === 'boolean') {
+        throw makeDbError(
+          `steps[${idx}].timeout_sec must be an integer between ${COMMAND_TIMEOUT_MIN_SEC} and ${COMMAND_TIMEOUT_MAX_SEC}`,
+          400,
+        )
+      }
+      const num = Number(obj.timeout_sec)
+      if (
+        !Number.isInteger(num) ||
+        num < COMMAND_TIMEOUT_MIN_SEC ||
+        num > COMMAND_TIMEOUT_MAX_SEC
+      ) {
+        throw makeDbError(
+          `steps[${idx}].timeout_sec must be an integer between ${COMMAND_TIMEOUT_MIN_SEC} and ${COMMAND_TIMEOUT_MAX_SEC}`,
+          400,
+        )
+      }
+      timeout_sec = num
+    }
+
+    let on_fail: WorkflowCommandOnFail | undefined
+    if (obj.on_fail !== undefined && obj.on_fail !== null && obj.on_fail !== '') {
+      if (
+        typeof obj.on_fail !== 'string' ||
+        !VALID_COMMAND_ON_FAIL.has(obj.on_fail as WorkflowCommandOnFail)
+      ) {
+        throw makeDbError(`steps[${idx}].on_fail must be one of: pause, send_back`, 400)
+      }
+      on_fail = obj.on_fail as WorkflowCommandOnFail
+    }
+
+    let save_artifact: boolean | undefined
+    if (obj.save_artifact !== undefined && obj.save_artifact !== null) {
+      if (typeof obj.save_artifact !== 'boolean') {
+        throw makeDbError(`steps[${idx}].save_artifact must be a boolean`, 400)
+      }
+      save_artifact = obj.save_artifact
+    }
+
+    return {
+      type,
+      command,
+      ...(timeout_sec !== undefined ? { timeout_sec } : {}),
+      ...(on_fail !== undefined ? { on_fail } : {}),
+      ...(save_artifact !== undefined ? { save_artifact } : {}),
+    }
+  }
+
+  return type !== undefined ? { type } : {}
+}
+
+function parseStepTypeAndCommandFields(obj: Record<string, unknown>): {
+  type?: WorkflowStepType
+  command?: string
+  timeout_sec?: number
+  on_fail?: WorkflowCommandOnFail
+  save_artifact?: boolean
+} {
+  const type: WorkflowStepType | undefined =
+    typeof obj.type === 'string' && VALID_STEP_TYPES.has(obj.type as WorkflowStepType)
+      ? (obj.type as WorkflowStepType)
+      : undefined
+  if (type !== 'command') {
+    return type !== undefined ? { type } : {}
+  }
+  const command =
+    typeof obj.command === 'string' && obj.command.trim() ? obj.command.trim() : undefined
+  const timeout_sec =
+    typeof obj.timeout_sec === 'number' &&
+    Number.isInteger(obj.timeout_sec) &&
+    obj.timeout_sec >= COMMAND_TIMEOUT_MIN_SEC &&
+    obj.timeout_sec <= COMMAND_TIMEOUT_MAX_SEC
+      ? obj.timeout_sec
+      : undefined
+  const on_fail: WorkflowCommandOnFail | undefined =
+    typeof obj.on_fail === 'string' &&
+    VALID_COMMAND_ON_FAIL.has(obj.on_fail as WorkflowCommandOnFail)
+      ? (obj.on_fail as WorkflowCommandOnFail)
+      : undefined
+  const save_artifact = typeof obj.save_artifact === 'boolean' ? obj.save_artifact : undefined
+  return {
+    type,
+    ...(command !== undefined ? { command } : {}),
+    ...(timeout_sec !== undefined ? { timeout_sec } : {}),
+    ...(on_fail !== undefined ? { on_fail } : {}),
+    ...(save_artifact !== undefined ? { save_artifact } : {}),
+  }
+}
+
+function parseCommandResultFields(obj: Record<string, unknown>): {
+  exit_code?: number | null
+  duration_ms?: number | null
+  artifact_id?: string | null
+} {
+  const result: {
+    exit_code?: number | null
+    duration_ms?: number | null
+    artifact_id?: string | null
+  } = {}
+  if (obj.exit_code !== undefined) {
+    result.exit_code =
+      obj.exit_code === null
+        ? null
+        : typeof obj.exit_code === 'number' && Number.isFinite(obj.exit_code)
+          ? Math.trunc(obj.exit_code)
+          : null
+  }
+  if (obj.duration_ms !== undefined) {
+    result.duration_ms =
+      obj.duration_ms === null
+        ? null
+        : typeof obj.duration_ms === 'number' && Number.isFinite(obj.duration_ms) && obj.duration_ms >= 0
+          ? obj.duration_ms
+          : null
+  }
+  if (obj.artifact_id !== undefined) {
+    result.artifact_id =
+      obj.artifact_id === null
+        ? null
+        : typeof obj.artifact_id === 'string' && obj.artifact_id.trim()
+          ? obj.artifact_id.trim()
+          : null
+  }
+  return result
+}
+
 export function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     throw makeDbError('steps must be a non-empty array', 400)
@@ -535,12 +761,22 @@ export function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
       throw makeDbError(`steps[${idx}] must be an object`, 400)
     }
     const obj = item as Record<string, unknown>
-    if (typeof obj.agent !== 'string') {
-      throw makeDbError(`steps[${idx}].agent is required`, 400)
-    }
-    const agent = obj.agent.replace(/^@+/, '').trim()
-    if (!agent) {
-      throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+    const cmdFields = extractStepTypeAndCommandFields(obj, idx)
+    let agent: string
+    if (cmdFields.type === 'command') {
+      if (obj.agent !== undefined && obj.agent !== null && typeof obj.agent !== 'string') {
+        throw makeDbError(`steps[${idx}].agent must be a string`, 400)
+      }
+      const cleaned = typeof obj.agent === 'string' ? obj.agent.replace(/^@+/, '').trim() : ''
+      agent = cleaned || DEFAULT_COMMAND_AGENT_LABEL
+    } else {
+      if (typeof obj.agent !== 'string') {
+        throw makeDbError(`steps[${idx}].agent is required`, 400)
+      }
+      agent = obj.agent.replace(/^@+/, '').trim()
+      if (!agent) {
+        throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+      }
     }
     const gate = obj.gate as WorkflowStepGate
     if (!VALID_GATES.has(gate)) {
@@ -550,8 +786,9 @@ export function normalizeWorkflowStepDefs(raw: unknown): WorkflowStepDef[] {
       typeof obj.instruction === 'string' && obj.instruction.trim()
         ? obj.instruction.trim()
         : undefined
-    const extras = extractOptionalStepFlags(obj, idx)
+    const extras = cmdFields.type === 'command' ? {} : extractOptionalStepFlags(obj, idx)
     return {
+      ...cmdFields,
       agent,
       ...(instruction !== undefined ? { instruction } : {}),
       gate,
@@ -569,12 +806,22 @@ export function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[
       throw makeDbError(`steps[${idx}] must be an object`, 400)
     }
     const obj = item as Record<string, unknown>
-    if (typeof obj.agent !== 'string') {
-      throw makeDbError(`steps[${idx}].agent is required`, 400)
-    }
-    const agent = obj.agent.replace(/^@+/, '').trim()
-    if (!agent) {
-      throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+    const cmdFields = extractStepTypeAndCommandFields(obj, idx)
+    let agent: string
+    if (cmdFields.type === 'command') {
+      if (obj.agent !== undefined && obj.agent !== null && typeof obj.agent !== 'string') {
+        throw makeDbError(`steps[${idx}].agent must be a string`, 400)
+      }
+      const cleaned = typeof obj.agent === 'string' ? obj.agent.replace(/^@+/, '').trim() : ''
+      agent = cleaned || DEFAULT_COMMAND_AGENT_LABEL
+    } else {
+      if (typeof obj.agent !== 'string') {
+        throw makeDbError(`steps[${idx}].agent is required`, 400)
+      }
+      agent = obj.agent.replace(/^@+/, '').trim()
+      if (!agent) {
+        throw makeDbError(`steps[${idx}].agent cannot be empty`, 400)
+      }
     }
     const gate = obj.gate as WorkflowStepGate
     if (!VALID_GATES.has(gate)) {
@@ -593,12 +840,14 @@ export function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[
       typeof obj.instruction === 'string' && obj.instruction.trim()
         ? obj.instruction.trim()
         : undefined
-    const extras = extractOptionalStepFlags(obj, idx)
+    const extras = cmdFields.type === 'command' ? {} : extractOptionalStepFlags(obj, idx)
     const run_id =
       obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
     const summary =
       obj.summary === null || obj.summary === undefined ? null : String(obj.summary)
+    const cmdResult = parseCommandResultFields(obj)
     return {
+      ...cmdFields,
       agent,
       ...(instruction !== undefined ? { instruction } : {}),
       gate,
@@ -607,6 +856,7 @@ export function normalizeTaskWorkflowSteps(raw: unknown): TaskWorkflowStepState[
       run_id,
       summary,
       attempts,
+      ...cmdResult,
     }
   })
 }
@@ -619,7 +869,12 @@ export function parseWorkflowStepDefsJson(raw: unknown): WorkflowStepDef[] {
     return parsed
       .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
       .map((obj) => {
-        const agent = typeof obj.agent === 'string' ? obj.agent : ''
+        const cmdFields = parseStepTypeAndCommandFields(obj)
+        const rawAgent = typeof obj.agent === 'string' ? obj.agent : ''
+        const agent =
+          cmdFields.type === 'command'
+            ? rawAgent.replace(/^@+/, '').trim() || DEFAULT_COMMAND_AGENT_LABEL
+            : rawAgent
         const gate: WorkflowStepGate = VALID_GATES.has(obj.gate as WorkflowStepGate)
           ? (obj.gate as WorkflowStepGate)
           : 'auto'
@@ -627,8 +882,9 @@ export function parseWorkflowStepDefsJson(raw: unknown): WorkflowStepDef[] {
           typeof obj.instruction === 'string' && obj.instruction.trim()
             ? obj.instruction.trim()
             : undefined
-        const extras = parseOptionalStepFlags(obj)
+        const extras = cmdFields.type === 'command' ? {} : parseOptionalStepFlags(obj)
         return {
+          ...cmdFields,
           agent,
           ...(instruction !== undefined ? { instruction } : {}),
           gate,
@@ -648,7 +904,12 @@ export function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[
     return parsed
       .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
       .map((obj) => {
-        const agent = typeof obj.agent === 'string' ? obj.agent : ''
+        const cmdFields = parseStepTypeAndCommandFields(obj)
+        const rawAgent = typeof obj.agent === 'string' ? obj.agent : ''
+        const agent =
+          cmdFields.type === 'command'
+            ? rawAgent.replace(/^@+/, '').trim() || DEFAULT_COMMAND_AGENT_LABEL
+            : rawAgent
         const gate: WorkflowStepGate = VALID_GATES.has(obj.gate as WorkflowStepGate)
           ? (obj.gate as WorkflowStepGate)
           : 'auto'
@@ -661,7 +922,7 @@ export function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[
           typeof obj.instruction === 'string' && obj.instruction.trim()
             ? obj.instruction.trim()
             : undefined
-        const extras = parseOptionalStepFlags(obj)
+        const extras = cmdFields.type === 'command' ? {} : parseOptionalStepFlags(obj)
         const run_id =
           obj.run_id === null || obj.run_id === undefined ? null : String(obj.run_id)
         const summary =
@@ -670,7 +931,9 @@ export function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[
           typeof obj.attempts === 'number' && Number.isInteger(obj.attempts) && obj.attempts >= 0
             ? obj.attempts
             : 0
+        const cmdResult = parseCommandResultFields(obj)
         return {
+          ...cmdFields,
           agent,
           ...(instruction !== undefined ? { instruction } : {}),
           gate,
@@ -679,6 +942,7 @@ export function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[
           run_id,
           summary,
           attempts,
+          ...cmdResult,
         }
       })
   } catch {

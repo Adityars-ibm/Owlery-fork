@@ -205,6 +205,9 @@ export function PrStatusBar({
     }
   };
 
+  const ciAutoFix = status?.ciAutoFix;
+  const showAutoFixPill = Boolean(ciAutoFix && ciAutoFix.attempts > 0);
+
   return (
     <div className="pr-status-bar" ref={wrapRef}>
       <a
@@ -233,6 +236,23 @@ export function PrStatusBar({
           <span>{ciMeta.label}</span>
           <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
+      )}
+
+      {showAutoFixPill && ciAutoFix && (
+        <span
+          className={`task-pill pr-badge ${ciAutoFix.exhausted ? 'ci-autofix-paused' : 'ci-autofix'}`}
+          title={
+            ciAutoFix.exhausted
+              ? `CI auto-fix attempts exhausted (${ciAutoFix.attempts}/${ciAutoFix.maxAttempts}) — escalated to Needs You`
+              : `CI auto-fix attempts used: ${ciAutoFix.attempts}/${ciAutoFix.maxAttempts}`
+          }
+        >
+          <Wrench size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+          <span>
+            Auto-fix {ciAutoFix.attempts}/{ciAutoFix.maxAttempts}
+            {ciAutoFix.exhausted ? ' (paused)' : ''}
+          </span>
+        </span>
       )}
 
       {revMeta && (
@@ -318,7 +338,14 @@ export function PrStatusBar({
                   {status.failedChecks.map((check, idx) => (
                     <li key={`${check.name}-${idx}`} className="pr-check-row failing">
                       <XCircle size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      <span className="pr-check-name">{check.name}</span>
+                      <div className="pr-check-info">
+                        <span className="pr-check-name">{check.name}</span>
+                        {check.description && (
+                          <span className="pr-check-desc" title={check.description}>
+                            {check.description}
+                          </span>
+                        )}
+                      </div>
                       {isSafeHttpUrl(check.detailsUrl) && (
                         <a
                           href={check.detailsUrl}

@@ -1061,7 +1061,7 @@ describe('server/github.ts', () => {
         assert.equal(approvals1.length, 1)
         assert.equal(approvals1[0].task_id, openPrTask.id)
         assert.equal(approvals1[0].title, 'CI failed on PR #42')
-        assert.equal(approvals1[0].next_agent, 'builder')
+        assert.equal(approvals1[0].next_agent, 'engineer')
         assert.match(approvals1[0].next_prompt, /unit-tests/)
         assert.match(approvals1[0].next_prompt, /https:\/\/github\.com\/acme\/owlery\/runs\/55/)
 
@@ -1136,7 +1136,7 @@ describe('server/github.ts', () => {
         const approvals = db.listApprovals(project.id, 'pending')
         assert.equal(approvals.length, 1)
         assert.equal(approvals[0].title, 'Changes requested on PR #77')
-        assert.equal(approvals[0].next_agent, 'builder')
+        assert.equal(approvals[0].next_agent, 'engineer')
         assert.match(approvals[0].next_prompt, /Handle expired JWT gracefully\./)
 
         const msgsAfterCr = db.listMessages(project.id, 20, task.id)
@@ -2871,9 +2871,9 @@ describe('server/github.ts', () => {
         assert.equal(watcher.getCachedStatus(ownTask.id)?.isOwnPr, true)
         const approvals = db.listApprovals(project.id, 'pending')
         assert.equal(approvals.length, 2)
-        assert.ok(approvals.some((a) => a.title === 'CI failed on PR #851' && a.next_agent === 'builder'))
+        assert.ok(approvals.some((a) => a.title === 'CI failed on PR #851' && a.next_agent === 'engineer'))
         assert.ok(
-          approvals.some((a) => a.title === 'Changes requested on PR #851' && a.next_agent === 'builder'),
+          approvals.some((a) => a.title === 'Changes requested on PR #851' && a.next_agent === 'engineer'),
         )
       } finally {
         db.close()

@@ -1,4 +1,5 @@
 import { parseMentions, selectPrimaryTaskAgent } from '../../shared/routing.ts'
+import { resolveInvokedSkills } from '../skills.ts'
 import type {
   Agent,
   Message,
@@ -358,6 +359,11 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
       ? getLastAgentRunCutoff(project.id, item.taskId, agent.id, item.runId)
       : null
     const lastPrHeadSha = existingTaskSession?.last_pr_head_sha ?? null
+    const triggerText = item.promptOverride?.trim() || item.triggerMessage?.body || ''
+    const workspacePath = task?.worktree_path || project.path
+    const invokedSkills = triggerText
+      ? resolveInvokedSkills(triggerText, { workspacePath })
+      : []
     const promptInput = {
       project,
       agent,
@@ -378,6 +384,7 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
       prStatus,
       lastPrHeadSha,
       prWorktreeStatus,
+      invokedSkills,
     }
     const fallbackPrompt = buildPrompt({
       ...promptInput,

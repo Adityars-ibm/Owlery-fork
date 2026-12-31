@@ -1,3 +1,9 @@
+import {
+  normalizeCiAutoFixEnabled,
+  normalizeCiAutoFixMaxAttempts,
+  normalizeCiLogCommand,
+} from '../db.ts'
+import { discoverSkills } from '../skills.ts'
 import { removeTaskWorktreeAsync } from '../worktree.ts'
 import {
   parseOptionalGitHubQueueLimit,
@@ -11,6 +17,25 @@ import type { Router } from '../http/router.ts'
 export function registerProjectRoutes(router: Router): void {
   router.get('/api/projects', (_req, res, ctx) => {
     sendJson(res, 200, ctx.db.listProjects())
+  })
+
+  router.get('/api/projects/:id/skills', (_req, res, ctx, params, parsedUrl) => {
+    const project = ctx.db.getProject(params.id)
+    if (!project) {
+      sendError(res, 404, 'Project not found')
+      return
+    }
+    const taskId = parsedUrl.searchParams.get('taskId')?.trim() || null
+    let workspacePath = project.path
+    if (taskId) {
+      const task = ctx.db.getTask(taskId)
+      if (!task || task.project_id !== project.id) {
+        sendError(res, 404, 'Task not found')
+        return
+      }
+      workspacePath = task.worktree_path || project.path
+    }
+    sendJson(res, 200, discoverSkills({ workspacePath }))
   })
 
   router.post('/api/projects', async (req, res, ctx) => {
@@ -29,6 +54,16 @@ export function registerProjectRoutes(router: Router): void {
           : undefined,
       github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
       worktree_setup_command: parseOptionalWorktreeSetupCommand(body.worktree_setup_command),
+      ci_auto_fix_enabled:
+        body.ci_auto_fix_enabled !== undefined
+          ? normalizeCiAutoFixEnabled(body.ci_auto_fix_enabled)
+          : undefined,
+      ci_auto_fix_max_attempts:
+        body.ci_auto_fix_max_attempts !== undefined
+          ? normalizeCiAutoFixMaxAttempts(body.ci_auto_fix_max_attempts)
+          : undefined,
+      ci_log_command:
+        body.ci_log_command !== undefined ? normalizeCiLogCommand(body.ci_log_command) : undefined,
     })
     ctx.emit({ type: 'project.created', projectId: project.id, payload: project })
     sendJson(res, 201, project)
@@ -50,6 +85,16 @@ export function registerProjectRoutes(router: Router): void {
           : undefined,
       github_queue_limit: parseOptionalGitHubQueueLimit(body.github_queue_limit),
       worktree_setup_command: parseOptionalWorktreeSetupCommand(body.worktree_setup_command),
+      ci_auto_fix_enabled:
+        body.ci_auto_fix_enabled !== undefined
+          ? normalizeCiAutoFixEnabled(body.ci_auto_fix_enabled)
+          : undefined,
+      ci_auto_fix_max_attempts:
+        body.ci_auto_fix_max_attempts !== undefined
+          ? normalizeCiAutoFixMaxAttempts(body.ci_auto_fix_max_attempts)
+          : undefined,
+      ci_log_command:
+        body.ci_log_command !== undefined ? normalizeCiLogCommand(body.ci_log_command) : undefined,
     })
     if (!updated) {
       sendError(res, 404, 'Project not found')

@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
 
-export type InspectorTabKey = 'workflows' | 'artifacts' | 'inbox' | 'runs';
+export type InspectorTabKey = 'workflows' | 'changes' | 'artifacts' | 'inbox' | 'runs';
 
 export interface TaskInspectorV2Props {
   activeTab: InspectorTabKey;
   onSelectTab: (tab: InspectorTabKey) => void;
   hasActiveWorkflow: boolean;
+  changesCount: number;
   artifactsCount: number;
   pendingApprovalsCount: number;
   runsCount: number;
@@ -16,6 +17,7 @@ export function TaskInspectorV2({
   activeTab,
   onSelectTab,
   hasActiveWorkflow,
+  changesCount,
   artifactsCount,
   pendingApprovalsCount,
   runsCount,
@@ -33,6 +35,16 @@ export function TaskInspectorV2({
         >
           <span>Workflow</span>
           {hasActiveWorkflow && <span className="tab-live-dot" title="Active workflow" />}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'changes'}
+          className={`v2-inspector-tab${activeTab === 'changes' ? ' active' : ''}`}
+          onClick={() => onSelectTab('changes')}
+        >
+          <span>Changes</span>
+          <span className="v2-count">{changesCount}</span>
         </button>
         <button
           type="button"

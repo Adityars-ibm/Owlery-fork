@@ -1,3 +1,4 @@
+import type { DiscoveredSkill } from '../../shared/types/skills.ts'
 import type { Memory, Message, Project, Task } from '../db.ts'
 import type { PrCommentSummary } from '../github.ts'
 import { DEFAULT_EPHEMERAL_STEP_ROLE_PROMPT } from './types.ts'
@@ -128,6 +129,19 @@ function formatMessages(messages: Message[], options: FormatMessagesOptions): st
   }
   selected.reverse()
   return selected.join('\n')
+}
+
+function formatInvokedSkills(skills?: DiscoveredSkill[]): string[] {
+  if (!skills || skills.length === 0) return []
+  const lines: string[] = [
+    `## Invoked Skills`,
+    `The user invoked the following skill(s) for this turn. Read each skill's \`SKILL.md\` file before proceeding and follow its instructions:`,
+  ]
+  for (const skill of skills) {
+    const desc = skill.description ? ` — ${skill.description}` : ''
+    lines.push(`- \`/${skill.name}\` (${skill.scope}, ${skill.source}): \`${skill.path}\`${desc}`)
+  }
+  return lines
 }
 
 function formatTrigger(triggerMessage?: Message | null, promptOverride?: string | null, agentName?: string): string[] {
@@ -460,6 +474,11 @@ export function buildPrompt(input: BuildPromptInput): string {
     }),
   )
 
+  const invokedSkillLines = formatInvokedSkills(input.invokedSkills)
+  if (invokedSkillLines.length > 0) {
+    parts.push(``, ...invokedSkillLines)
+  }
+
   parts.push(``, `## Trigger`, ...formatTrigger(triggerMessage, promptOverride, agent.name))
   parts.push(``, ...collaborationInstructions())
 
@@ -583,6 +602,10 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
       maxTotalChars: 1500,
     }),
   )
+  const invokedSkillLines = formatInvokedSkills(input.invokedSkills)
+  if (invokedSkillLines.length > 0) {
+    parts.push(``, ...invokedSkillLines)
+  }
   parts.push(
     ``,
     `## Trigger`,

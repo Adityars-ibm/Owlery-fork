@@ -19,6 +19,7 @@ export type MainMode =
 export type TaskTabKey =
   | 'chat'
   | 'workflows'
+  | 'changes'
   | 'artifacts'
   | 'inbox'
   | 'runs';
@@ -39,6 +40,7 @@ export const ACTIVITY_LOG_LIMIT = 30;
 export const TASK_TAB_ORDER: readonly TaskTabKey[] = [
   'chat',
   'workflows',
+  'changes',
   'artifacts',
   'inbox',
   'runs',

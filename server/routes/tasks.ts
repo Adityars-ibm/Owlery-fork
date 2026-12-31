@@ -1,6 +1,7 @@
 import process from 'node:process'
 import type { TaskSession, TaskStatus, TaskWorkflow } from '../db.ts'
 import { findLinkedPrForIssue } from '../github.ts'
+import { getTaskDiffAsync } from '../diff.ts'
 import {
   createTaskWorktreeAsync,
   getWorktreeGitStatusAsync,
@@ -260,6 +261,40 @@ export function registerTaskRoutes(router: Router): void {
     }
     const targetPath = existing.worktree_path || project.path
     sendJson(res, 200, await getWorktreeGitStatusAsync(targetPath))
+  })
+
+  router.get('/api/tasks/:taskId/diff', async (_req, res, ctx, params, parsedUrl) => {
+    const existing = ctx.db.getTask(params.taskId)
+    if (!existing) {
+      sendError(res, 404, 'Task not found')
+      return
+    }
+    const rawMode = parsedUrl.searchParams.get('mode')
+    let mode: 'branch' | 'working' = 'branch'
+    if (rawMode !== null && rawMode !== '') {
+      if (rawMode !== 'branch' && rawMode !== 'working') {
+        sendError(res, 400, 'mode must be branch or working')
+        return
+      }
+      mode = rawMode
+    }
+    if (!existing.worktree_path) {
+      sendJson(res, 200, {
+        available: false,
+        reason: 'No worktree created for this task yet.',
+        mode,
+        worktreePath: null,
+        currentBranch: null,
+        baseBranch: null,
+        totalAdditions: 0,
+        totalDeletions: 0,
+        truncated: false,
+        files: [],
+        commits: [],
+      })
+      return
+    }
+    sendJson(res, 200, await getTaskDiffAsync(existing.worktree_path, { mode }))
   })
 
   router.post('/api/tasks/:taskId/complete', async (req, res, ctx, params) => {

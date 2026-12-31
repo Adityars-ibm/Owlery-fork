@@ -50,6 +50,7 @@ import {
   deleteTask,
   dismissNotification,
   fetchNotifications,
+  fetchTaskDiff,
   getGitHubQueue,
   getHealth,
   getTaskArtifacts,
@@ -113,6 +114,7 @@ import { PrStatusBar } from './features/task-room/PrStatusBar';
 import { ProjectBoard } from './features/board/ProjectBoard';
 import { Runs, type RunsScope } from './features/task-room/Runs';
 import { TaskArtifactsTab } from './features/task-room/TaskArtifactsTab';
+import { TaskChangesTab } from './features/task-room/TaskChangesTab';
 import { TaskInspectorV2, type InspectorTabKey } from './features/task-room/TaskInspectorV2';
 import { TaskWorkflowsTab } from './features/workflows/TaskWorkflowsTab';
 import {
@@ -230,6 +232,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [taskArtifacts, setTaskArtifacts] = useState<TaskArtifactSummary[]>([]);
+  const [taskChangedFilesCount, setTaskChangedFilesCount] = useState<number>(0);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
   const [activityLogByRunId, setActivityLogByRunId] = useState<Record<string, string[]>>({});
@@ -572,6 +575,7 @@ export function App() {
     setMessages([]);
     setMemories([]);
     setTaskArtifacts([]);
+    setTaskChangedFilesCount(0);
     setRuns([]);
     setRunActivityByRunId({});
     setActivityLogByRunId({});
@@ -630,6 +634,7 @@ export function App() {
     setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setTaskArtifacts([]);
+    setTaskChangedFilesCount(0);
   }, [activeTaskId]);
 
   const refreshTaskArtifacts = useCallback(async (taskId: string) => {
@@ -1631,6 +1636,71 @@ export function App() {
   const taskHasActiveRun = useMemo(
     () => taskRuns.some((r) => r.status === 'running' || r.status === 'queued'),
     [taskRuns]
+  );
+
+  const taskFinishedRunsCount = useMemo(
+    () =>
+      taskRuns.filter(
+        (r) => r.status === 'completed' || r.status === 'failed' || r.status === 'cancelled'
+      ).length,
+    [taskRuns]
+  );
+
+  const refreshTaskDiffCount = useCallback(async (taskId: string) => {
+    try {
+      const res = await fetchTaskDiff(taskId, 'branch');
+      if (activeTaskIdRef.current === taskId) {
+        setTaskChangedFilesCount(res.available ? res.files.length : 0);
+      }
+    } catch {
+      // Non-blocking: ignore badge count fetch failures.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setTaskChangedFilesCount(0);
+      return;
+    }
+    void refreshTaskDiffCount(activeTaskId);
+  }, [activeTaskId, taskFinishedRunsCount, refreshTaskDiffCount]);
+
+  const handleDiffFileCountChange = useCallback((taskId: string, count: number) => {
+    if (activeTaskIdRef.current === taskId) {
+      setTaskChangedFilesCount(count);
+    }
+  }, []);
+
+  const handleSendDiffFeedback = useCallback(
+    async (content: string, options: { interrupt: boolean }): Promise<boolean> => {
+      if (!activeProject || !activeTask) return false;
+      try {
+        const posted = await postMessage(activeProject.id, {
+          body: content,
+          task_id: activeTask.id,
+          author_type: 'user',
+          author_name: 'user',
+          event_type: null,
+          ...(options.interrupt ? { interrupt: true } : {}),
+        });
+        if (activeProjectIdRef.current === activeProject.id) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === posted.id)
+              ? prev
+              : sortMessagesByCreatedAt([...prev, posted])
+          );
+        }
+        void refreshRuns(activeProject.id);
+        if (uiVersion !== 'v2') {
+          openTaskSection('chat');
+        }
+        return true;
+      } catch (err) {
+        reportError(err);
+        return false;
+      }
+    },
+    [activeProject, activeTask, uiVersion, openTaskSection, refreshRuns, reportError]
   );
 
   const activeTaskCostUsd = useMemo(
@@ -2658,6 +2728,10 @@ export function App() {
           openAttachRequestSeq={workflowAttachRequestSeq}
           onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
           onOpenRuns={() => openTaskSection('runs')}
+          onOpenArtifact={() => {
+            void refreshTaskArtifacts(activeTask.id);
+            openTaskSection('artifacts');
+          }}
           onRefresh={() => {
             void refreshTasks(activeProject.id);
             void refreshWorkflows(activeProject.id);
@@ -2665,6 +2739,20 @@ export function App() {
             void refreshRuns(activeProject.id);
             void refreshTaskWorkflowHistory(activeTask.id);
           }}
+          onError={reportError}
+        />
+      );
+    }
+    if (section === 'changes') {
+      return (
+        <TaskChangesTab
+          taskId={activeTask.id}
+          isTaskDone={activeTask.status === 'done'}
+          agents={agents}
+          isRunning={taskHasActiveRun}
+          refreshToken={taskFinishedRunsCount}
+          onSendFeedback={handleSendDiffFeedback}
+          onFileCountChange={handleDiffFileCountChange}
           onError={reportError}
         />
       );
@@ -3722,6 +3810,10 @@ export function App() {
                       setShowAttachWorkflowPanel(true);
                     }}
                     onCloseAttachPanel={() => setShowAttachWorkflowPanel(false)}
+                    onOpenArtifact={() => {
+                      void refreshTaskArtifacts(activeTask.id);
+                      openTaskSection('artifacts');
+                    }}
                     onTaskUpdated={handleTaskUpdated}
                     onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
                     onRefresh={() => {
@@ -3860,6 +3952,24 @@ export function App() {
                 </button>
                 <button
                   ref={(el) => {
+                    tabButtonRefs.current.changes = el;
+                  }}
+                  id="task-tab-changes"
+                  type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'changes'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'changes' ? 0 : -1}
+                  className={`tab-btn${taskTab === 'changes' ? ' active' : ''}`}
+                  onClick={() => openTaskSection('changes')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'changes')}
+                >
+                  <GitCompare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  Changes
+                  <span className="tab-count">{taskChangedFilesCount}</span>
+                </button>
+                <button
+                  ref={(el) => {
                     tabButtonRefs.current.artifacts = el;
                   }}
                   id="task-tab-artifacts"
@@ -3927,6 +4037,7 @@ export function App() {
                     activeTab={activeV2InspectorTab}
                     onSelectTab={openTaskSection}
                     hasActiveWorkflow={activeTaskHasActiveWorkflow}
+                    changesCount={taskChangedFilesCount}
                     artifactsCount={taskArtifacts.length}
                     pendingApprovalsCount={taskPendingApprovalsCount}
                     runsCount={taskRuns.length}

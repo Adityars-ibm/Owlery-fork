@@ -5,8 +5,72 @@ import type {
   TaskWorkflowStepState,
   TaskWorkflowStepStatus,
   Workflow,
+  WorkflowStepDef,
   WorkflowStepGate,
 } from '../../api';
+
+export function isCommandStep(
+  step: Pick<WorkflowStepDef, 'type'> | null | undefined
+): boolean {
+  return step?.type === 'command';
+}
+
+export function formatCommandDuration(durationMs: number | null | undefined): string {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+    return '';
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  const totalSec = durationMs / 1000;
+  if (totalSec < 10) {
+    return `${totalSec.toFixed(1)}s`;
+  }
+  if (totalSec < 60) {
+    return `${Math.round(totalSec)}s`;
+  }
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = Math.round(totalSec % 60);
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+export function serializeWorkflowStepDef(step: WorkflowStepDef): WorkflowStepDef {
+  if (step.type === 'command') {
+    const label = step.agent.trim() || 'verify';
+    const command = step.command?.trim() ?? '';
+    const out: WorkflowStepDef = {
+      type: 'command',
+      agent: label,
+      command,
+      gate: step.gate,
+      on_fail: step.on_fail === 'send_back' ? 'send_back' : 'pause',
+      save_artifact: step.save_artifact !== false,
+    };
+    if (step.instruction?.trim()) {
+      out.instruction = step.instruction.trim();
+    }
+    if (
+      typeof step.timeout_sec === 'number' &&
+      Number.isFinite(step.timeout_sec) &&
+      step.timeout_sec >= 5 &&
+      step.timeout_sec <= 3600
+    ) {
+      out.timeout_sec = Math.round(step.timeout_sec);
+    }
+    return out;
+  }
+
+  return {
+    agent: step.agent.trim(),
+    gate: step.gate,
+    ...(step.instruction?.trim() ? { instruction: step.instruction.trim() } : {}),
+    ...(step.ephemeral ? { ephemeral: true } : {}),
+    ...(step.ephemeral && step.role_prompt?.trim()
+      ? { role_prompt: step.role_prompt.trim() }
+      : {}),
+    ...(!step.ephemeral && step.fresh_session ? { fresh_session: true } : {}),
+  };
+}
 
 export const TERMINAL_WORKFLOW_STATUSES: ReadonlySet<TaskWorkflowStatus> =
   new Set<TaskWorkflowStatus>(['completed', 'failed', 'cancelled']);
@@ -124,7 +188,7 @@ export function buildWorkflowFlowchart(workflow: TaskWorkflow): WorkflowFlowchar
     nodes.push({
       id: `step-${i}`,
       kind: 'step',
-      label: step.agent,
+      label: step.agent || (isCommandStep(step) ? 'verify' : ''),
       status: step.status,
       isCurrent,
       stepIndex: i,
@@ -361,14 +425,7 @@ export function buildRestartWorkflowInput(
     name: workflow.name,
     max_loops: workflow.max_loops,
     max_cost_usd: workflow.max_cost_usd,
-    steps: workflow.steps.map((s) => ({
-      agent: s.agent,
-      gate: s.gate,
-      ...(s.instruction?.trim() ? { instruction: s.instruction.trim() } : {}),
-      ...(s.ephemeral ? { ephemeral: true } : {}),
-      ...(s.ephemeral && s.role_prompt?.trim() ? { role_prompt: s.role_prompt.trim() } : {}),
-      ...(!s.ephemeral && s.fresh_session ? { fresh_session: true } : {}),
-    })),
+    steps: workflow.steps.map((s) => serializeWorkflowStepDef(s)),
     ...runFlags,
   };
 }

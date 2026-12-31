@@ -98,10 +98,42 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
       },
     ],
   },
+  {
+    id: 'verified-implementation',
+    name: 'Verified Implementation',
+    description:
+      'Implement the change with tests, run deterministic verification checks (auto-looping back on failure), then get an independent review.',
+    max_loops: 2,
+    max_cost_usd: null,
+    steps: [
+      {
+        type: 'agent',
+        agent: 'engineer',
+        instruction: 'Implement the requested change with focused tests.',
+        gate: 'auto',
+      },
+      {
+        type: 'command',
+        agent: 'verify',
+        command: 'npm test && npm run build',
+        instruction: 'Run tests and production build.',
+        on_fail: 'send_back',
+        save_artifact: true,
+        gate: 'auto',
+      },
+      {
+        type: 'agent',
+        agent: 'reviewer',
+        instruction:
+          'Perform an independent read-only review of the diff, tests, and verification output for user approval.',
+        gate: 'approval',
+      },
+    ],
+  },
 ];
 
 export function findMissingWorkflowAgents(
-  steps: ReadonlyArray<{ agent: string; ephemeral?: boolean }>,
+  steps: ReadonlyArray<{ type?: string; agent: string; ephemeral?: boolean }>,
   agents: ReadonlyArray<{ name: string }>
 ): string[] {
   const existing = new Set(agents.map((a) => a.name.trim().toLowerCase()).filter(Boolean));
@@ -109,6 +141,7 @@ export function findMissingWorkflowAgents(
   const missing: string[] = [];
 
   for (const step of steps) {
+    if (step.type === 'command') continue;
     if (step.ephemeral) continue;
     const trimmed = step.agent.trim();
     if (!trimmed) continue;

@@ -44,6 +44,10 @@ const DEFAULT_GITHUB_QUEUE_LIMIT = 50;
 const MIN_GITHUB_QUEUE_LIMIT = 10;
 const MAX_GITHUB_QUEUE_LIMIT = 200;
 const MAX_WORKTREE_SETUP_COMMAND_LENGTH = 1000;
+const DEFAULT_CI_AUTO_FIX_MAX_ATTEMPTS = 2;
+const MIN_CI_AUTO_FIX_MAX_ATTEMPTS = 1;
+const MAX_CI_AUTO_FIX_MAX_ATTEMPTS = 5;
+const MAX_CI_LOG_COMMAND_LENGTH = 1000;
 
 export function ProjectSettings({
   project,
@@ -66,6 +70,15 @@ export function ProjectSettings({
   const [worktreeSetupCommand, setWorktreeSetupCommand] = useState(
     project.worktree_setup_command ?? '',
   );
+  const [ciAutoFixEnabled, setCiAutoFixEnabled] = useState(
+    Boolean(project.ci_auto_fix_enabled),
+  );
+  const [ciAutoFixMaxAttemptsInput, setCiAutoFixMaxAttemptsInput] = useState(
+    String(project.ci_auto_fix_max_attempts ?? DEFAULT_CI_AUTO_FIX_MAX_ATTEMPTS),
+  );
+  const [ciLogCommand, setCiLogCommand] = useState(
+    project.ci_log_command ?? '',
+  );
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -83,6 +96,11 @@ export function ProjectSettings({
     setCustomIssuesRepo(project.github_issues_repo ?? '');
     setQueueLimitInput(String(project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT));
     setWorktreeSetupCommand(project.worktree_setup_command ?? '');
+    setCiAutoFixEnabled(Boolean(project.ci_auto_fix_enabled));
+    setCiAutoFixMaxAttemptsInput(
+      String(project.ci_auto_fix_max_attempts ?? DEFAULT_CI_AUTO_FIX_MAX_ATTEMPTS),
+    );
+    setCiLogCommand(project.ci_log_command ?? '');
     setValidationError(null);
     setSaved(false);
     setDangerAction(null);
@@ -96,6 +114,9 @@ export function ProjectSettings({
     project.github_issues_repo,
     project.github_queue_limit,
     project.worktree_setup_command,
+    project.ci_auto_fix_enabled,
+    project.ci_auto_fix_max_attempts,
+    project.ci_log_command,
   ]);
 
   const dangerModalRef = useModalFocusTrap<HTMLFormElement>({
@@ -107,6 +128,9 @@ export function ProjectSettings({
   });
 
   const currentQueueLimit = project.github_queue_limit ?? DEFAULT_GITHUB_QUEUE_LIMIT;
+  const currentCiAutoFixEnabled = Boolean(project.ci_auto_fix_enabled);
+  const currentCiAutoFixMaxAttempts =
+    project.ci_auto_fix_max_attempts ?? DEFAULT_CI_AUTO_FIX_MAX_ATTEMPTS;
 
   const isDirty =
     name.trim() !== project.name ||
@@ -115,7 +139,10 @@ export function ProjectSettings({
       ? Boolean(project.github_issues_repo)
       : customIssuesRepo.trim() !== (project.github_issues_repo ?? '')) ||
     queueLimitInput.trim() !== String(currentQueueLimit) ||
-    worktreeSetupCommand.trim() !== (project.worktree_setup_command ?? '');
+    worktreeSetupCommand.trim() !== (project.worktree_setup_command ?? '') ||
+    ciAutoFixEnabled !== currentCiAutoFixEnabled ||
+    ciAutoFixMaxAttemptsInput.trim() !== String(currentCiAutoFixMaxAttempts) ||
+    ciLogCommand.trim() !== (project.ci_log_command ?? '');
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -160,6 +187,28 @@ export function ProjectSettings({
       return;
     }
 
+    const trimmedCiMaxAttempts = ciAutoFixMaxAttemptsInput.trim();
+    const parsedCiMaxAttempts = Number(trimmedCiMaxAttempts);
+    if (
+      !trimmedCiMaxAttempts ||
+      !Number.isInteger(parsedCiMaxAttempts) ||
+      parsedCiMaxAttempts < MIN_CI_AUTO_FIX_MAX_ATTEMPTS ||
+      parsedCiMaxAttempts > MAX_CI_AUTO_FIX_MAX_ATTEMPTS
+    ) {
+      setValidationError(
+        `Max auto-fix attempts must be a whole number between ${MIN_CI_AUTO_FIX_MAX_ATTEMPTS} and ${MAX_CI_AUTO_FIX_MAX_ATTEMPTS}.`,
+      );
+      return;
+    }
+
+    const trimmedCiLogCommand = ciLogCommand.trim();
+    if (trimmedCiLogCommand.length > MAX_CI_LOG_COMMAND_LENGTH) {
+      setValidationError(
+        `Custom CI log command must be ${MAX_CI_LOG_COMMAND_LENGTH} characters or fewer.`,
+      );
+      return;
+    }
+
     const queueLimitChanged = parsedQueueLimit !== currentQueueLimit;
 
     setSaving(true);
@@ -170,11 +219,19 @@ export function ProjectSettings({
         github_issues_repo: nextIssuesRepo,
         github_queue_limit: parsedQueueLimit,
         worktree_setup_command: trimmedWorktreeSetupCommand || null,
+        ci_auto_fix_enabled: ciAutoFixEnabled,
+        ci_auto_fix_max_attempts: parsedCiMaxAttempts,
+        ci_log_command: trimmedCiLogCommand || null,
       });
       setCustomIssuesRepo(updated.github_issues_repo ?? '');
       setIssuesRepoMode(updated.github_issues_repo ? 'custom' : 'same');
       setQueueLimitInput(String(updated.github_queue_limit ?? parsedQueueLimit));
       setWorktreeSetupCommand(updated.worktree_setup_command ?? '');
+      setCiAutoFixEnabled(Boolean(updated.ci_auto_fix_enabled));
+      setCiAutoFixMaxAttemptsInput(
+        String(updated.ci_auto_fix_max_attempts ?? parsedCiMaxAttempts),
+      );
+      setCiLogCommand(updated.ci_log_command ?? '');
       setSaved(true);
       onProjectUpdated(updated);
       if (queueLimitChanged) {
@@ -415,6 +472,85 @@ export function ProjectSettings({
           />
           <p className="field-hint">
             Max open issues and PRs fetched per sync (10–200, default 50).
+          </p>
+        </div>
+      </section>
+
+      <section className="card settings-section">
+        <div className="settings-section-header">
+          <h2 className="settings-section-title">CI Auto-Remediation</h2>
+          <p className="field-hint">
+            Automatically wake the primary agent on failing PR checks with bounded retries before
+            escalating to Needs You.
+          </p>
+        </div>
+
+        <label className="checkbox-row">
+          <input
+            id="settings-ci-auto-fix-enabled"
+            type="checkbox"
+            checked={ciAutoFixEnabled}
+            onChange={(e) => {
+              setCiAutoFixEnabled(e.target.checked);
+              setSaved(false);
+              setValidationError(null);
+            }}
+          />
+          <span>
+            <strong>Auto-fix failing CI</strong>
+            <span className="field-hint" style={{ display: 'block' }}>
+              Off by default. Retries are skipped on external PRs, done tasks, active workflows, or
+              when the task budget ceiling is reached, and escalate to Needs You once attempts are
+              exhausted.
+            </span>
+          </span>
+        </label>
+
+        <div className="field">
+          <label className="field-label" htmlFor="settings-ci-auto-fix-max-attempts">
+            Max auto-fix attempts
+          </label>
+          <input
+            id="settings-ci-auto-fix-max-attempts"
+            type="number"
+            min={MIN_CI_AUTO_FIX_MAX_ATTEMPTS}
+            max={MAX_CI_AUTO_FIX_MAX_ATTEMPTS}
+            step={1}
+            className="input settings-queue-limit-input"
+            value={ciAutoFixMaxAttemptsInput}
+            onChange={(e) => {
+              setCiAutoFixMaxAttemptsInput(e.target.value);
+              setSaved(false);
+              setValidationError(null);
+            }}
+          />
+          <p className="field-hint">
+            Bounded retries before escalating to Needs You (1–5, default 2). Resets automatically
+            when CI passes.
+          </p>
+        </div>
+
+        <div className="field">
+          <label className="field-label" htmlFor="settings-ci-log-command">
+            Custom CI log command <span className="field-hint">(optional)</span>
+          </label>
+          <input
+            id="settings-ci-log-command"
+            type="text"
+            className="input input-mono"
+            placeholder="e.g. ./scripts/fetch-sps-logs.sh"
+            value={ciLogCommand}
+            onChange={(e) => {
+              setCiLogCommand(e.target.value);
+              setSaved(false);
+              setValidationError(null);
+            }}
+          />
+          <p className="field-hint">
+            Optional shell hook for IBM SPS, Tekton, or custom CI providers (30s timeout).
+            Receives <code>OWLERY_CI_CHECK_NAME</code>, <code>OWLERY_CI_DETAILS_URL</code>,{' '}
+            <code>OWLERY_PR_NUMBER</code>, <code>OWLERY_PR_URL</code>, and{' '}
+            <code>OWLERY_HEAD_SHA</code>.
           </p>
         </div>
       </section>

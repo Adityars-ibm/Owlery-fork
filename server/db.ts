@@ -97,10 +97,17 @@ export type {
 } from './db/connection.ts'
 
 export {
+  CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT,
+  CI_AUTO_FIX_MAX_ATTEMPTS_MAX,
+  CI_AUTO_FIX_MAX_ATTEMPTS_MIN,
+  CI_LOG_COMMAND_MAX_LENGTH,
   GITHUB_QUEUE_LIMIT_MAX,
   GITHUB_QUEUE_LIMIT_MIN,
   VALID_NOTIFICATION_KINDS,
   WORKTREE_SETUP_COMMAND_MAX_LENGTH,
+  normalizeCiAutoFixEnabled,
+  normalizeCiAutoFixMaxAttempts,
+  normalizeCiLogCommand,
   normalizeGitHubRepo,
   normalizeWorktreeSetupCommand,
 } from './db/connection.ts'

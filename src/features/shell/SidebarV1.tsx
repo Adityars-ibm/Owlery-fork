@@ -1,6 +1,6 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   Bell,
-  BellOff,
   Bot,
   Brain,
   CheckCircle2,
@@ -8,26 +8,20 @@ import {
   ChevronRight,
   Download,
   Folder,
-  Layers,
   LayoutGrid,
   ListTodo,
   Loader2,
-  Monitor,
-  Moon,
   Plus,
-  Radio,
   Search,
   Settings,
-  Sun,
-  Terminal,
   Trash2,
-  User,
   Workflow as WorkflowIcon,
   X,
 } from 'lucide-react';
 import { ICON_SIZE, ICON_STROKE, OwlMark } from '../../ui/icons';
 import { workflowDotColor, workflowStatusLabel } from '../../utils/appHelpers';
 import type { SidebarV2Props } from './SidebarV2';
+import { StatusFooterBar } from './StatusFooterBar';
 
 export type SidebarV1Props = SidebarV2Props;
 
@@ -64,24 +58,35 @@ export function SidebarV1({
     onOpenGitHubImport,
   } = taskNav;
 
-  const {
-    sseConnected,
-    onReconnectSse,
-    health,
-    onRefreshHealth,
-    notificationsEnabled,
-    onToggleNotifications,
-    userProfile,
-    onOpenProfile,
-  } = systemStatus;
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [workspaceOpen, setWorkspaceOpen] = useState(true);
+  const statusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!statusMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (statusMenuRef.current && !statusMenuRef.current.contains(target)) {
+        setStatusMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setStatusMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [statusMenuOpen]);
 
   const {
     showNotificationCenter,
     onToggleNotificationCenter,
     onOpenQuickSwitcher,
-    themeMode,
-    onCycleTheme,
-    onToggleUiVersion,
   } = uiControls;
 
   const unreadNotificationCount = counts.unreadNotifications;
@@ -347,251 +352,87 @@ export function SidebarV1({
 
             {/* Workspace resources section */}
             <div className="sidebar-section">
-              <div className="sidebar-section-header">
+              <button
+                type="button"
+                className="sidebar-section-toggle"
+                onClick={() => setWorkspaceOpen((v) => !v)}
+                aria-expanded={workspaceOpen}
+              >
                 <span className="sidebar-label">Workspace</span>
-              </div>
-              <div className="sidebar-nav-list">
-                <button
-                  type="button"
-                  className={`sidebar-nav-item${mainMode === 'agents' ? ' active' : ''}`}
-                  onClick={() => {
-                    onSelectMainMode('agents');
-                    mobileNav.onClose();
-                  }}
-                >
-                  <Bot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  <span>Agents</span>
-                  <span className="tab-count push-right">{counts.agents}</span>
-                  {counts.runningAgents > 0 && <span className="tab-live-dot" title="Agent running" />}
-                </button>
-                <button
-                  type="button"
-                  className={`sidebar-nav-item${mainMode === 'workflows' ? ' active' : ''}`}
-                  onClick={() => {
-                    onSelectMainMode('workflows');
-                    mobileNav.onClose();
-                  }}
-                >
-                  <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  <span>Workflows</span>
-                  <span className="tab-count push-right">{counts.workflows}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`sidebar-nav-item${mainMode === 'memory' ? ' active' : ''}`}
-                  onClick={() => {
-                    onSelectMainMode('memory');
-                    mobileNav.onClose();
-                  }}
-                >
-                  <Brain size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  <span>Memory</span>
-                  <span className="tab-count push-right">{counts.memories}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`sidebar-nav-item${mainMode === 'settings' ? ' active' : ''}`}
-                  onClick={() => {
-                    onSelectMainMode('settings');
-                    mobileNav.onClose();
-                  }}
-                >
-                  <Settings size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                  <span>Settings</span>
-                </button>
-              </div>
+                {workspaceOpen ? (
+                  <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                ) : (
+                  <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                )}
+              </button>
+              {workspaceOpen && (
+                <div className="sidebar-nav-list">
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'agents' ? ' active' : ''}`}
+                    onClick={() => {
+                      onSelectMainMode('agents');
+                      mobileNav.onClose();
+                    }}
+                  >
+                    <Bot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Agents</span>
+                    <span className="tab-count push-right">{counts.agents}</span>
+                    {counts.runningAgents > 0 && <span className="tab-live-dot" title="Agent running" />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'workflows' ? ' active' : ''}`}
+                    onClick={() => {
+                      onSelectMainMode('workflows');
+                      mobileNav.onClose();
+                    }}
+                  >
+                    <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Workflows</span>
+                    <span className="tab-count push-right">{counts.workflows}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'memory' ? ' active' : ''}`}
+                    onClick={() => {
+                      onSelectMainMode('memory');
+                      mobileNav.onClose();
+                    }}
+                  >
+                    <Brain size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Memory</span>
+                    <span className="tab-count push-right">{counts.memories}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item${mainMode === 'settings' ? ' active' : ''}`}
+                    onClick={() => {
+                      onSelectMainMode('settings');
+                      mobileNav.onClose();
+                    }}
+                  >
+                    <Settings size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                    <span>Settings</span>
+                  </button>
+                </div>
+              )}
             </div>
           </>
         )}
       </div>
 
-      <div className="sidebar-footer">
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onOpenProfile}
-          title={
-            userProfile?.configured && userProfile.handle
-              ? `Signed in as @${userProfile.handle}`
-              : 'Set up your profile and relay connection'
-          }
-        >
-          <span className="status-row-label">
-            <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            Profile
-          </span>
-          <span className="status-row-trailing">
-            <span
-              className={`status-indicator status-row-profile-indicator ${
-                userProfile?.configured && userProfile.handle ? 'ok' : 'muted'
-              }`}
-            >
-              <span className="dot" />
-              <span className="status-row-profile-handle">
-                {userProfile?.configured && userProfile.handle
-                  ? `@${userProfile.handle}`
-                  : 'Set up'}
-              </span>
-            </span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onReconnectSse}
-          title="Click to reconnect SSE stream and refresh active data"
-        >
-          <span className="status-row-label">
-            <Radio size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            SSE Stream
-          </span>
-          <span className="status-row-trailing">
-            <span className={`status-indicator ${sseConnected ? 'ok' : 'bad'}`}>
-              <span className={`dot${sseConnected ? ' pulse' : ''}`} />
-              {sseConnected ? 'Live' : 'Disconnected'}
-            </span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onRefreshHealth}
-          title="Click to re-check Bob CLI availability"
-        >
-          <span className="status-row-label">
-            <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            Bob CLI
-          </span>
-          <span className="status-row-trailing">
-            <span
-              className={`status-indicator ${
-                health === null ? 'warn' : health.bobAvailable ? 'ok' : 'bad'
-              }`}
-            >
-              <span className="dot" />
-              {health === null ? 'Checking...' : health.bobAvailable ? 'Available' : 'Missing'}
-            </span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onToggleNotifications}
-          title={
-            typeof Notification === 'undefined'
-              ? 'Browser notifications unsupported'
-              : notificationsEnabled
-                ? 'Disable background OS notifications'
-                : 'Enable background OS notifications for Needs You & finished runs'
-          }
-        >
-          <span className="status-row-label">
-            {notificationsEnabled ? (
-              <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            ) : (
-              <BellOff size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            )}
-            Alerts
-          </span>
-          <span className="status-row-trailing">
-            <span
-              className={`status-indicator ${
-                typeof Notification === 'undefined'
-                  ? 'warn'
-                  : notificationsEnabled
-                    ? 'ok'
-                    : 'muted'
-              }`}
-            >
-              <span className="dot" />
-              {typeof Notification === 'undefined'
-                ? 'N/A'
-                : notificationsEnabled
-                  ? 'On'
-                  : 'Off'}
-            </span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onCycleTheme}
-          title={`Theme: ${themeMode} (click to cycle System / Dark / Light)`}
-          aria-label={`Theme: ${themeMode}. Click to switch theme`}
-        >
-          <span className="status-row-label">
-            {themeMode === 'dark' ? (
-              <Moon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            ) : themeMode === 'light' ? (
-              <Sun size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            ) : (
-              <Monitor size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            )}
-            Theme
-          </span>
-          <span className="status-row-trailing">
-            <span className="status-indicator muted theme-indicator">
-              {themeMode === 'system' ? 'System' : themeMode === 'dark' ? 'Dark' : 'Light'}
-            </span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="status-row status-row-btn"
-          onClick={onToggleUiVersion}
-          title="Switch to the decluttered v2 interface"
-          aria-label="Interface: v1 Classic. Click to switch to v2"
-        >
-          <span className="status-row-label">
-            <Layers size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-            Interface
-          </span>
-          <span className="status-row-trailing">
-            <span className="status-indicator muted">v1 · Try v2</span>
-            <ChevronRight
-              size={ICON_SIZE.xs}
-              strokeWidth={ICON_STROKE}
-              className="status-row-chevron"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-      </div>
+      <StatusFooterBar
+        containerRef={statusMenuRef}
+        open={statusMenuOpen}
+        onToggle={() => setStatusMenuOpen((prev) => !prev)}
+        onClose={() => setStatusMenuOpen(false)}
+        systemStatus={systemStatus}
+        themeMode={uiControls.themeMode}
+        onCycleTheme={uiControls.onCycleTheme}
+        onToggleUiVersion={uiControls.onToggleUiVersion}
+        uiVersion="v1"
+      />
     </aside>
   );
 }

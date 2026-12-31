@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { DiscoveredSkill } from '../../shared/types/skills.ts'
 import type { Agent, Memory, Message, Project, Task } from '../db.ts'
 import type { PrStatusSnapshot } from '../github.ts'
 
@@ -52,6 +53,7 @@ export interface BuildPromptInput {
   prStatus?: PrStatusForPrompt | null
   lastPrHeadSha?: string | null
   prWorktreeStatus?: PrWorktreeStatus | null
+  invokedSkills?: DiscoveredSkill[]
 }
 
 export const DEFAULT_EPHEMERAL_STEP_ROLE_PROMPT =

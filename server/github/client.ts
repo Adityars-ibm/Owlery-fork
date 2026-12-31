@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
+import fs from 'node:fs'
 import { promisify } from 'node:util'
 import type {
   CiSummary,
@@ -161,17 +162,19 @@ function parseCheckItem(raw: Record<string, unknown>): PrCheck {
     const rawState = typeof raw.state === 'string' ? raw.state.trim().toUpperCase() : 'UNKNOWN'
     const detailsUrl =
       normalizeNullableString(raw.targetUrl) ?? normalizeNullableString(raw.detailsUrl)
+    const description = normalizeNullableString(raw.description)
+    const descField = description ? { description } : {}
 
     if (rawState === 'PENDING' || rawState === 'EXPECTED') {
-      return { name, status: 'PENDING', conclusion: null, detailsUrl }
+      return { name, status: 'PENDING', conclusion: null, detailsUrl, ...descField }
     }
     if (rawState === 'SUCCESS') {
-      return { name, status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl }
+      return { name, status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl, ...descField }
     }
     if (rawState === 'FAILURE' || rawState === 'ERROR') {
-      return { name, status: 'COMPLETED', conclusion: rawState, detailsUrl }
+      return { name, status: 'COMPLETED', conclusion: rawState, detailsUrl, ...descField }
     }
-    return { name, status: rawState || 'UNKNOWN', conclusion: null, detailsUrl }
+    return { name, status: rawState || 'UNKNOWN', conclusion: null, detailsUrl, ...descField }
   }
 
   // CheckRun
@@ -821,6 +824,238 @@ export function extractPrRefFromText(
   const prNumMatch = text.match(/\b(?:PR|pull request)\s+#(\d+)\b/i)
   if (!prNumMatch) return null
   return `https://${repoMatch[1]}/pull/${prNumMatch[1]}`
+}
+
+export interface ParsedGitHubRepoRef {
+  host: string
+  owner: string
+  repo: string
+  fullRepo: string
+}
+
+export function parseGitHubRepoFromUrl(url: string): ParsedGitHubRepoRef | null {
+  if (!url) return null
+  const match = url
+    .trim()
+    .match(
+      /^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/(?:pull|issues|actions|runs|commit|commits)\b|$|[/?#])/i,
+    )
+  if (!match) return null
+  const host = match[1].toLowerCase()
+  const owner = match[2]
+  const repo = match[3]
+  if (!host || !owner || !repo) return null
+  return { host, owner, repo, fullRepo: `${host}/${owner}/${repo}` }
+}
+
+export interface FetchCiFailureContextOptions {
+  ghBin?: string
+  execFn?: ExecFileFn
+  ciLogCommand?: string | null
+  worktreePath?: string | null
+  maxTotalBytes?: number
+  commandTimeoutMs?: number
+}
+
+const DEFAULT_CI_CONTEXT_MAX_BYTES = 8 * 1024
+const CI_COMMAND_TIMEOUT_MS = 30_000
+const CI_BOT_AUTHOR_RE =
+  /(?:bot|\[bot\]|ci|tekton|sps|actions|jenkins|sonar|codecov|travis|circle|buildkite|netlify|vercel)/i
+
+function tailChars(text: string, maxChars: number): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= maxChars) return trimmed
+  return `…${trimmed.slice(trimmed.length - (maxChars - 1))}`
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const suffix = '\n… [CI context truncated]'
+  const target = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'))
+  let out = text
+  while (out.length > 0 && Buffer.byteLength(out, 'utf8') > target) {
+    out = out.slice(0, Math.floor(out.length * 0.9))
+  }
+  return `${out.trimEnd()}${suffix}`
+}
+
+export async function fetchCiFailureContext(
+  repoPath: string,
+  snapshot: PrStatusSnapshot,
+  opts: FetchCiFailureContextOptions = {},
+): Promise<string> {
+  const ghBin = opts.ghBin ?? 'gh'
+  const execFn = opts.execFn ?? defaultExecFn
+  const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_CI_CONTEXT_MAX_BYTES
+  const commandTimeoutMs = opts.commandTimeoutMs ?? CI_COMMAND_TIMEOUT_MS
+  const failedChecks = snapshot.failedChecks ?? []
+  const sections: string[] = []
+  let gotDetailedLogs = false
+
+  // Always start with failing checks list (including StatusContext descriptions & links)
+  if (failedChecks.length > 0) {
+    const checkLines = failedChecks.map((c) => {
+      const desc = c.description ? ` — ${c.description}` : ''
+      const link = c.detailsUrl ? ` (${c.detailsUrl})` : ''
+      return `- **${c.name}**${desc}${link}`
+    })
+    sections.push(`### Failing checks\n${checkLines.join('\n')}`)
+  }
+
+  const repoRef = parseGitHubRepoFromUrl(snapshot.url)
+
+  // Tier 1: GitHub Actions failed logs
+  const seenRunIds = new Set<string>()
+  for (const check of failedChecks) {
+    if (seenRunIds.size >= 3) break
+    const url = check.detailsUrl ?? ''
+    const runMatch = url.match(/\/actions\/runs\/(\d+)/i)
+    if (!runMatch) continue
+    const runId = runMatch[1]
+    if (seenRunIds.has(runId)) continue
+    seenRunIds.add(runId)
+
+    const runRepoRef = parseGitHubRepoFromUrl(url) ?? repoRef
+    const repoArg = runRepoRef
+      ? runRepoRef.host === 'github.com'
+        ? `${runRepoRef.owner}/${runRepoRef.repo}`
+        : runRepoRef.fullRepo
+      : null
+    const args = ['run', 'view', runId, ...(repoArg ? ['--repo', repoArg] : []), '--log-failed']
+    try {
+      const { stdout } = await execFn(ghBin, args, { cwd: repoPath, timeout: DEFAULT_TIMEOUT_MS })
+      const logText = (stdout ?? '').trim()
+      if (logText) {
+        gotDetailedLogs = true
+        sections.push(
+          `### GitHub Actions log (run ${runId})\n\`\`\`text\n${tailChars(logText, 2800)}\n\`\`\``,
+        )
+      }
+    } catch {
+      // Gracefully ignore missing permissions / SSO / non-Actions logs.
+    }
+  }
+
+  // Tier 2: GitHub CheckRuns output (any provider: Tekton / SPS / Sonar / CodeQL)
+  if (snapshot.headRefOid && repoRef) {
+    try {
+      const endpoint = `repos/${repoRef.owner}/${repoRef.repo}/commits/${encodeURIComponent(snapshot.headRefOid)}/check-runs`
+      const { stdout } = await execFn(
+        ghBin,
+        ['api', '--hostname', repoRef.host, endpoint],
+        { cwd: repoPath, timeout: DEFAULT_TIMEOUT_MS },
+      )
+      const parsed: unknown = stdout.trim() ? JSON.parse(stdout) : {}
+      const rawRuns =
+        parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).check_runs)
+          ? ((parsed as Record<string, unknown>).check_runs as unknown[])
+          : []
+      const failingNames = new Set(failedChecks.map((c) => c.name.trim().toLowerCase()))
+      const checkRunBlocks: string[] = []
+      for (const item of rawRuns) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+        const conclusion = typeof rec.conclusion === 'string' ? rec.conclusion.trim().toUpperCase() : ''
+        if (!failingNames.has(name.toLowerCase()) && !FAILED_CONCLUSIONS.has(conclusion)) continue
+        const output =
+          rec.output && typeof rec.output === 'object'
+            ? (rec.output as Record<string, unknown>)
+            : null
+        if (!output) continue
+        const title = normalizeNullableString(output.title)
+        const summary = normalizeNullableString(output.summary)
+        const text = normalizeNullableString(output.text)
+        const parts = [title && `**${title}**`, summary, text && tailChars(text, 1200)].filter(Boolean)
+        if (parts.length > 0) {
+          checkRunBlocks.push(`#### ${name || 'Check run'}\n${parts.join('\n\n')}`)
+        }
+      }
+      if (checkRunBlocks.length > 0) {
+        gotDetailedLogs = true
+        sections.push(`### Check run details\n${checkRunBlocks.slice(0, 4).join('\n\n')}`)
+      }
+    } catch {
+      // Gracefully fall back if CheckRuns API is unavailable or restricted.
+    }
+  }
+
+  // Tier 3: StatusContext descriptions (if any)
+  const descLines = failedChecks
+    .filter((c) => Boolean(c.description && c.description.trim()))
+    .map((c) => `- **${c.name}**: ${c.description!.trim()}`)
+  if (descLines.length > 0) {
+    sections.push(`### Status check descriptions\n${descLines.join('\n')}`)
+  }
+
+  // Tier 4: Optional project.ci_log_command hook
+  const ciLogCommand = opts.ciLogCommand?.trim() || ''
+  if (ciLogCommand) {
+    const primaryCheck = failedChecks[0] ?? null
+    const cwd =
+      opts.worktreePath && fs.existsSync(opts.worktreePath) ? opts.worktreePath : repoPath
+    try {
+      const hookResult = await new Promise<{ stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          '/bin/sh',
+          ['-lc', ciLogCommand],
+          {
+            cwd,
+            timeout: commandTimeoutMs,
+            maxBuffer: 1024 * 1024,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              OWLERY_CI_CHECK_NAME: primaryCheck?.name ?? '',
+              OWLERY_CI_DETAILS_URL: primaryCheck?.detailsUrl ?? '',
+              OWLERY_PR_NUMBER: snapshot.number > 0 ? String(snapshot.number) : '',
+              OWLERY_PR_URL: snapshot.url ?? '',
+              OWLERY_HEAD_SHA: snapshot.headRefOid ?? '',
+            },
+          },
+          (_err, stdout, stderr) => {
+            resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+          },
+        )
+      })
+      const combined = `${hookResult.stdout}\n${hookResult.stderr}`.trim()
+      if (combined) {
+        gotDetailedLogs = true
+        sections.push(
+          `### Custom CI log hook output\n\`\`\`text\n${tailChars(combined, 2800)}\n\`\`\``,
+        )
+      }
+    } catch {
+      // Never break CI notification flow if custom hook fails.
+    }
+  }
+
+  // Tier 5: Relevant recent CI / bot comments
+  const failingLower = failedChecks.map((c) => c.name.trim().toLowerCase()).filter(Boolean)
+  const relevantComments = (snapshot.comments ?? [])
+    .filter((c) => {
+      if (!c.body || !c.body.trim()) return false
+      if (CI_BOT_AUTHOR_RE.test(c.author ?? '')) return true
+      const lowerBody = c.body.toLowerCase()
+      return failingLower.some((name) => name.length >= 3 && lowerBody.includes(name))
+    })
+    .slice(0, 3)
+  if (relevantComments.length > 0) {
+    const commentLines = relevantComments.map((c) => {
+      const who = c.author ? `@${c.author}` : 'CI bot'
+      return `- **${who}**: ${truncateText(c.body.replace(/\s+/g, ' '), 500)}`
+    })
+    sections.push(`### Related CI comments\n${commentLines.join('\n')}`)
+  }
+
+  // Fallback notice when external logs could not be fetched (e.g., behind SSO)
+  if (!gotDetailedLogs) {
+    sections.push(
+      'External CI logs could not be retrieved automatically (they may be behind SSO or require additional permissions). Check the failing check links above and reproduce locally with the project test/build commands before pushing a fix.',
+    )
+  }
+
+  return truncateUtf8Bytes(sections.join('\n\n'), maxTotalBytes)
 }
 
 export async function fetchPrStatus(

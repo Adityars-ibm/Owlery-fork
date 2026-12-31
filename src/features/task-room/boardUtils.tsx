@@ -120,6 +120,24 @@ export function detectMentionQuery(value: string, cursorPos: number): MentionQue
   return { start, end: cursorPos, query };
 }
 
+export interface SlashQueryState {
+  start: number;
+  end: number;
+  query: string;
+}
+
+const SLASH_TRIGGER_RE = /(?:^|[\s([{"'])\/([a-zA-Z0-9._-]*)$/;
+
+export function detectSlashQuery(value: string, cursorPos: number): SlashQueryState | null {
+  const beforeCursor = value.slice(0, cursorPos);
+  const match = SLASH_TRIGGER_RE.exec(beforeCursor);
+  if (!match) return null;
+  const query = match[1];
+  const start = cursorPos - query.length - 1;
+  if (start < 0 || value[start] !== '/') return null;
+  return { start, end: cursorPos, query };
+}
+
 export function formatAgentMentionHint(agent: Agent, isDefault: boolean): string {
   const parts: string[] = [];
   if (isDefault) parts.push('default');

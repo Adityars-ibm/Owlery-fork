@@ -41,6 +41,7 @@ export interface PrCheck {
   status: string
   conclusion: string | null
   detailsUrl: string | null
+  description?: string | null
 }
 
 export interface PrReview {
@@ -72,6 +73,14 @@ export interface PrCommentSummary {
   line?: number | null
 }
 
+export interface PrCiAutoFixState {
+  enabled: boolean
+  attempts: number
+  maxAttempts: number
+  lastHeadSha: string | null
+  exhausted: boolean
+}
+
 export interface PrStatusSnapshot {
   url: string
   number: number
@@ -100,6 +109,7 @@ export interface PrStatusSnapshot {
   latestFeedback: string | null
   fetchedAt: string
   error?: string | null
+  ciAutoFix?: PrCiAutoFixState
 }
 
 export interface GitHubQueueSnapshot {

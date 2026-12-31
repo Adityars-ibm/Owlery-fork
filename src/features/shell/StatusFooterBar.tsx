@@ -11,7 +11,7 @@ import {
   User,
 } from 'lucide-react';
 import { ICON_SIZE, ICON_STROKE } from '../../ui/icons';
-import type { ThemeMode } from '../../utils/appHelpers';
+import type { ThemeMode, UiVersion } from '../../utils/appHelpers';
 import type { SystemStatusProps } from './SidebarV2';
 
 export interface StatusFooterBarProps {
@@ -23,6 +23,7 @@ export interface StatusFooterBarProps {
   themeMode: ThemeMode;
   onCycleTheme: () => void;
   onToggleUiVersion: () => void;
+  uiVersion?: UiVersion;
 }
 
 export function StatusFooterBar({
@@ -34,6 +35,7 @@ export function StatusFooterBar({
   themeMode,
   onCycleTheme,
   onToggleUiVersion,
+  uiVersion = 'v2',
 }: StatusFooterBarProps) {
   const {
     sseConnected,
@@ -152,7 +154,9 @@ export function StatusFooterBar({
                 <Layers size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
                 <span>UI Version</span>
               </span>
-              <span className="v2-version-chip">v2 · Switch to v1</span>
+              <span className="v2-version-chip">
+                {uiVersion === 'v1' ? 'v1 · Try v2' : 'v2 · Switch to v1'}
+              </span>
             </button>
           </div>
         </div>

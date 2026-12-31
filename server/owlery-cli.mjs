@@ -419,7 +419,7 @@ async function main() {
         fail('Specify either --template or --name with --steps/--steps-file, not both')
       }
       if (!template && (!name || (!hasStepsInline && !hasStepsFile))) {
-        fail('Usage: owlery workflow propose (--template <id-or-name> | --name "<name>" (--steps \'<json>\' | --steps-file <path>)) [--prompt "<msg>"] [--description "<desc>"] [--save-template] [--max-loops <n>] [--max-cost <usd>] [--task <id>]')
+        fail('Usage: owlery workflow propose (--template <id-or-name> | --name "<name>" (--steps \'<json>\' | --steps-file <path>)) [--prompt "<msg>"] [--description "<desc>"] [--save-template] [--max-loops <n>] [--max-cost <usd>] [--task <id>]\nSteps may be agent steps ({agent, gate, instruction?}) or deterministic shell command steps ({type: "command", command, agent?: "verify", gate, timeout_sec?: 300, on_fail?: "pause"|"send_back", save_artifact?: true}).')
       }
 
       const payload = {}
