@@ -1,0 +1,48 @@
+/* ============================================================================
+ * Owlery v2 UI Overhaul — Design Tokens
+ * Strictly scoped under [data-ui="v2"] so v1 (Classic) remains untouched.
+ * Design language: tonal elevation, hairline dividers, amber strictly for
+ * primary CTAs and Needs You attention states.
+ * ============================================================================ */
+
+[data-ui="v2"] {
+  --bg-app: #0b0f17;
+  --bg-sidebar: #0f141e;
+  --bg-surface: #141b28;
+  --bg-surface-elevated: #1a2333;
+  --bg-input: #0d121c;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(245, 158, 11, 0.12);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --sidebar-width: 256px;
+}
+
+[data-ui="v2"][data-theme="light"] {
+  --bg-app: #f5f7fb;
+  --bg-sidebar: #edf1f7;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #f1f5f9;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(217, 119, 6, 0.1);
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.16);
+}
+
+@media (prefers-color-scheme: light) {
+  [data-ui="v2"]:not([data-theme="dark"]):not([data-theme="light"]) {
+    --bg-app: #f5f7fb;
+    --bg-sidebar: #edf1f7;
+    --bg-surface: #ffffff;
+    --bg-surface-elevated: #f1f5f9;
+    --bg-input: #ffffff;
+    --bg-hover: rgba(15, 23, 42, 0.045);
+    --bg-active: rgba(217, 119, 6, 0.1);
+    --border-subtle: rgba(15, 23, 42, 0.07);
+    --border: rgba(15, 23, 42, 0.1);
+    --border-strong: rgba(15, 23, 42, 0.16);
+  }
+}

@@ -13,45 +13,30 @@ import {
   AlertCircle,
   AlertTriangle,
   Bell,
-  BellOff,
-  Bot,
-  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   CircleDot,
   Copy,
-  Download,
   ExternalLink,
   FileText,
-  Folder,
   FolderGit2,
   FolderPlus,
   GitBranch,
   GitCompare,
-  GitPullRequest,
   Inbox,
   Layers,
-  LayoutGrid,
   ListTodo,
   Loader2,
   Menu,
   MessageSquare,
-  Monitor,
-  Moon,
   PanelRight,
   Pencil,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
-  Search,
-  Settings,
-  Sun,
-  Terminal,
   Trash2,
-  User,
   Workflow as WorkflowIcon,
   X,
 } from 'lucide-react';
@@ -112,22 +97,24 @@ import {
   type TaskWorkflow,
   type Workflow,
 } from './api';
-import { Board } from './Board';
-import { AddProjectModal } from './components/AddProjectModal';
-import { NewTaskModal } from './components/NewTaskModal';
-import { QuickSwitcherModal } from './components/QuickSwitcherModal';
-import { ConfirmDialog } from './ConfirmDialog';
+import { Board } from './features/task-room/Board';
+import { AddProjectModal } from './features/modals/AddProjectModal';
+import { NewTaskModal } from './features/modals/NewTaskModal';
+import { QuickSwitcherModal } from './features/modals/QuickSwitcherModal';
+import { ConfirmDialog } from './ui/ConfirmDialog';
 import { useTheme } from './hooks/useTheme';
 import { useUiVersion } from './hooks/useUiVersion';
-import { SidebarV2 } from './v2/SidebarV2';
-import { BobcoinIcon, ICON_SIZE, ICON_STROKE, OwlMark } from './icons';
-import { InboxView } from './Inbox';
-import { NotificationCenter, type NotificationTargetTab } from './NotificationCenter';
-import { PrStatusBar } from './PrStatusBar';
-import { ProjectBoard } from './ProjectBoard';
-import { Runs, type RunsScope } from './Runs';
-import { TaskArtifactsTab } from './TaskArtifactsTab';
-import { TaskWorkflowsTab } from './TaskWorkflowsTab';
+import { SidebarV1 } from './features/shell/SidebarV1';
+import { SidebarV2, type SidebarV2Props } from './features/shell/SidebarV2';
+import { BobcoinIcon, ICON_SIZE, ICON_STROKE } from './ui/icons';
+import { InboxView } from './features/task-room/Inbox';
+import { NotificationCenter, type NotificationTargetTab } from './features/modals/NotificationCenter';
+import { PrStatusBar } from './features/task-room/PrStatusBar';
+import { ProjectBoard } from './features/board/ProjectBoard';
+import { Runs, type RunsScope } from './features/task-room/Runs';
+import { TaskArtifactsTab } from './features/task-room/TaskArtifactsTab';
+import { TaskInspectorV2, type InspectorTabKey } from './features/task-room/TaskInspectorV2';
+import { TaskWorkflowsTab } from './features/workflows/TaskWorkflowsTab';
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
   ACTIVE_WORKFLOW_STATUSES,
@@ -149,21 +136,21 @@ import {
   type MainMode,
   type TaskTabKey,
 } from './utils/appHelpers';
-import { WorkflowStepper } from './WorkflowStepper';
-import './task-header.css';
+import { WorkflowStepper } from './features/workflows/WorkflowStepper';
+import './styles/task-header.css';
 
-const Agents = lazy(() => import('./Agents').then((m) => ({ default: m.Agents })));
+const Agents = lazy(() => import('./features/workspace/Agents').then((m) => ({ default: m.Agents })));
 const GitHubImportModal = lazy(() =>
-  import('./GitHubImportModal').then((m) => ({ default: m.GitHubImportModal }))
+  import('./features/modals/GitHubImportModal').then((m) => ({ default: m.GitHubImportModal }))
 );
-const MemoryView = lazy(() => import('./Memory').then((m) => ({ default: m.MemoryView })));
+const MemoryView = lazy(() => import('./features/workspace/Memory').then((m) => ({ default: m.MemoryView })));
 const ProjectSettings = lazy(() =>
-  import('./ProjectSettings').then((m) => ({ default: m.ProjectSettings }))
+  import('./features/workspace/ProjectSettings').then((m) => ({ default: m.ProjectSettings }))
 );
 const UserProfileModal = lazy(() =>
-  import('./UserProfileModal').then((m) => ({ default: m.UserProfileModal }))
+  import('./features/modals/UserProfileModal').then((m) => ({ default: m.UserProfileModal }))
 );
-const Workflows = lazy(() => import('./Workflows').then((m) => ({ default: m.Workflows })));
+const Workflows = lazy(() => import('./features/workflows/Workflows').then((m) => ({ default: m.Workflows })));
 
 function ViewLoadingFallback() {
   return (
@@ -221,9 +208,16 @@ export function App() {
   const [v2InspectorOpen, setV2InspectorOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1100 : true
   );
-  const [v2InspectorTab, setV2InspectorTab] = useState<
-    'workflows' | 'artifacts' | 'inbox' | 'runs'
-  >('workflows');
+  const [v2InspectorTab, setV2InspectorTab] = useState<InspectorTabKey>('workflows');
+  const openTaskSection = useCallback((tab: TaskTabKey) => {
+    setTaskTab(tab);
+    if (tab !== 'chat') {
+      setV2InspectorTab(tab);
+      setV2InspectorOpen(true);
+    }
+  }, []);
+  const activeV2InspectorTab: InspectorTabKey =
+    taskTab === 'chat' ? v2InspectorTab : taskTab;
   const [pendingDeleteProject, setPendingDeleteProject] = useState<Project | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
   const [pendingDeleteTask, setPendingDeleteTask] = useState<Task | null>(null);
@@ -1050,7 +1044,7 @@ export function App() {
                 if (typeof p.task_id === 'string') {
                   setActiveTaskId(p.task_id);
                   setMainMode('task');
-                  setTaskTab('runs');
+                  openTaskSection('runs');
                 }
                 n.close();
               };
@@ -1086,7 +1080,7 @@ export function App() {
               if (typeof p.task_id === 'string') {
                 setActiveTaskId(p.task_id);
                 setMainMode('task');
-                setTaskTab('inbox');
+                openTaskSection('inbox');
               }
               n.close();
             };
@@ -1123,7 +1117,7 @@ export function App() {
                   if (incoming.task_id) {
                     setActiveTaskId(incoming.task_id);
                     setMainMode('task');
-                    setTaskTab('chat');
+                    openTaskSection('chat');
                   }
                   n.close();
                 };
@@ -1521,6 +1515,7 @@ export function App() {
       subscription.close();
     };
   }, [
+    openTaskSection,
     refreshActiveProjectData,
     refreshAgents,
     refreshTasks,
@@ -2140,11 +2135,11 @@ export function App() {
       if (notif.task_id) {
         setActiveTaskId(notif.task_id);
         setMainMode('task');
-        setTaskTab(tab);
+        openTaskSection(tab);
       }
       setShowNotificationCenter(false);
     },
-    []
+    [openTaskSection]
   );
 
   const handleCompleteFromNotification = useCallback(
@@ -2394,7 +2389,7 @@ export function App() {
       await handleDismissPrComments(task.id);
       setActiveTaskId(task.id);
       setMainMode('task');
-      setTaskTab('chat');
+      openTaskSection('chat');
       setMobileSidebarOpen(false);
 
       try {
@@ -2426,7 +2421,7 @@ export function App() {
         });
         setActiveTaskId(updated.id);
         setMainMode('task');
-        setTaskTab('chat');
+        openTaskSection('chat');
       } catch (err) {
         reportError(err);
       }
@@ -2459,7 +2454,7 @@ export function App() {
     if (nextIdx >= 0) {
       e.preventDefault();
       const nextKey = TASK_TAB_ORDER[nextIdx];
-      setTaskTab(nextKey);
+      openTaskSection(nextKey);
       tabButtonRefs.current[nextKey]?.focus();
     }
   };
@@ -2569,6 +2564,168 @@ export function App() {
     }
   }, [activeProject, activeTask, workflows, handleWorkflowUpdated, reportError]);
 
+  const sidebarProps: SidebarV2Props = {
+    mobileNav: {
+      open: mobileSidebarOpen,
+      onClose: () => setMobileSidebarOpen(false),
+    },
+    projectNav: {
+      projects,
+      loading: loadingProjects,
+      activeProject,
+      activeProjectId,
+      onSelect: (projectId) => setActiveProjectId(projectId),
+      onAdd: () => setShowAddProject(true),
+      onDelete: (project) => setPendingDeleteProject(project),
+    },
+    taskNav: {
+      mainMode,
+      onSelectMainMode: (mode) => setMainMode(mode),
+      openTasks,
+      completedTasks,
+      activeTaskId,
+      activeRunsByTaskId,
+      pendingApprovalsByTaskId,
+      totalPendingApprovals,
+      showCompletedTasks,
+      onToggleCompletedTasks: () => setShowCompletedTasks((v) => !v),
+      onSelectTaskRoom: selectTaskRoom,
+      onOpenNewTask: openNewTaskModal,
+      onOpenGitHubImport: () => setShowGitHubImport(true),
+    },
+    counts: {
+      agents: agents.length,
+      runningAgents: runningAgentsCount,
+      workflows: workflows.length,
+      memories: memories.length,
+      unreadNotifications: unreadNotificationCount,
+    },
+    systemStatus: {
+      sseConnected,
+      onReconnectSse: handleForceSseReconnect,
+      health,
+      onRefreshHealth: () => void refreshHealth(),
+      notificationsEnabled,
+      onToggleNotifications: () => void handleToggleNotifications(),
+      userProfile,
+      onOpenProfile: () => setShowProfileModal(true),
+    },
+    uiControls: {
+      showNotificationCenter,
+      onToggleNotificationCenter: () => setShowNotificationCenter((prev) => !prev),
+      onOpenQuickSwitcher: openQuickSwitcher,
+      themeMode,
+      onCycleTheme: cycleThemeMode,
+      onToggleUiVersion: toggleUiVersion,
+    },
+  };
+
+  const renderTaskSection = (section: TaskTabKey) => {
+    if (!activeProject || !activeTask) return null;
+    if (section === 'chat') {
+      return (
+        <Board
+          projectId={activeProject.id}
+          projectPath={activeProject.path}
+          task={activeTask}
+          taskCostUsd={activeTaskCostUsd}
+          messages={taskChatMessages}
+          agents={agents}
+          taskRuns={taskRuns}
+          pendingApprovals={taskPendingApprovals}
+          runActivityByRunId={runActivityByRunId}
+          activityLogByRunId={activityLogByRunId}
+          streamingTextByRunId={streamingTextByRunId}
+          focusComposerToken={focusComposerToken}
+          reopeningTask={reopeningTask}
+          onReopenTask={() => void handleReopenActiveTask()}
+          onCancelRun={handleCancelRun}
+          onRetryRun={handleRetryRun}
+          onDecideApproval={handleDecideApprovalInline}
+          onOpenRuns={() => openTaskSection('runs')}
+          onRefresh={() => void refreshMessages(activeProject.id)}
+          onError={reportError}
+        />
+      );
+    }
+    if (section === 'workflows') {
+      return (
+        <TaskWorkflowsTab
+          task={activeTask}
+          agents={agents}
+          workflows={workflows}
+          workflowHistory={workflowHistory}
+          openAttachRequestSeq={workflowAttachRequestSeq}
+          onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
+          onOpenRuns={() => openTaskSection('runs')}
+          onRefresh={() => {
+            void refreshTasks(activeProject.id);
+            void refreshWorkflows(activeProject.id);
+            void refreshApprovals(activeProject.id);
+            void refreshRuns(activeProject.id);
+            void refreshTaskWorkflowHistory(activeTask.id);
+          }}
+          onError={reportError}
+        />
+      );
+    }
+    if (section === 'artifacts') {
+      return (
+        <TaskArtifactsTab
+          taskId={activeTask.id}
+          projectPath={activeProject.path}
+          artifacts={taskArtifacts}
+          onRefresh={() => void refreshTaskArtifacts(activeTask.id)}
+          onDeleted={(artifactId) =>
+            setTaskArtifacts((prev) => prev.filter((item) => item.id !== artifactId))
+          }
+          onError={reportError}
+        />
+      );
+    }
+    if (section === 'inbox') {
+      return (
+        <InboxView
+          approvals={taskApprovals}
+          tasks={tasks}
+          agents={agents}
+          activeTaskId={activeTask.id}
+          taskCostUsd={activeTaskCostUsd}
+          onOpenTaskBoard={(taskId) => {
+            setActiveTaskId(taskId);
+            setMainMode('task');
+            openTaskSection('chat');
+          }}
+          onRefresh={() => {
+            void refreshApprovals(activeProject.id);
+            void refreshMessages(activeProject.id);
+            void refreshAgents(activeProject.id);
+            void refreshRuns(activeProject.id);
+            void refreshTasks(activeProject.id);
+          }}
+          onError={reportError}
+        />
+      );
+    }
+    return (
+      <Runs
+        runs={runsScope === 'all' ? runs : taskRuns}
+        agents={agents}
+        tasks={tasks}
+        scope={runsScope}
+        onScopeChange={setRunsScope}
+        onRetryRun={handleRetryRun}
+        onRefresh={async () => {
+          await Promise.all([
+            refreshRuns(activeProject.id),
+            refreshAgents(activeProject.id),
+          ]);
+        }}
+        onError={reportError}
+      />
+    );
+  };
+
   return (
     <div className={`app-shell${mobileSidebarOpen ? ' mobile-sidebar-open' : ''}`}>
       {mobileSidebarOpen && (
@@ -2578,558 +2735,7 @@ export function App() {
           onClick={() => setMobileSidebarOpen(false)}
         />
       )}
-      {uiVersion === 'v2' ? (
-        <SidebarV2
-          mobileSidebarOpen={mobileSidebarOpen}
-          onCloseMobileSidebar={() => setMobileSidebarOpen(false)}
-          projects={projects}
-          loadingProjects={loadingProjects}
-          activeProject={activeProject}
-          activeProjectId={activeProjectId}
-          onSelectProject={(projectId) => setActiveProjectId(projectId)}
-          onAddProject={() => setShowAddProject(true)}
-          onDeleteProject={(project) => setPendingDeleteProject(project)}
-          mainMode={mainMode}
-          onSelectMainMode={(mode) => setMainMode(mode)}
-          openTasks={openTasks}
-          completedTasks={completedTasks}
-          activeTaskId={activeTaskId}
-          activeRunsByTaskId={activeRunsByTaskId}
-          pendingApprovalsByTaskId={pendingApprovalsByTaskId}
-          totalPendingApprovals={totalPendingApprovals}
-          showCompletedTasks={showCompletedTasks}
-          onToggleCompletedTasks={() => setShowCompletedTasks((v) => !v)}
-          onSelectTaskRoom={selectTaskRoom}
-          onOpenNewTaskModal={openNewTaskModal}
-          onOpenGitHubImport={() => setShowGitHubImport(true)}
-          agentsCount={agents.length}
-          runningAgentsCount={runningAgentsCount}
-          workflowsCount={workflows.length}
-          memoriesCount={memories.length}
-          unreadNotificationCount={unreadNotificationCount}
-          showNotificationCenter={showNotificationCenter}
-          onToggleNotificationCenter={() => setShowNotificationCenter((prev) => !prev)}
-          onOpenQuickSwitcher={openQuickSwitcher}
-          userProfile={userProfile}
-          onOpenProfile={() => setShowProfileModal(true)}
-          sseConnected={sseConnected}
-          onReconnectSse={handleForceSseReconnect}
-          health={health}
-          onRefreshHealth={() => void refreshHealth()}
-          notificationsEnabled={notificationsEnabled}
-          onToggleNotifications={() => void handleToggleNotifications()}
-          themeMode={themeMode}
-          onCycleTheme={cycleThemeMode}
-          onToggleUiVersion={toggleUiVersion}
-        />
-      ) : (
-      <aside className={`sidebar${mobileSidebarOpen ? ' is-open' : ''}`}>
-        <div className="brand-header">
-          <div className="brand-mark">
-            <span className="brand-icon" aria-hidden="true">
-              <OwlMark size={ICON_SIZE.lg} />
-            </span>
-            <div>
-              <div className="brand-title">Owlery</div>
-              <div className="brand-subtitle">Multi-agent control room</div>
-            </div>
-          </div>
-          <div className="brand-header-actions">
-            <button
-              type="button"
-              className={`notif-bell-btn${unreadNotificationCount > 0 ? ' has-unread' : ''}`}
-              onClick={() => setShowNotificationCenter((prev) => !prev)}
-              title="Notifications"
-              aria-label={
-                unreadNotificationCount > 0
-                  ? `Notifications (${unreadNotificationCount} unread)`
-                  : 'Notifications'
-              }
-              aria-expanded={showNotificationCenter}
-            >
-              <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              {unreadNotificationCount > 0 && (
-                <span className="notif-bell-badge" aria-hidden="true">
-                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className="sidebar-quick-open-btn"
-              onClick={openQuickSwitcher}
-              title="Quick switcher (Cmd/Ctrl+K)"
-              aria-label="Open quick switcher"
-            >
-              <Search size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-              <span>⌘K</span>
-            </button>
-            <button
-              type="button"
-              className="btn-icon mobile-sidebar-close-btn"
-              aria-label="Close navigation menu"
-              onClick={() => setMobileSidebarOpen(false)}
-            >
-              <X size={ICON_SIZE.md} strokeWidth={ICON_STROKE} />
-            </button>
-          </div>
-        </div>
-
-        <div className="sidebar-scroll">
-          {/* Projects section */}
-          <div className="sidebar-section">
-            <div className="sidebar-section-header">
-              <span className="sidebar-label">Projects</span>
-              <button
-                type="button"
-                className={`btn btn-sm${projects.length === 0 ? ' btn-primary' : ''}`}
-                onClick={() => setShowAddProject(true)}
-              >
-                <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                Add
-              </button>
-            </div>
-
-            <div className="project-list">
-              {loadingProjects ? (
-                <div className="sidebar-empty">Loading projects...</div>
-              ) : projects.length === 0 ? (
-                <div className="sidebar-empty">No projects yet. Add a local repo to begin.</div>
-              ) : (
-                projects.map((project) => {
-                  const isActive = project.id === activeProjectId;
-                  return (
-                    <div
-                      key={project.id}
-                      className={`project-item${isActive ? ' active' : ''}`}
-                    >
-                      <button
-                        type="button"
-                        className="project-item-main"
-                        onClick={() => {
-                          setActiveProjectId(project.id);
-                          setMobileSidebarOpen(false);
-                        }}
-                      >
-                        <Folder
-                          size={ICON_SIZE.sm}
-                          strokeWidth={ICON_STROKE}
-                          className="project-item-icon"
-                        />
-                        <div className="project-item-text">
-                          <div className="project-item-name">{project.name}</div>
-                          <div className="project-item-path" title={project.path}>
-                            {project.path}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-icon danger project-delete-btn"
-                        title={`Delete ${project.name}`}
-                        aria-label={`Delete ${project.name}`}
-                        onClick={() => setPendingDeleteProject(project)}
-                      >
-                        <Trash2 size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-
-          {activeProject && (
-            <>
-              {/* Pinned Project Board button */}
-              <div className="sidebar-section">
-                <div className="sidebar-nav-list">
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item${mainMode === 'board' ? ' active' : ''}`}
-                    onClick={() => {
-                      setMainMode('board');
-                      setMobileSidebarOpen(false);
-                    }}
-                  >
-                    <LayoutGrid size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    <span>Project Board</span>
-                    <span className="tab-count push-right">{openTasks.length}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Task Rooms section */}
-              <div className="sidebar-section">
-                <div className="sidebar-section-header">
-                  <span className="sidebar-label">Task Rooms</span>
-                  <div className="sidebar-section-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Import GitHub Issue or Pull Request"
-                      onClick={() => setShowGitHubImport(true)}
-                    >
-                      <Download size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      GitHub
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={openNewTaskModal}
-                    >
-                      <Plus size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                      New Task
-                    </button>
-                  </div>
-                </div>
-
-                <div className="sidebar-task-list">
-                  {openTasks.length === 0 ? (
-                    <div className="sidebar-empty">No open tasks.</div>
-                  ) : (
-                    openTasks.map((task) => {
-                      const isSelected = mainMode === 'task' && activeTaskId === task.id;
-                      const isRunning = activeRunsByTaskId.has(task.id);
-                      const pendingCount = pendingApprovalsByTaskId.get(task.id) ?? 0;
-                      const wfDot = task.workflow ? workflowDotColor(task.workflow.status) : null;
-                      return (
-                        <button
-                          key={task.id}
-                          type="button"
-                          className={`sidebar-task-item${isSelected ? ' active' : ''}`}
-                          onClick={() => selectTaskRoom(task.id)}
-                          title={task.title}
-                        >
-                          {isRunning ? (
-                            <Loader2
-                              size={ICON_SIZE.sm}
-                              strokeWidth={ICON_STROKE}
-                              className="spin sidebar-task-spinner"
-                            />
-                          ) : (
-                            <ListTodo
-                              size={ICON_SIZE.sm}
-                              strokeWidth={ICON_STROKE}
-                              className="sidebar-task-icon"
-                            />
-                          )}
-                          <span className="sidebar-task-title">{task.title}</span>
-                          {wfDot && task.workflow && (
-                            <span
-                              className="sidebar-task-wf-dot"
-                              title={`Workflow: ${task.workflow.name} (${workflowStatusLabel(
-                                task.workflow.status
-                              )})`}
-                              aria-label={`Workflow ${workflowStatusLabel(task.workflow.status)}`}
-                              style={{ background: wfDot }}
-                            />
-                          )}
-                          {pendingCount > 0 && (
-                            <span
-                              className="tab-count alert sidebar-task-badge"
-                              title={`${pendingCount} pending approval${pendingCount > 1 ? 's' : ''}`}
-                            >
-                              {pendingCount}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })
-                  )}
-
-                  {completedTasks.length > 0 && (
-                    <div className="sidebar-completed-group">
-                      <button
-                        type="button"
-                        className="sidebar-completed-toggle"
-                        onClick={() => setShowCompletedTasks((v) => !v)}
-                        aria-expanded={showCompletedTasks}
-                      >
-                        {showCompletedTasks ? (
-                          <ChevronDown size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        ) : (
-                          <ChevronRight size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
-                        )}
-                        <span>Completed ({completedTasks.length})</span>
-                      </button>
-                      {showCompletedTasks && (
-                        <div className="sidebar-completed-list">
-                          {completedTasks.map((task) => {
-                            const isSelected = mainMode === 'task' && activeTaskId === task.id;
-                            return (
-                              <button
-                                key={task.id}
-                                type="button"
-                                className={`sidebar-task-item done${isSelected ? ' active' : ''}`}
-                                onClick={() => selectTaskRoom(task.id)}
-                                title={task.title}
-                              >
-                                <CheckCircle2
-                                  size={ICON_SIZE.xs}
-                                  strokeWidth={ICON_STROKE}
-                                  className="sidebar-task-icon"
-                                />
-                                <span className="sidebar-task-title">{task.title}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Workspace resources section */}
-              <div className="sidebar-section">
-                <div className="sidebar-section-header">
-                  <span className="sidebar-label">Workspace</span>
-                </div>
-                <div className="sidebar-nav-list">
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item${mainMode === 'agents' ? ' active' : ''}`}
-                    onClick={() => {
-                      setMainMode('agents');
-                      setMobileSidebarOpen(false);
-                    }}
-                  >
-                    <Bot size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    <span>Agents</span>
-                    <span className="tab-count push-right">{agents.length}</span>
-                    {runningAgentsCount > 0 && <span className="tab-live-dot" title="Agent running" />}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item${mainMode === 'workflows' ? ' active' : ''}`}
-                    onClick={() => {
-                      setMainMode('workflows');
-                      setMobileSidebarOpen(false);
-                    }}
-                  >
-                    <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    <span>Workflows</span>
-                    <span className="tab-count push-right">{workflows.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item${mainMode === 'memory' ? ' active' : ''}`}
-                    onClick={() => {
-                      setMainMode('memory');
-                      setMobileSidebarOpen(false);
-                    }}
-                  >
-                    <Brain size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    <span>Memory</span>
-                    <span className="tab-count push-right">{memories.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item${mainMode === 'settings' ? ' active' : ''}`}
-                    onClick={() => {
-                      setMainMode('settings');
-                      setMobileSidebarOpen(false);
-                    }}
-                  >
-                    <Settings size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-                    <span>Settings</span>
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-
-        <div className="sidebar-footer">
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={() => setShowProfileModal(true)}
-            title={
-              userProfile?.configured && userProfile.handle
-                ? `Signed in as @${userProfile.handle}`
-                : 'Set up your profile and relay connection'
-            }
-          >
-            <span className="status-row-label">
-              <User size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              Profile
-            </span>
-            <span className="status-row-trailing">
-              <span
-                className={`status-indicator status-row-profile-indicator ${
-                  userProfile?.configured && userProfile.handle ? 'ok' : 'muted'
-                }`}
-              >
-                <span className="dot" />
-                <span className="status-row-profile-handle">
-                  {userProfile?.configured && userProfile.handle
-                    ? `@${userProfile.handle}`
-                    : 'Set up'}
-                </span>
-              </span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={handleForceSseReconnect}
-            title="Click to reconnect SSE stream and refresh active data"
-          >
-            <span className="status-row-label">
-              <Radio size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              SSE Stream
-            </span>
-            <span className="status-row-trailing">
-              <span className={`status-indicator ${sseConnected ? 'ok' : 'bad'}`}>
-                <span className={`dot${sseConnected ? ' pulse' : ''}`} />
-                {sseConnected ? 'Live' : 'Disconnected'}
-              </span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={() => void refreshHealth()}
-            title="Click to re-check Bob CLI availability"
-          >
-            <span className="status-row-label">
-              <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              Bob CLI
-            </span>
-            <span className="status-row-trailing">
-              <span
-                className={`status-indicator ${
-                  health === null ? 'warn' : health.bobAvailable ? 'ok' : 'bad'
-                }`}
-              >
-                <span className="dot" />
-                {health === null ? 'Checking...' : health.bobAvailable ? 'Available' : 'Missing'}
-              </span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={() => void handleToggleNotifications()}
-            title={
-              typeof Notification === 'undefined'
-                ? 'Browser notifications unsupported'
-                : notificationsEnabled
-                ? 'Disable background OS notifications'
-                : 'Enable background OS notifications for Needs You & finished runs'
-            }
-          >
-            <span className="status-row-label">
-              {notificationsEnabled ? (
-                <Bell size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              ) : (
-                <BellOff size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              )}
-              Alerts
-            </span>
-            <span className="status-row-trailing">
-              <span
-                className={`status-indicator ${
-                  typeof Notification === 'undefined'
-                    ? 'warn'
-                    : notificationsEnabled
-                    ? 'ok'
-                    : 'muted'
-                }`}
-              >
-                <span className="dot" />
-                {typeof Notification === 'undefined'
-                  ? 'N/A'
-                  : notificationsEnabled
-                  ? 'On'
-                  : 'Off'}
-              </span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={cycleThemeMode}
-            title={`Theme: ${themeMode} (click to cycle System / Dark / Light)`}
-            aria-label={`Theme: ${themeMode}. Click to switch theme`}
-          >
-            <span className="status-row-label">
-              {themeMode === 'dark' ? (
-                <Moon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              ) : themeMode === 'light' ? (
-                <Sun size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              ) : (
-                <Monitor size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              )}
-              Theme
-            </span>
-            <span className="status-row-trailing">
-              <span className="status-indicator muted theme-indicator">
-                {themeMode === 'system' ? 'System' : themeMode === 'dark' ? 'Dark' : 'Light'}
-              </span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="status-row status-row-btn"
-            onClick={toggleUiVersion}
-            title="Switch to the decluttered v2 interface"
-            aria-label="Interface: v1 Classic. Click to switch to v2"
-          >
-            <span className="status-row-label">
-              <Layers size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
-              Interface
-            </span>
-            <span className="status-row-trailing">
-              <span className="status-indicator muted">v1 · Try v2</span>
-              <ChevronRight
-                size={ICON_SIZE.xs}
-                strokeWidth={ICON_STROKE}
-                className="status-row-chevron"
-                aria-hidden="true"
-              />
-            </span>
-          </button>
-        </div>
-      </aside>
-      )}
+      {uiVersion === 'v2' ? <SidebarV2 {...sidebarProps} /> : <SidebarV1 {...sidebarProps} />}
 
       <main className="main-pane">
         <div className="mobile-top-bar">
@@ -3225,7 +2831,7 @@ export function App() {
               setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
               setActiveTaskId(task.id);
               setMainMode('task');
-              setTaskTab('chat');
+              openTaskSection('chat');
               if (wf) {
                 void refreshTaskWorkflowHistory(task.id);
               }
@@ -3266,7 +2872,7 @@ export function App() {
                 onOpenTaskBoard={(taskId) => {
                   setActiveTaskId(taskId);
                   setMainMode('task');
-                  setTaskTab('chat');
+                  openTaskSection('chat');
                 }}
                 onRefresh={() => {
                   void refreshApprovals(activeProject.id);
@@ -3748,7 +3354,7 @@ export function App() {
                         className={`task-pill task-header-wf-pill status-${wf.status}${taskTab === 'workflows' ? ' active' : ''}`}
                         aria-pressed={taskTab === 'workflows'}
                         title={`Workflow: ${wf.name} (${workflowStatusLabel(wf.status)}${stepSuffix}) — click to open Workflows tab`}
-                        onClick={() => setTaskTab('workflows')}
+                        onClick={() => openTaskSection('workflows')}
                       >
                         {wf.status === 'running' ? (
                           <Loader2 size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className="spin" />
@@ -4080,7 +3686,7 @@ export function App() {
                         className="task-pill git-changes-btn"
                         title="Open Workflows tab to attach a workflow"
                         onClick={() => {
-                          setTaskTab('workflows');
+                          openTaskSection('workflows');
                           setWorkflowAttachRequestSeq((n) => n + 1);
                         }}
                       >
@@ -4222,7 +3828,7 @@ export function App() {
                   aria-controls="task-tabpanel"
                   tabIndex={taskTab === 'chat' ? 0 : -1}
                   className={`tab-btn${taskTab === 'chat' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('chat')}
+                  onClick={() => openTaskSection('chat')}
                   onKeyDown={(e) => handleTaskTabKeyDown(e, 'chat')}
                 >
                   <MessageSquare size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -4240,7 +3846,7 @@ export function App() {
                   aria-controls="task-tabpanel"
                   tabIndex={taskTab === 'workflows' ? 0 : -1}
                   className={`tab-btn${taskTab === 'workflows' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('workflows')}
+                  onClick={() => openTaskSection('workflows')}
                   onKeyDown={(e) => handleTaskTabKeyDown(e, 'workflows')}
                 >
                   <WorkflowIcon size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -4263,7 +3869,7 @@ export function App() {
                   aria-controls="task-tabpanel"
                   tabIndex={taskTab === 'artifacts' ? 0 : -1}
                   className={`tab-btn${taskTab === 'artifacts' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('artifacts')}
+                  onClick={() => openTaskSection('artifacts')}
                   onKeyDown={(e) => handleTaskTabKeyDown(e, 'artifacts')}
                 >
                   <Layers size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -4281,7 +3887,7 @@ export function App() {
                   aria-controls="task-tabpanel"
                   tabIndex={taskTab === 'inbox' ? 0 : -1}
                   className={`tab-btn${taskTab === 'inbox' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('inbox')}
+                  onClick={() => openTaskSection('inbox')}
                   onKeyDown={(e) => handleTaskTabKeyDown(e, 'inbox')}
                 >
                   <Inbox size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -4301,7 +3907,7 @@ export function App() {
                   aria-controls="task-tabpanel"
                   tabIndex={taskTab === 'runs' ? 0 : -1}
                   className={`tab-btn${taskTab === 'runs' ? ' active' : ''}`}
-                  onClick={() => setTaskTab('runs')}
+                  onClick={() => openTaskSection('runs')}
                   onKeyDown={(e) => handleTaskTabKeyDown(e, 'runs')}
                 >
                   <Activity size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
@@ -4315,155 +3921,18 @@ export function App() {
 
             {uiVersion === 'v2' ? (
               <div className="view-container v2-room-split">
-                <div className="v2-room-chat">
-                  <Board
-                    projectId={activeProject.id}
-                    projectPath={activeProject.path}
-                    task={activeTask}
-                    taskCostUsd={activeTaskCostUsd}
-                    messages={taskChatMessages}
-                    agents={agents}
-                    taskRuns={taskRuns}
-                    pendingApprovals={taskPendingApprovals}
-                    runActivityByRunId={runActivityByRunId}
-                    activityLogByRunId={activityLogByRunId}
-                    streamingTextByRunId={streamingTextByRunId}
-                    focusComposerToken={focusComposerToken}
-                    reopeningTask={reopeningTask}
-                    onReopenTask={() => void handleReopenActiveTask()}
-                    onCancelRun={handleCancelRun}
-                    onRetryRun={handleRetryRun}
-                    onDecideApproval={handleDecideApprovalInline}
-                    onOpenRuns={() => {
-                      setV2InspectorOpen(true);
-                      setV2InspectorTab('runs');
-                    }}
-                    onRefresh={() => void refreshMessages(activeProject.id)}
-                    onError={reportError}
-                  />
-                </div>
+                <div className="v2-room-chat">{renderTaskSection('chat')}</div>
                 {v2InspectorOpen && (
-                  <aside className="v2-room-inspector" aria-label="Task inspector">
-                    <div className="v2-inspector-tabs" role="tablist" aria-label="Inspector sections">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={v2InspectorTab === 'workflows'}
-                        className={`v2-inspector-tab${v2InspectorTab === 'workflows' ? ' active' : ''}`}
-                        onClick={() => setV2InspectorTab('workflows')}
-                      >
-                        <span>Workflow</span>
-                        {activeTaskHasActiveWorkflow && (
-                          <span className="tab-live-dot" title="Active workflow" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={v2InspectorTab === 'artifacts'}
-                        className={`v2-inspector-tab${v2InspectorTab === 'artifacts' ? ' active' : ''}`}
-                        onClick={() => setV2InspectorTab('artifacts')}
-                      >
-                        <span>Files</span>
-                        <span className="v2-count">{taskArtifacts.length}</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={v2InspectorTab === 'inbox'}
-                        className={`v2-inspector-tab${v2InspectorTab === 'inbox' ? ' active' : ''}`}
-                        onClick={() => setV2InspectorTab('inbox')}
-                      >
-                        <span>Needs</span>
-                        {taskPendingApprovalsCount > 0 ? (
-                          <span className="v2-badge-amber">{taskPendingApprovalsCount}</span>
-                        ) : (
-                          <span className="v2-count">0</span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={v2InspectorTab === 'runs'}
-                        className={`v2-inspector-tab${v2InspectorTab === 'runs' ? ' active' : ''}`}
-                        onClick={() => setV2InspectorTab('runs')}
-                      >
-                        <span>Runs</span>
-                        <span className="v2-count">{taskRuns.length}</span>
-                      </button>
-                    </div>
-                    <div className="v2-inspector-body">
-                      {v2InspectorTab === 'workflows' && (
-                        <TaskWorkflowsTab
-                          task={activeTask}
-                          agents={agents}
-                          workflows={workflows}
-                          workflowHistory={workflowHistory}
-                          openAttachRequestSeq={workflowAttachRequestSeq}
-                          onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
-                          onOpenRuns={() => setV2InspectorTab('runs')}
-                          onRefresh={() => {
-                            void refreshTasks(activeProject.id);
-                            void refreshWorkflows(activeProject.id);
-                            void refreshApprovals(activeProject.id);
-                            void refreshRuns(activeProject.id);
-                            void refreshTaskWorkflowHistory(activeTask.id);
-                          }}
-                          onError={reportError}
-                        />
-                      )}
-                      {v2InspectorTab === 'artifacts' && (
-                        <TaskArtifactsTab
-                          taskId={activeTask.id}
-                          projectPath={activeProject.path}
-                          artifacts={taskArtifacts}
-                          onRefresh={() => void refreshTaskArtifacts(activeTask.id)}
-                          onDeleted={(artifactId) =>
-                            setTaskArtifacts((prev) => prev.filter((item) => item.id !== artifactId))
-                          }
-                          onError={reportError}
-                        />
-                      )}
-                      {v2InspectorTab === 'inbox' && (
-                        <InboxView
-                          approvals={taskApprovals}
-                          tasks={tasks}
-                          agents={agents}
-                          activeTaskId={activeTask.id}
-                          taskCostUsd={activeTaskCostUsd}
-                          onOpenTaskBoard={(taskId) => {
-                            setActiveTaskId(taskId);
-                            setMainMode('task');
-                          }}
-                          onRefresh={() => {
-                            void refreshApprovals(activeProject.id);
-                            void refreshMessages(activeProject.id);
-                            void refreshAgents(activeProject.id);
-                            void refreshRuns(activeProject.id);
-                            void refreshTasks(activeProject.id);
-                          }}
-                          onError={reportError}
-                        />
-                      )}
-                      {v2InspectorTab === 'runs' && (
-                        <Runs
-                          runs={runsScope === 'all' ? runs : taskRuns}
-                          agents={agents}
-                          tasks={tasks}
-                          scope={runsScope}
-                          onScopeChange={setRunsScope}
-                          onRetryRun={handleRetryRun}
-                          onRefresh={async () => {
-                            await Promise.all([
-                              refreshRuns(activeProject.id),
-                              refreshAgents(activeProject.id),
-                            ]);
-                          }}
-                          onError={reportError}
-                        />
-                      )}
-                    </div>
-                  </aside>
+                  <TaskInspectorV2
+                    activeTab={activeV2InspectorTab}
+                    onSelectTab={openTaskSection}
+                    hasActiveWorkflow={activeTaskHasActiveWorkflow}
+                    artifactsCount={taskArtifacts.length}
+                    pendingApprovalsCount={taskPendingApprovalsCount}
+                    runsCount={taskRuns.length}
+                  >
+                    {renderTaskSection(activeV2InspectorTab)}
+                  </TaskInspectorV2>
                 )}
               </div>
             ) : (
@@ -4473,100 +3942,7 @@ export function App() {
               role="tabpanel"
               aria-labelledby={`task-tab-${taskTab}`}
             >
-              {taskTab === 'chat' && (
-                <Board
-                  projectId={activeProject.id}
-                  projectPath={activeProject.path}
-                  task={activeTask}
-                  taskCostUsd={activeTaskCostUsd}
-                  messages={taskChatMessages}
-                  agents={agents}
-                  taskRuns={taskRuns}
-                  pendingApprovals={taskPendingApprovals}
-                  runActivityByRunId={runActivityByRunId}
-                  activityLogByRunId={activityLogByRunId}
-                  streamingTextByRunId={streamingTextByRunId}
-                  focusComposerToken={focusComposerToken}
-                  reopeningTask={reopeningTask}
-                  onReopenTask={() => void handleReopenActiveTask()}
-                  onCancelRun={handleCancelRun}
-                  onRetryRun={handleRetryRun}
-                  onDecideApproval={handleDecideApprovalInline}
-                  onOpenRuns={() => setTaskTab('runs')}
-                  onRefresh={() => void refreshMessages(activeProject.id)}
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'workflows' && (
-                <TaskWorkflowsTab
-                  task={activeTask}
-                  agents={agents}
-                  workflows={workflows}
-                  workflowHistory={workflowHistory}
-                  openAttachRequestSeq={workflowAttachRequestSeq}
-                  onWorkflowUpdated={(wf) => handleWorkflowUpdated(activeTask.id, wf)}
-                  onOpenRuns={() => setTaskTab('runs')}
-                  onRefresh={() => {
-                    void refreshTasks(activeProject.id);
-                    void refreshWorkflows(activeProject.id);
-                    void refreshApprovals(activeProject.id);
-                    void refreshRuns(activeProject.id);
-                    void refreshTaskWorkflowHistory(activeTask.id);
-                  }}
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'artifacts' && (
-                <TaskArtifactsTab
-                  taskId={activeTask.id}
-                  projectPath={activeProject.path}
-                  artifacts={taskArtifacts}
-                  onRefresh={() => void refreshTaskArtifacts(activeTask.id)}
-                  onDeleted={(artifactId) =>
-                    setTaskArtifacts((prev) => prev.filter((item) => item.id !== artifactId))
-                  }
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'inbox' && (
-                <InboxView
-                  approvals={taskApprovals}
-                  tasks={tasks}
-                  agents={agents}
-                  activeTaskId={activeTask.id}
-                  taskCostUsd={activeTaskCostUsd}
-                  onOpenTaskBoard={(taskId) => {
-                    setActiveTaskId(taskId);
-                    setMainMode('task');
-                    setTaskTab('chat');
-                  }}
-                  onRefresh={() => {
-                    void refreshApprovals(activeProject.id);
-                    void refreshMessages(activeProject.id);
-                    void refreshAgents(activeProject.id);
-                    void refreshRuns(activeProject.id);
-                    void refreshTasks(activeProject.id);
-                  }}
-                  onError={reportError}
-                />
-              )}
-              {taskTab === 'runs' && (
-                <Runs
-                  runs={runsScope === 'all' ? runs : taskRuns}
-                  agents={agents}
-                  tasks={tasks}
-                  scope={runsScope}
-                  onScopeChange={setRunsScope}
-                  onRetryRun={handleRetryRun}
-                  onRefresh={async () => {
-                    await Promise.all([
-                      refreshRuns(activeProject.id),
-                      refreshAgents(activeProject.id),
-                    ]);
-                  }}
-                  onError={reportError}
-                />
-              )}
+              {renderTaskSection(taskTab)}
             </div>
             )}
           </>
@@ -4582,7 +3958,7 @@ export function App() {
           setProjects((prev) => [...prev, created]);
           setActiveProjectId(created.id);
           setMainMode('task');
-          setTaskTab('chat');
+          openTaskSection('chat');
         }}
         onRefreshAgents={(projectId) => void refreshAgents(projectId)}
         onRefreshWorkflows={(projectId) => void refreshWorkflows(projectId)}
@@ -4600,7 +3976,7 @@ export function App() {
           setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
           setActiveTaskId(created.id);
           setMainMode('task');
-          setTaskTab('chat');
+          openTaskSection('chat');
         }}
         onTaskWorkflowAttached={(projectId, taskId, workflow, shouldRefreshWorkflows) => {
           if (activeProjectIdRef.current === projectId) {
@@ -4673,7 +4049,7 @@ export function App() {
               setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
               setActiveTaskId(task.id);
               setMainMode('task');
-              setTaskTab('chat');
+              openTaskSection('chat');
               if (wf) {
                 void refreshTaskWorkflowHistory(task.id);
               }

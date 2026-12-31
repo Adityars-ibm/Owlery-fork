@@ -1,0 +1,207 @@
+/* ==================== V2 PROJECT BOARD ==================== */
+[data-ui="v2"] .v2-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+[data-ui="v2"] .v2-seg-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+[data-ui="v2"] .v2-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+[data-ui="v2"] .v2-seg-btn.active {
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+}
+
+[data-ui="v2"] .v2-gh-drawer-trigger {
+  gap: 6px;
+}
+
+[data-ui="v2"] .v2-gh-trigger-count {
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-surface-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+}
+
+[data-ui="v2"] .pb-columns.v2-3col {
+  grid-template-columns: repeat(3, minmax(260px, 1fr));
+}
+
+@media (max-width: 960px) {
+  [data-ui="v2"] .pb-columns.v2-3col {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Tonal columns & cards (reduced nested borders) */
+[data-ui="v2"] .pb-column {
+  background: transparent;
+  border: none;
+}
+
+[data-ui="v2"] .pb-column.pb-col-needs-you.has-items {
+  border-color: transparent;
+  background: transparent;
+}
+
+[data-ui="v2"] .pb-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: none;
+}
+
+[data-ui="v2"] .pb-card:hover {
+  background: var(--bg-surface-elevated);
+  border-color: var(--border-strong);
+}
+
+/* Board List View */
+[data-ui="v2"] .v2-board-list-wrap {
+  padding: 16px 24px;
+}
+
+[data-ui="v2"] .v2-board-list {
+  max-width: 960px;
+  margin: 0 auto;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+[data-ui="v2"] .v2-board-list-row {
+  width: 100%;
+  padding: 12px 16px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+[data-ui="v2"] .v2-board-list-row:last-child {
+  border-bottom: none;
+}
+
+[data-ui="v2"] .v2-board-list-row:hover {
+  background: var(--bg-hover);
+}
+
+[data-ui="v2"] .v2-list-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+[data-ui="v2"] .v2-list-dot.is-needs { background: var(--accent); }
+[data-ui="v2"] .v2-list-dot.is-progress { background: var(--info); }
+[data-ui="v2"] .v2-list-dot.is-done { background: var(--success); }
+
+[data-ui="v2"] .v2-list-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-ui="v2"] .v2-list-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+[data-ui="v2"] .v2-list-wf {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* GitHub Queue Slide-Over Drawer */
+[data-ui="v2"] .v2-gh-drawer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  justify-content: flex-end;
+}
+
+[data-ui="v2"] .v2-gh-drawer-backdrop {
+  flex: 1;
+  background: var(--bg-backdrop);
+}
+
+[data-ui="v2"] .v2-gh-drawer {
+  width: min(440px, 100vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+}
+
+[data-ui="v2"] .v2-gh-drawer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+[data-ui="v2"] .v2-gh-drawer-heading {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+[data-ui="v2"] .v2-gh-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px;
+}
+
+[data-ui="v2"] .v2-gh-drawer-body .pb-col-queue {
+  border: none;
+  background: transparent;
+  padding: 0;
+  min-height: 0;
+}

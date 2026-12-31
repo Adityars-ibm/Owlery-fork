@@ -21,15 +21,15 @@ import {
   parseMarkdownBlocks,
   parseTableDelimiter,
   splitTableRow,
-} from '../src/markdownParser.ts';
-import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/guardrailUtils.ts';
+} from '../src/ui/markdownParser.ts';
+import { getBudgetGuardrailStats, validateBudgetCeiling } from '../src/features/task-room/guardrailUtils.ts';
 import {
   getPendingCiLabel,
   hasReReviewRequested,
   hasUnaddressedChangesRequested,
   isApprovalRequiredCheck,
   isExternalPrTask,
-} from '../src/prStatusUtils.ts';
+} from '../src/features/task-room/prStatusUtils.ts';
 import {
   ACTIVE_WORKFLOW_STATUSES,
   TERMINAL_WORKFLOW_STATUSES,
@@ -40,8 +40,8 @@ import {
   getWorkflowRunNumbers,
   sortTaskWorkflows,
   summarizeWorkflowRuns,
-} from '../src/workflowFlowchartUtils.ts';
-import { findMissingWorkflowAgents } from '../src/workflowTemplates.ts';
+} from '../src/features/workflows/workflowFlowchartUtils.ts';
+import { findMissingWorkflowAgents } from '../src/features/workflows/workflowTemplates.ts';
 
 function extractDefaultWorkflowForPr(relPath) {
   const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -460,7 +460,7 @@ test('defaultWorkflowForPr: defaults to Address PR Comments / PR Review & Fix fo
   ];
   const readOnly = [{ id: 'wf-ro-alt', name: 'PR Review (read-only)' }];
 
-  for (const relPath of ['../src/GitHubImportModal.tsx', '../src/ProjectBoard.tsx']) {
+  for (const relPath of ['../src/features/modals/GitHubImportModal.tsx', '../src/features/board/ProjectBoard.tsx']) {
     const fn = extractDefaultWorkflowForPr(relPath);
     assert.equal(fn(allWorkflows, false), 'wf-ro', `${relPath} other PR`);
     assert.equal(fn(allWorkflows), 'wf-ro', `${relPath} default param`);
@@ -472,19 +472,19 @@ test('defaultWorkflowForPr: defaults to Address PR Comments / PR Review & Fix fo
 });
 
 test('UI workflow contracts: linked PR auto-attach, explicit Inbox actions, batch approve, and offboard warning', () => {
-  const modalSrc = readFileSync(new URL('../src/GitHubImportModal.tsx', import.meta.url), 'utf8');
+  const modalSrc = readFileSync(new URL('../src/features/modals/GitHubImportModal.tsx', import.meta.url), 'utf8');
   assert.match(modalSrc, /defaultWorkflowForPr\(workflows,\s*prFilter === 'mine'\)/);
   assert.match(modalSrc, /Address review comments and CI status on GitHub PR #/);
   assert.match(modalSrc, /getLinkedPrForIssue\(projectId,\s*issue\.number\)/);
   assert.match(modalSrc, /Linked PR #\{linkedPr\.number\} · \{linkedPr\.headRefName\}/);
   assert.match(modalSrc, /pr_url:\s*linkedPr\.url,\s*branch_name:\s*linkedPr\.headRefName/);
 
-  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  const boardSrc = readFileSync(new URL('../src/features/board/ProjectBoard.tsx', import.meta.url), 'utf8');
   assert.match(boardSrc, /getLinkedPrForIssue\(project\.id,\s*entry\.issue\.number\)/);
   assert.match(boardSrc, /Linked PR #\{linkedPrEntry\.pr\.number\}/);
   assert.match(boardSrc, /pr_url:\s*activeLinkedPr\.url,\s*branch_name:\s*activeLinkedPr\.headRefName/);
 
-  const inboxSrc = readFileSync(new URL('../src/Inbox.tsx', import.meta.url), 'utf8');
+  const inboxSrc = readFileSync(new URL('../src/features/task-room/Inbox.tsx', import.meta.url), 'utf8');
   assert.match(inboxSrc, /item\.workflow_step_index != null/);
   assert.match(inboxSrc, /handleDecision\(item,\s*'rejected',\s*'dismiss'\)/);
   assert.match(inboxSrc, /handleDecision\(item,\s*'rejected',\s*'skip'\)/);
@@ -605,7 +605,7 @@ test('hasUnaddressedChangesRequested: compares latest CHANGES_REQUESTED review a
   assert.equal(hasUnaddressedChangesRequested(baseTask, null), false);
 
   // ProjectBoard hides cancelled workflows and uses hasUnaddressedChangesRequested & isExternalPrTask
-  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  const boardSrc = readFileSync(new URL('../src/features/board/ProjectBoard.tsx', import.meta.url), 'utf8');
   assert.match(boardSrc, /if \(!wf \|\| wf\.status === 'cancelled'\) return null;/);
   assert.match(boardSrc, /hasUnaddressedChangesRequested\(task,\s*prStatus\)/);
   assert.match(boardSrc, /isExternalPrTask\(task,\s*prStatus\)/);
@@ -673,7 +673,7 @@ test('hasReReviewRequested surfaces external PRs only when re-review is requeste
   );
   assert.equal(hasReReviewRequested({ scope: '' }, null), false);
 
-  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  const boardSrc = readFileSync(new URL('../src/features/board/ProjectBoard.tsx', import.meta.url), 'utf8');
   assert.match(boardSrc, /hasReReviewRequested\(task,\s*prStatus\)/);
   assert.match(boardSrc, /Re-review Requested/);
 });
@@ -741,7 +741,7 @@ test('api: createProject and updateProject forward worktree_setup_command', asyn
 });
 
 test('ProjectSettings: Worktree & Environment section, validation, and payload wiring', () => {
-  const settingsSrc = readFileSync(new URL('../src/ProjectSettings.tsx', import.meta.url), 'utf8');
+  const settingsSrc = readFileSync(new URL('../src/features/workspace/ProjectSettings.tsx', import.meta.url), 'utf8');
   const generalIdx = settingsSrc.indexOf('>General</h2>');
   const worktreeIdx = settingsSrc.indexOf('>Worktree &amp; Environment</h2>');
   const githubIdx = settingsSrc.indexOf('>GitHub Issues Repository</h2>');
@@ -762,7 +762,7 @@ test('ProjectSettings: Worktree & Environment section, validation, and payload w
 });
 
 test('ProjectBoard: myPrs promotion, queue filters, deduplication, badges, and workflow defaults', () => {
-  const boardSrc = readFileSync(new URL('../src/ProjectBoard.tsx', import.meta.url), 'utf8');
+  const boardSrc = readFileSync(new URL('../src/features/board/ProjectBoard.tsx', import.meta.url), 'utf8');
   const githubTypesSrc = readFileSync(new URL('../shared/types/github.ts', import.meta.url), 'utf8');
 
   // API contract extensions
@@ -1331,7 +1331,7 @@ test('api: task artifact endpoints and view/download URL builder', async () => {
 });
 
 test('TaskArtifactsTab: media classification, size formatting, preview sandbox, and App wiring', () => {
-  const tabSrc = readFileSync(new URL('../src/TaskArtifactsTab.tsx', import.meta.url), 'utf8');
+  const tabSrc = readFileSync(new URL('../src/features/task-room/TaskArtifactsTab.tsx', import.meta.url), 'utf8');
   const sf = ts.createSourceFile(
     'TaskArtifactsTab.tsx',
     tabSrc,
