@@ -1,3 +1,4 @@
+import type { ResolvedRunConfig, TaskProcess } from '../../shared/types/processes.ts'
 import type { DiscoveredSkill } from '../../shared/types/skills.ts'
 import type { Memory, Message, Project, Task } from '../db.ts'
 import type { PrCommentSummary } from '../github.ts'
@@ -211,12 +212,120 @@ function formatWorkflowContext(wf: WorkflowContext | null | undefined): string[]
   return lines
 }
 
+const RUN_CONFIGS_MAX_ENTRIES = 15
+const TASK_PROCESSES_MAX_ENTRIES = 10
+const RUN_CONFIG_CMD_PREVIEW_CHARS = 120
+
+function isActiveProcessStatus(status: TaskProcess['status']): boolean {
+  return status === 'starting' || status === 'running'
+}
+
+function sortProcessesActiveFirst(processes: TaskProcess[]): TaskProcess[] {
+  return [...processes].sort((a, b) => {
+    const aActive = isActiveProcessStatus(a.status) ? 0 : 1
+    const bActive = isActiveProcessStatus(b.status) ? 0 : 1
+    if (aActive !== bActive) return aActive - bActive
+    return a.started_at < b.started_at ? 1 : a.started_at > b.started_at ? -1 : 0
+  })
+}
+
+function formatProcessLine(proc: TaskProcess): string {
+  const details: string[] = [proc.status]
+  if (proc.exit_code !== null && proc.exit_code !== undefined) {
+    details.push(`exit ${proc.exit_code}`)
+  }
+  if (proc.started_by) {
+    details.push(`by ${proc.started_by}`)
+  }
+  const portEntries = Object.entries(proc.ports ?? {})
+  if (portEntries.length > 0) {
+    details.push(`ports: ${portEntries.map(([k, v]) => `${k}=${v}`).join(', ')}`)
+  }
+  if (proc.urls && proc.urls.length > 0) {
+    details.push(`urls: ${proc.urls.join(', ')}`)
+  }
+  details.push(`log: \`${proc.log_path}\``)
+  return `- **${proc.name}** (\`${proc.id.slice(0, 8)}\`, ${proc.kind}) [${details.join(' | ')}]`
+}
+
+function formatRunConfigsAndProcesses(
+  runConfigs?: ResolvedRunConfig[],
+  taskProcesses?: TaskProcess[],
+): string[] {
+  const configs = runConfigs ?? []
+  const processes = taskProcesses ?? []
+  if (configs.length === 0 && processes.length === 0) return []
+
+  const lines: string[] = [`## Local Run Configs & Worktree Processes`]
+  if (configs.length > 0) {
+    lines.push(`Available run configs (never inspect or print secret env values):`)
+    const shown = configs.slice(0, RUN_CONFIGS_MAX_ENTRIES)
+    for (const cfg of shown) {
+      const cmdCollapsed = cfg.command.replace(/\s+/g, ' ').trim()
+      const cmdPreview =
+        cmdCollapsed.length > RUN_CONFIG_CMD_PREVIEW_CHARS
+          ? `${cmdCollapsed.slice(0, RUN_CONFIG_CMD_PREVIEW_CHARS - 1)}…`
+          : cmdCollapsed
+      const meta: string[] = [cfg.kind, cfg.source]
+      if (cfg.cwd_rel) meta.push(`cwd: ${cfg.cwd_rel}`)
+      if (cfg.port_names.length > 0) meta.push(`ports: ${cfg.port_names.join(',')}`)
+      if (cfg.url_template) meta.push(`url: ${cfg.url_template}`)
+      const envKeys = Object.keys(cfg.env ?? {})
+      if (envKeys.length > 0) meta.push(`env keys: ${envKeys.join(', ')}`)
+      lines.push(`- **${cfg.name}** [${meta.join(' | ')}]: \`${cmdPreview}\``)
+    }
+    if (configs.length > shown.length) {
+      lines.push(`- ... (${configs.length - shown.length} more configs omitted; run \`owlery proc configs\`)`)
+    }
+  }
+  if (processes.length > 0) {
+    const sorted = sortProcessesActiveFirst(processes)
+    const shown = sorted.slice(0, TASK_PROCESSES_MAX_ENTRIES)
+    if (configs.length > 0) lines.push(``)
+    lines.push(`Active & recent processes:`)
+    for (const proc of shown) {
+      lines.push(formatProcessLine(proc))
+    }
+    if (processes.length > shown.length) {
+      lines.push(`- ... (${processes.length - shown.length} more processes omitted; run \`owlery proc list\`)`)
+    }
+  }
+  return lines
+}
+
+function formatContinuationProcesses(
+  taskProcesses?: TaskProcess[],
+  cutoff?: string,
+): string[] {
+  const processes = taskProcesses ?? []
+  if (processes.length === 0) return []
+  const relevant = sortProcessesActiveFirst(
+    processes.filter((proc) => {
+      if (isActiveProcessStatus(proc.status)) return true
+      if (proc.status !== 'failed') return false
+      if (!cutoff) return true
+      return (proc.ended_at || proc.started_at) > cutoff
+    }),
+  )
+  if (relevant.length === 0) return []
+  const shown = relevant.slice(0, TASK_PROCESSES_MAX_ENTRIES)
+  const lines: string[] = [`## Worktree Processes`]
+  for (const proc of shown) {
+    lines.push(formatProcessLine(proc))
+  }
+  if (relevant.length > shown.length) {
+    lines.push(`- ... (${relevant.length - shown.length} more; run \`owlery proc list\`)`)
+  }
+  return lines
+}
+
 function collaborationInstructions(): string[] {
   return [
     `## Owlery Tools`,
     `- **Direct reply**: Your reply streams directly to the user in this Task Room.`,
     `- **Needs You Approval Inbox**: \`owlery ask "<title>" "<brief>" [--brief-file <path>]\` — submits a decision or question brief to the user's **Needs You** inbox.`,
     `- **Artifacts**: Publish rich visual deliverables (HTML reports, diagrams, SVGs, screenshots, Markdown docs) to the Task Room's **Artifacts** tab via \`owlery artifact create "<title>" --file <path> [--description "<summary>"]\` — never write outside the workspace (e.g. \`~\`) or run \`open\`, remove temporary files afterward so \`git status\` stays clean, and keep HTML/SVG static/CSS-only (inline CSS & \`data:\` images work; \`<script>\` is blocked by sandbox CSP).`,
+    `- **Managed Processes & Logs**: Use \`owlery proc configs\`, \`owlery proc list\`, \`owlery proc start [<config-name>] [--name <name>] [--cmd "<cmd>"] [--kind service|script] [--cwd <rel>] [--port <NAME>] [--env K=V] [--replace] [--wait-for "<re>"] [--wait-port] [--wait-exit] [--timeout <sec>]\`, \`owlery proc stop <name-or-id>\`, \`owlery proc restart <name-or-id>\`, and \`owlery proc logs <name-or-id> [--tail <n>] [--grep <pattern>] [--stream all|stdout|stderr] [--since <dur>] [--raw]\` to run servers/scripts with dynamic ports and inspect persisted logs.`,
     `- Query memory on demand: \`owlery memory list [--shared|--mine|--all]\` | \`owlery memory get "<key>"\` | \`owlery memory search "<query>"\``,
     `- Save private agent memory: \`owlery remember "<key>" "<content>"\``,
     `- Save shared project memory: \`owlery remember "<key>" "<content>" --shared\``,
@@ -229,6 +338,7 @@ function continuationReminder(): string[] {
   return [
     `## Tools`,
     `- \`owlery post "<msg>"\` | \`owlery remember "<key>" "<content>" [--shared]\` | \`owlery ask "<title>" "<brief>"\` | \`owlery artifact create "<title>" --file <path> [--description "<summary>"]\` (publish artifacts via CLI & clean up temp files; do not write to \`~\` or run \`open\`; HTML/SVG is static/CSS-only)`,
+    `- \`owlery proc configs|list|start|stop|restart|logs\` (manage worktree servers/scripts & inspect logs; do not hardcode ports or expose secret env values)`,
   ]
 }
 
@@ -439,6 +549,10 @@ export function buildPrompt(input: BuildPromptInput): string {
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
   }
+  const runConfigLines = formatRunConfigsAndProcesses(input.runConfigs, input.taskProcesses)
+  if (runConfigLines.length > 0) {
+    parts.push(``, ...runConfigLines)
+  }
   if (input.prStatus) {
     parts.push(
       ``,
@@ -506,6 +620,10 @@ export function buildEphemeralStepPrompt(input: BuildEphemeralStepPromptInput): 
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
   }
+  const runConfigLines = formatRunConfigsAndProcesses(input.runConfigs, input.taskProcesses)
+  if (runConfigLines.length > 0) {
+    parts.push(``, ...runConfigLines)
+  }
   if (input.prStatus) {
     parts.push(``, ...formatPrSnapshotSection(input.prStatus, input.prWorktreeStatus))
   }
@@ -570,6 +688,10 @@ export function buildContinuationPrompt(input: BuildPromptInput): string {
   const taskLines = formatActiveTask(task, project, { includeScope: false })
   if (taskLines.length > 0) {
     parts.push(``, ...taskLines)
+  }
+  const contProcLines = formatContinuationProcesses(input.taskProcesses, cutoff)
+  if (contProcLines.length > 0) {
+    parts.push(``, ...contProcLines)
   }
   if (input.prStatus) {
     parts.push(

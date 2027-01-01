@@ -949,3 +949,276 @@ export function parseTaskWorkflowStepsJson(raw: unknown): TaskWorkflowStepState[
     return []
   }
 }
+
+export interface CreateTaskProcessInput {
+  id?: string
+  project_id: string
+  task_id: string
+  config_id?: string | null
+  name: string
+  kind?: import('../../shared/types/processes.ts').RunConfigKind
+  command: string
+  cwd: string
+  started_by?: string
+  status?: import('../../shared/types/processes.ts').TaskProcessStatus
+  pid?: number | null
+  exit_code?: number | null
+  signal?: string | null
+  ports?: Record<string, number>
+  urls?: string[]
+  log_path: string
+  log_truncated?: boolean
+  started_at?: string
+  ended_at?: string | null
+}
+
+export interface UpdateTaskProcessInput {
+  status?: import('../../shared/types/processes.ts').TaskProcessStatus
+  pid?: number | null
+  exit_code?: number | null
+  signal?: string | null
+  ports?: Record<string, number>
+  urls?: string[]
+  log_path?: string
+  log_truncated?: boolean
+  ended_at?: string | null
+}
+
+export const RUN_CONFIG_NAME_MAX_LENGTH = 80
+export const RUN_CONFIG_COMMAND_MAX_LENGTH = 2000
+export const RUN_CONFIG_PORT_NAMES_MAX = 8
+const PORT_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i
+
+export const VALID_RUN_CONFIG_KINDS = new Set<
+  import('../../shared/types/processes.ts').RunConfigKind
+>(['service', 'script'])
+
+export const VALID_TASK_PROCESS_STATUSES = new Set<
+  import('../../shared/types/processes.ts').TaskProcessStatus
+>(['starting', 'running', 'exited', 'failed', 'stopped'])
+
+export function normalizeRunConfigName(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw makeDbError('Run config name must be a string', 400)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    throw makeDbError('Run config name is required', 400)
+  }
+  if (trimmed.length > RUN_CONFIG_NAME_MAX_LENGTH) {
+    throw makeDbError(
+      `Run config name must be at most ${RUN_CONFIG_NAME_MAX_LENGTH} characters`,
+      400,
+    )
+  }
+  return trimmed
+}
+
+export function normalizeRunConfigKind(
+  raw: unknown,
+  fallback: import('../../shared/types/processes.ts').RunConfigKind = 'service',
+): import('../../shared/types/processes.ts').RunConfigKind {
+  if (raw === undefined || raw === null) return fallback
+  if (
+    typeof raw !== 'string' ||
+    !VALID_RUN_CONFIG_KINDS.has(raw as import('../../shared/types/processes.ts').RunConfigKind)
+  ) {
+    throw makeDbError('kind must be one of: service, script', 400)
+  }
+  return raw as import('../../shared/types/processes.ts').RunConfigKind
+}
+
+export function normalizeRunConfigCommand(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw makeDbError('Command must be a string', 400)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    throw makeDbError('Command is required', 400)
+  }
+  if (trimmed.length > RUN_CONFIG_COMMAND_MAX_LENGTH) {
+    throw makeDbError(
+      `Command must be at most ${RUN_CONFIG_COMMAND_MAX_LENGTH} characters`,
+      400,
+    )
+  }
+  return trimmed
+}
+
+export function normalizeRunConfigCwdRel(raw: unknown): string {
+  if (raw === undefined || raw === null) return ''
+  if (typeof raw !== 'string') {
+    throw makeDbError('cwd_rel must be a string', 400)
+  }
+  if (raw.includes('\0')) {
+    throw makeDbError('cwd_rel must not contain null bytes', 400)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    throw makeDbError('cwd_rel must be a relative path', 400)
+  }
+  const parts = trimmed.split(/[/\\]+/)
+  const normalized: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      throw makeDbError('cwd_rel must not contain ".." path segments', 400)
+    }
+    normalized.push(part)
+  }
+  return normalized.join('/')
+}
+
+export function normalizeRunConfigEnv(raw: unknown): Record<string, string> {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw makeDbError('env must be a plain object mapping string keys to string values', 400)
+  }
+  const proto = Object.getPrototypeOf(raw)
+  if (proto !== Object.prototype && proto !== null) {
+    throw makeDbError('env must be a plain object mapping string keys to string values', 400)
+  }
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !key.trim() || key.includes('\0') || key.includes('=')) {
+      throw makeDbError(`Invalid env key "${key}"`, 400)
+    }
+    if (typeof value !== 'string') {
+      throw makeDbError(`env["${key}"] must be a string`, 400)
+    }
+    if (value.includes('\0')) {
+      throw makeDbError(`env["${key}"] must not contain null bytes`, 400)
+    }
+    result[key] = value
+  }
+  return result
+}
+
+export function normalizeRunConfigPortNames(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    throw makeDbError('port_names must be an array of env identifier names', 400)
+  }
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw makeDbError('port_names entries must be strings', 400)
+    }
+    const trimmed = item.trim()
+    if (!PORT_NAME_RE.test(trimmed)) {
+      throw makeDbError(
+        `Invalid port name "${item}". Must match /^[A-Z_][A-Z0-9_]*$/i`,
+        400,
+      )
+    }
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  if (result.length > RUN_CONFIG_PORT_NAMES_MAX) {
+    throw makeDbError(
+      `port_names may contain at most ${RUN_CONFIG_PORT_NAMES_MAX} entries`,
+      400,
+    )
+  }
+  return result
+}
+
+export function normalizeOptionalNullableString(raw: unknown, field: string): string | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'string') {
+    throw makeDbError(`${field} must be a string or null`, 400)
+  }
+  if (raw.includes('\0')) {
+    throw makeDbError(`${field} must not contain null bytes`, 400)
+  }
+  const trimmed = raw.trim()
+  return trimmed ? trimmed : null
+}
+
+export function normalizeRunConfigReadyPattern(raw: unknown): string | null {
+  const pattern = normalizeOptionalNullableString(raw, 'ready_pattern')
+  if (pattern === null) return null
+  try {
+    new RegExp(pattern)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw makeDbError(`Invalid ready_pattern regex: ${detail}`, 400)
+  }
+  return pattern
+}
+
+export function normalizeTaskProcessStatus(
+  raw: unknown,
+  fallback: import('../../shared/types/processes.ts').TaskProcessStatus = 'starting',
+): import('../../shared/types/processes.ts').TaskProcessStatus {
+  if (raw === undefined || raw === null) return fallback
+  if (
+    typeof raw !== 'string' ||
+    !VALID_TASK_PROCESS_STATUSES.has(
+      raw as import('../../shared/types/processes.ts').TaskProcessStatus,
+    )
+  ) {
+    throw makeDbError(
+      'status must be one of: starting, running, exited, failed, stopped',
+      400,
+    )
+  }
+  return raw as import('../../shared/types/processes.ts').TaskProcessStatus
+}
+
+export function normalizeTaskProcessPorts(raw: unknown): Record<string, number> {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw makeDbError('ports must be an object mapping port names to integers', 400)
+  }
+  const result: Record<string, number> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.trim() || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw makeDbError(`ports["${key}"] must be a non-negative integer`, 400)
+    }
+    result[key] = value
+  }
+  return result
+}
+
+export function parseJsonStringRecord(raw: unknown): Record<string, string> {
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const result: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        result[k] = v
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+export function parseJsonNumberRecord(raw: unknown): Record<string, number> {
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const result: Record<string, number> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        result[k] = v
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+

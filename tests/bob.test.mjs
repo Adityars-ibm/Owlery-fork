@@ -2646,4 +2646,187 @@ describe('server/bob.ts', () => {
     assert.doesNotMatch(withDefaultRole, /## Recent Board Messages/)
     assert.doesNotMatch(withDefaultRole, /## Agent Memory/)
   })
+
+  it('prompts include Local Run Configs & Worktree Processes, owlery proc docs, and never leak secret env values', () => {
+    const project = {
+      id: 'p1',
+      name: 'Owlery',
+      path: '/tmp/owlery',
+      description: '',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const agent = {
+      id: 'a1',
+      project_id: 'p1',
+      name: 'builder',
+      role_prompt: 'Build.',
+      subscriptions: [],
+      status: 'idle',
+      max_turns: null,
+      max_cost_usd: null,
+      allow_mcp: false,
+      bob_session_id: null,
+      bob_cumulative_cost_usd: 0,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const task = {
+      id: 't1',
+      project_id: 'p1',
+      title: 'Add preview console',
+      description: '',
+      scope: '',
+      status: 'open',
+      branch_name: 'feat/proc',
+      worktree_path: '/tmp/wt/proc',
+      pr_url: null,
+      source_url: null,
+      max_cost_usd: null,
+      created_at: '2026-01-01T00:00:00Z',
+      closed_at: null,
+    }
+    const runConfigs = Array.from({ length: 18 }, (_, i) => ({
+      id: i === 0 ? 'cfg-0' : null,
+      project_id: 'p1',
+      name: i === 0 ? 'api' : `cfg-${i}`,
+      kind: i % 2 === 0 ? 'service' : 'script',
+      command: `uvicorn app:main --port {{PORT}} --num ${i}`,
+      cwd_rel: i === 0 ? 'backend' : '',
+      env: i === 0 ? { API_SECRET: 'super-secret-value-xyz', APP_ENV: 'dev' } : {},
+      env_file: null,
+      port_names: i === 0 ? ['PORT'] : [],
+      url_template: i === 0 ? 'http://127.0.0.1:{{PORT}}' : null,
+      ready_pattern: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      source: i === 0 ? 'project' : 'package_json',
+      source_path: i === 0 ? null : 'package.json',
+      editable: i === 0,
+    }))
+    const taskProcesses = [
+      {
+        id: 'proc-running-123456',
+        project_id: 'p1',
+        task_id: 't1',
+        config_id: 'cfg-0',
+        name: 'api',
+        kind: 'service',
+        command: 'uvicorn app:main --port 41234',
+        cwd: '/tmp/wt/proc/backend',
+        started_by: 'engineer',
+        status: 'running',
+        pid: 1234,
+        exit_code: null,
+        signal: null,
+        ports: { PORT: 41234 },
+        urls: ['http://127.0.0.1:41234'],
+        log_path: '/tmp/logs/t1/api-proc-run.log',
+        log_truncated: false,
+        started_at: '2026-01-02T00:00:00Z',
+        ended_at: null,
+      },
+      {
+        id: 'proc-old-failed-123456',
+        project_id: 'p1',
+        task_id: 't1',
+        config_id: null,
+        name: 'old-fail',
+        kind: 'script',
+        command: 'exit 1',
+        cwd: '/tmp/wt/proc',
+        started_by: 'user',
+        status: 'failed',
+        pid: null,
+        exit_code: 1,
+        signal: null,
+        ports: {},
+        urls: [],
+        log_path: '/tmp/logs/t1/old-fail.log',
+        log_truncated: false,
+        started_at: '2026-01-01T00:00:00Z',
+        ended_at: '2026-01-01T01:00:00Z',
+      },
+      {
+        id: 'proc-new-failed-123456',
+        project_id: 'p1',
+        task_id: 't1',
+        config_id: null,
+        name: 'new-fail',
+        kind: 'script',
+        command: 'npm test',
+        cwd: '/tmp/wt/proc',
+        started_by: 'builder',
+        status: 'failed',
+        pid: null,
+        exit_code: 2,
+        signal: null,
+        ports: {},
+        urls: [],
+        log_path: '/tmp/logs/t1/new-fail.log',
+        log_truncated: false,
+        started_at: '2026-01-02T02:00:00Z',
+        ended_at: '2026-01-02T02:05:00Z',
+      },
+    ]
+
+    const freshPrompt = buildPrompt({
+      project,
+      agent,
+      task,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      runConfigs,
+      taskProcesses,
+    })
+    assert.match(freshPrompt, /## Local Run Configs & Worktree Processes/)
+    assert.match(freshPrompt, /\*\*api\*\* \[service \| project \| cwd: backend \| ports: PORT/)
+    assert.match(freshPrompt, /env keys: API_SECRET, APP_ENV/)
+    assert.doesNotMatch(freshPrompt, /super-secret-value-xyz/)
+    assert.match(freshPrompt, /3 more configs omitted/)
+    assert.match(freshPrompt, /http:\/\/127\.0\.0\.1:41234/)
+    assert.match(freshPrompt, /\/tmp\/logs\/t1\/api-proc-run\.log/)
+    assert.match(freshPrompt, /owlery proc configs/)
+    assert.match(freshPrompt, /owlery proc start/)
+    assert.match(freshPrompt, /owlery proc logs/)
+
+    const ephemeralPrompt = buildEphemeralStepPrompt({
+      project,
+      agentName: 'verify',
+      task,
+      workflowContext: {
+        workflowId: 'wf-1',
+        workflowName: 'Check',
+        stepIndex: 0,
+        totalSteps: 1,
+        stepAgent: 'verify',
+        gate: 'auto',
+        loopCount: 0,
+        maxLoops: 0,
+        stepsSummary: '0. verify [auto] (running)',
+      },
+      runConfigs,
+      taskProcesses,
+    })
+    assert.match(ephemeralPrompt, /## Local Run Configs & Worktree Processes/)
+    assert.doesNotMatch(ephemeralPrompt, /super-secret-value-xyz/)
+    assert.match(ephemeralPrompt, /owlery proc logs/)
+
+    const contPrompt = buildContinuationPrompt({
+      project,
+      agent,
+      task,
+      projectMemories: [],
+      agentMemories: [],
+      recentMessages: [],
+      lastRunCutoff: '2026-01-02T01:00:00Z',
+      runConfigs,
+      taskProcesses,
+    })
+    assert.match(contPrompt, /## Worktree Processes/)
+    assert.match(contPrompt, /\*\*api\*\*/)
+    assert.match(contPrompt, /\*\*new-fail\*\*/)
+    assert.doesNotMatch(contPrompt, /\*\*old-fail\*\*/)
+    assert.doesNotMatch(contPrompt, /super-secret-value-xyz/)
+    assert.match(contPrompt, /owlery proc configs\|list\|start\|stop\|restart\|logs/)
+  })
 })

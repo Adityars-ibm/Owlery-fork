@@ -3,6 +3,7 @@ import type { OwleryDb, Task, TaskSession } from '../db.ts'
 import type { EventBus, SseEvent } from '../events.ts'
 import type { ExecFileFn, GitHubQueueWatcher, PrWatcher } from '../github.ts'
 import type { ProfileStore } from '../profile.ts'
+import type { ProcessManager } from '../runtime/processManager.ts'
 
 export type EnrichedTask = Task & {
   sessions: TaskSession[]
@@ -12,6 +13,7 @@ export type EnrichedTask = Task & {
 export interface RouteContext {
   db: OwleryDb
   bus: EventBus
+  processManager: ProcessManager
   emit: (event: SseEvent) => void
   broadcastSse: (event: SseEvent) => void
   sseClients: Set<ServerResponse>

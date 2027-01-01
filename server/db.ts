@@ -30,6 +30,23 @@ import type {
   WorkflowStepDef,
   WorkflowStepGate,
 } from '../shared/types/domain.ts'
+import type {
+  CreateProjectRunConfigInput,
+  ProcessLogEntry,
+  ProcessLogStream,
+  ProcessLogStreamFrame,
+  ProcessLogsResponse,
+  ProjectRunConfig,
+  ProjectRunConfigsResponse,
+  ResolvedRunConfig,
+  RunConfigKind,
+  RunConfigSource,
+  StartTaskProcessInput,
+  StartTaskProcessResult,
+  TaskProcess,
+  TaskProcessStatus,
+  UpdateProjectRunConfigInput,
+} from '../shared/types/processes.ts'
 import { createDbContext } from './db/connection.ts'
 import { initializeSchema } from './db/schema.ts'
 import { createProjectsRepo } from './db/repos/projects.ts'
@@ -41,6 +58,7 @@ import { createRunsRepo } from './db/repos/runs.ts'
 import { createApprovalsRepo } from './db/repos/approvals.ts'
 import { createWorkflowsRepo } from './db/repos/workflows.ts'
 import { createNotificationsRepo } from './db/repos/notifications.ts'
+import { createProcessesRepo } from './db/repos/processes.ts'
 
 export type {
   Agent,
@@ -70,6 +88,21 @@ export type {
   Workflow,
   WorkflowStepDef,
   WorkflowStepGate,
+  ProjectRunConfig,
+  ResolvedRunConfig,
+  ProjectRunConfigsResponse,
+  RunConfigKind,
+  RunConfigSource,
+  TaskProcess,
+  TaskProcessStatus,
+  ProcessLogStream,
+  ProcessLogEntry,
+  ProcessLogsResponse,
+  ProcessLogStreamFrame,
+  StartTaskProcessInput,
+  StartTaskProcessResult,
+  CreateProjectRunConfigInput,
+  UpdateProjectRunConfigInput,
 }
 
 export type {
@@ -82,6 +115,7 @@ export type {
   CreateRunInput,
   CreateTaskArtifactInput,
   CreateTaskInput,
+  CreateTaskProcessInput,
   CreateTaskWorkflowInput,
   CreateWorkflowInput,
   DbError,
@@ -92,6 +126,7 @@ export type {
   UpdateProjectInput,
   UpdateRunInput,
   UpdateTaskInput,
+  UpdateTaskProcessInput,
   UpdateTaskWorkflowInput,
   UpdateWorkflowInput,
 } from './db/connection.ts'
@@ -138,6 +173,7 @@ export function createDb(dbPath?: string) {
   const approvalsRepo = createApprovalsRepo(ctx)
   const workflowsRepo = createWorkflowsRepo(ctx)
   const notificationsRepo = createNotificationsRepo(ctx)
+  const processesRepo = createProcessesRepo(ctx)
 
   function close(): void {
     ctx.clearStatementCache()
@@ -156,7 +192,9 @@ export function createDb(dbPath?: string) {
     ...approvalsRepo,
     ...workflowsRepo,
     ...notificationsRepo,
+    ...processesRepo,
   }
 }
 
 export type OwleryDb = ReturnType<typeof createDb>
+

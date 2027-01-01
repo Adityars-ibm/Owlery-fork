@@ -115,11 +115,15 @@ function parseArgs(argv) {
   return { positionals, flags }
 }
 
-async function requestJson(url, method = 'GET', payload) {
+async function requestJson(url, method = 'GET', payload, timeoutMsOverride) {
   let response
   let text
   const rawTimeout = Number(process.env.OWLERY_CLI_TIMEOUT_MS)
-  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 30_000
+  const baseTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 30_000
+  const timeoutMs =
+    Number.isFinite(timeoutMsOverride) && timeoutMsOverride > baseTimeoutMs
+      ? timeoutMsOverride
+      : baseTimeoutMs
   try {
     response = await fetch(url, {
       method,
@@ -180,8 +184,8 @@ function inferArtifactMediaType(filePath) {
   return ARTIFACT_EXT_MEDIA_TYPES[ext] || 'text/plain'
 }
 
-function postJson(url, payload) {
-  return requestJson(url, 'POST', payload)
+function postJson(url, payload, timeoutMsOverride) {
+  return requestJson(url, 'POST', payload, timeoutMsOverride)
 }
 
 function formatMemoryPreview(content, maxChars = 120) {
@@ -224,6 +228,314 @@ function buildMemoryQueryParams(flags, agentId, extra = {}) {
   return params
 }
 
+const PROC_VALUE_FLAGS = new Map([
+  ['--task', 'task'],
+  ['--name', 'name'],
+  ['--cmd', 'cmd'],
+  ['--command', 'cmd'],
+  ['--kind', 'kind'],
+  ['--cwd', 'cwd'],
+  ['--env-file', 'envFile'],
+  ['--url', 'url'],
+  ['--ready-pattern', 'readyPattern'],
+  ['--wait-for', 'waitFor'],
+  ['--timeout', 'timeout'],
+  ['--tail', 'tail'],
+  ['--head', 'head'],
+  ['--grep', 'grep'],
+  ['--stream', 'stream'],
+  ['--since', 'since'],
+])
+
+const PROC_BOOL_FLAGS = new Map([
+  ['--replace', 'replace'],
+  ['--wait-port', 'waitPort'],
+  ['--wait-exit', 'waitExit'],
+  ['--raw', 'raw'],
+])
+
+function parseProcArgs(argv) {
+  const positionals = []
+  const flags = { ports: [], envs: [] }
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--port') {
+      const next = argv[i + 1]
+      if (next === undefined) fail('Missing value for --port')
+      flags.ports.push(next)
+      i += 1
+    } else if (arg.startsWith('--port=')) {
+      flags.ports.push(arg.slice('--port='.length))
+    } else if (arg === '--env') {
+      const next = argv[i + 1]
+      if (next === undefined) fail('Missing value for --env')
+      flags.envs.push(next)
+      i += 1
+    } else if (arg.startsWith('--env=')) {
+      flags.envs.push(arg.slice('--env='.length))
+    } else if (PROC_BOOL_FLAGS.has(arg)) {
+      flags[PROC_BOOL_FLAGS.get(arg)] = true
+    } else if (PROC_VALUE_FLAGS.has(arg)) {
+      const next = argv[i + 1]
+      if (next === undefined) fail(`Missing value for ${arg}`)
+      flags[PROC_VALUE_FLAGS.get(arg)] = next
+      i += 1
+    } else {
+      const eqIdx = arg.indexOf('=')
+      if (eqIdx > 0 && PROC_VALUE_FLAGS.has(arg.slice(0, eqIdx))) {
+        flags[PROC_VALUE_FLAGS.get(arg.slice(0, eqIdx))] = arg.slice(eqIdx + 1)
+      } else if (arg.startsWith('--')) {
+        fail(`Unknown option "${arg}"`)
+      } else {
+        positionals.push(arg)
+      }
+    }
+  }
+  return { positionals, flags }
+}
+
+function parseProcTaskId(flags, required) {
+  const taskId =
+    flags.task !== undefined
+      ? String(flags.task).trim() || null
+      : (process.env.OWLERY_TASK_ID || '').trim() || null
+  if (required && !taskId) {
+    fail('Missing OWLERY_TASK_ID environment variable (or pass --task <id>)')
+  }
+  return taskId
+}
+
+function parseProcTimeoutSec(raw) {
+  if (raw === undefined) return undefined
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num <= 0) {
+    fail('Invalid --timeout value (must be a positive number of seconds)')
+  }
+  return num
+}
+
+function parseProcNonNegInt(raw, flagName) {
+  if (raw === undefined) return undefined
+  if (!/^\d+$/.test(String(raw))) {
+    fail(`Invalid ${flagName} value (must be a non-negative integer)`)
+  }
+  const num = Number(raw)
+  if (!Number.isSafeInteger(num) || num < 0) {
+    fail(`Invalid ${flagName} value (must be a non-negative integer)`)
+  }
+  return num
+}
+
+async function resolveProcTarget(apiUrl, taskId, nameOrId) {
+  const needle = String(nameOrId ?? '').trim()
+  if (!needle) {
+    fail('Process name or id is required')
+  }
+  const needleLower = needle.toLowerCase()
+  const list = await getJson(`${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes`)
+  const procs = Array.isArray(list) ? list : []
+
+  const activeByName = procs.filter(
+    (p) =>
+      (p.status === 'running' || p.status === 'starting') &&
+      typeof p.name === 'string' &&
+      p.name.toLowerCase() === needleLower,
+  )
+  if (activeByName.length === 1) return activeByName[0]
+  if (activeByName.length > 1) {
+    fail(
+      `Ambiguous running process name "${needle}" (${activeByName.map((p) => p.id.slice(0, 8)).join(', ')}); pass an id`,
+    )
+  }
+
+  const exactId = procs.find((p) => p.id === needle)
+  if (exactId) return exactId
+
+  const prefixMatches = procs.filter((p) => typeof p.id === 'string' && p.id.startsWith(needle))
+  if (prefixMatches.length === 1) return prefixMatches[0]
+  if (prefixMatches.length > 1) {
+    fail(
+      `Ambiguous process id prefix "${needle}" (${prefixMatches.map((p) => p.id.slice(0, 8)).join(', ')})`,
+    )
+  }
+
+  const anyByName = procs.filter(
+    (p) => typeof p.name === 'string' && p.name.toLowerCase() === needleLower,
+  )
+  if (anyByName.length === 1) return anyByName[0]
+  if (anyByName.length > 1) {
+    fail(
+      `Ambiguous process name "${needle}" (${anyByName.map((p) => `${p.id.slice(0, 8)}:${p.status}`).join(', ')}); pass an id`,
+    )
+  }
+
+  fail(`Process not found: "${needle}"`)
+}
+
+async function handleProcCommand({ apiUrl, projectId, agentName, rest }) {
+  const { positionals, flags } = parseProcArgs(rest)
+  const [sub, ...args] = positionals
+
+  if (sub === 'configs') {
+    const taskId = parseProcTaskId(flags, false)
+    const params = new URLSearchParams({ forAgent: '1' })
+    if (taskId) params.set('taskId', taskId)
+    const result = await getJson(
+      `${apiUrl}/api/projects/${encodeURIComponent(projectId)}/run-configs?${params.toString()}`,
+    )
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (sub === 'list') {
+    const taskId = parseProcTaskId(flags, true)
+    const result = await getJson(`${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes`)
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (sub === 'start') {
+    const taskId = parseProcTaskId(flags, true)
+    if (args.length > 1) {
+      fail(
+        'Usage: owlery proc start [<config-name>] [--name <name>] [--cmd "<cmd>"] [--kind service|script] [--cwd <rel>] [--port <NAME>...] [--env K=V...] [--env-file <path>] [--url <tpl>] [--ready-pattern <re>] [--replace] [--wait-for "<re>"] [--wait-port] [--wait-exit] [--timeout <sec>] [--task <id>]',
+      )
+    }
+    const payload = {
+      started_by: agentName || 'agent',
+    }
+    if (args[0]) payload.config_name = args[0]
+    if (flags.name !== undefined) payload.name = String(flags.name)
+    if (flags.cmd !== undefined) payload.command = String(flags.cmd)
+    if (flags.kind !== undefined) {
+      const kind = String(flags.kind).trim()
+      if (kind !== 'service' && kind !== 'script') {
+        fail('Invalid --kind value (must be service or script)')
+      }
+      payload.kind = kind
+    }
+    if (flags.cwd !== undefined) payload.cwd_rel = String(flags.cwd)
+    if (flags.ports.length > 0) {
+      payload.port_names = flags.ports
+        .flatMap((entry) => String(entry).split(','))
+        .map((s) => s.trim())
+        .filter(Boolean)
+    }
+    if (flags.envs.length > 0) {
+      const env = {}
+      for (const item of flags.envs) {
+        const eqIdx = item.indexOf('=')
+        if (eqIdx <= 0) {
+          fail(`Invalid --env value "${item}" (expected KEY=VALUE)`)
+        }
+        const key = item.slice(0, eqIdx)
+        const val = item.slice(eqIdx + 1)
+        env[key] = val
+      }
+      payload.env = env
+    }
+    if (flags.envFile !== undefined) payload.env_file = String(flags.envFile)
+    if (flags.url !== undefined) payload.url_template = String(flags.url)
+    if (flags.readyPattern !== undefined) payload.ready_pattern = String(flags.readyPattern)
+    if (flags.replace) payload.replace = true
+    if (flags.waitFor !== undefined) payload.wait_for = String(flags.waitFor)
+    if (flags.waitPort) payload.wait_port = true
+    if (flags.waitExit) payload.wait_exit = true
+    const timeoutSec = parseProcTimeoutSec(flags.timeout)
+    if (timeoutSec !== undefined) payload.timeout_sec = timeoutSec
+    const requestTimeoutMs = timeoutSec !== undefined ? Math.ceil((timeoutSec + 15) * 1000) : undefined
+    const result = await postJson(
+      `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes`,
+      payload,
+      requestTimeoutMs,
+    )
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (sub === 'stop') {
+    const taskId = parseProcTaskId(flags, true)
+    const targetName = args[0]
+    if (!targetName || args.length > 1) {
+      fail('Usage: owlery proc stop <name-or-id> [--task <id>]')
+    }
+    const target = await resolveProcTarget(apiUrl, taskId, targetName)
+    const result = await postJson(
+      `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes/${encodeURIComponent(target.id)}/stop`,
+    )
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (sub === 'restart') {
+    const taskId = parseProcTaskId(flags, true)
+    const targetName = args[0]
+    if (!targetName || args.length > 1) {
+      fail(
+        'Usage: owlery proc restart <name-or-id> [--wait-for "<re>"] [--wait-port] [--timeout <sec>] [--task <id>]',
+      )
+    }
+    const target = await resolveProcTarget(apiUrl, taskId, targetName)
+    const payload = {}
+    if (flags.waitFor !== undefined) payload.wait_for = String(flags.waitFor)
+    if (flags.waitPort) payload.wait_port = true
+    const timeoutSec = parseProcTimeoutSec(flags.timeout)
+    if (timeoutSec !== undefined) payload.timeout_sec = timeoutSec
+    const requestTimeoutMs = timeoutSec !== undefined ? Math.ceil((timeoutSec + 15) * 1000) : undefined
+    const result = await postJson(
+      `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes/${encodeURIComponent(target.id)}/restart`,
+      payload,
+      requestTimeoutMs,
+    )
+    console.log(JSON.stringify(result))
+    return
+  }
+
+  if (sub === 'logs') {
+    const taskId = parseProcTaskId(flags, true)
+    const targetName = args[0]
+    if (!targetName || args.length > 1) {
+      fail(
+        'Usage: owlery proc logs <name-or-id> [--tail <n>] [--head <n>] [--grep <pattern>] [--stream all|stdout|stderr] [--since <dur-or-iso>] [--raw] [--task <id>]',
+      )
+    }
+    const target = await resolveProcTarget(apiUrl, taskId, targetName)
+    const params = new URLSearchParams()
+    const tail = parseProcNonNegInt(flags.tail, '--tail')
+    const head = parseProcNonNegInt(flags.head, '--head')
+    if (tail !== undefined) {
+      params.set('tail', String(tail))
+    } else if (head === undefined) {
+      params.set('tail', '100')
+    }
+    if (head !== undefined) params.set('head', String(head))
+    if (flags.grep !== undefined) params.set('grep', String(flags.grep))
+    if (flags.stream !== undefined) {
+      const stream = String(flags.stream).trim().toLowerCase()
+      if (stream !== 'all' && stream !== 'stdout' && stream !== 'stderr' && stream !== 'system') {
+        fail('Invalid --stream value (must be all, stdout, stderr, or system)')
+      }
+      params.set('stream', stream)
+    }
+    if (flags.since !== undefined) params.set('since', String(flags.since))
+
+    const result = await getJson(
+      `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes/${encodeURIComponent(target.id)}/logs?${params.toString()}`,
+    )
+    if (flags.raw) {
+      const entries = Array.isArray(result?.entries) ? result.entries : []
+      if (entries.length > 0) {
+        process.stdout.write(entries.map((e) => `${e.ts} [${e.stream}] ${e.text}`).join('\n') + '\n')
+      }
+    } else {
+      console.log(JSON.stringify(result))
+    }
+    return
+  }
+
+  fail('Usage: owlery proc <configs|list|start|stop|restart|logs> ...')
+}
+
 async function main() {
   const apiUrl = (process.env.OWLERY_API_URL || '').replace(/\/+$/, '')
   const projectId = process.env.OWLERY_PROJECT_ID || ''
@@ -237,6 +549,10 @@ async function main() {
   }
 
   const [command, ...rest] = process.argv.slice(2)
+  if (command === 'proc' || command === 'process') {
+    await handleProcCommand({ apiUrl, projectId, agentName, rest })
+    return
+  }
   const { positionals, flags } = parseArgs(rest)
 
   if (command === 'post') {
@@ -559,7 +875,7 @@ async function main() {
     return
   }
 
-  fail('Usage: owlery <post|remember|memory|ask|workflow|artifact> ...')
+  fail('Usage: owlery <post|remember|memory|ask|workflow|artifact|proc> ...')
 }
 
 main().catch((err) => {

@@ -181,6 +181,7 @@ export function registerTaskRoutes(router: Router): void {
     const transitioningToDone = status === 'done' && existing.status !== 'done'
     if (transitioningToDone) {
       await ctx.bus.cancelTaskRuns(existing.id)
+      await ctx.processManager.stopTaskProcesses(existing.id)
       const project = ctx.db.getProject(existing.project_id)
       if (project && existing.worktree_path) {
         await removeTaskWorktreeAsync(project.path, existing.worktree_path)
@@ -238,6 +239,7 @@ export function registerTaskRoutes(router: Router): void {
       return
     }
     await ctx.bus.cancelTaskRuns(existing.id)
+    await ctx.processManager.stopTaskProcesses(existing.id, { deleteLogs: true })
     const project = ctx.db.getProject(existing.project_id)
     if (project && existing.worktree_path) {
       await removeTaskWorktreeAsync(project.path, existing.worktree_path)
@@ -306,6 +308,7 @@ export function registerTaskRoutes(router: Router): void {
     const project = ctx.db.getProject(existing.project_id)
     const body = await readJsonBody(req)
     await ctx.bus.cancelTaskRuns(existing.id)
+    await ctx.processManager.stopTaskProcesses(existing.id)
     if (project && existing.worktree_path) {
       await removeTaskWorktreeAsync(project.path, existing.worktree_path)
     }

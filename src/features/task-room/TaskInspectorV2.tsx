@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
 
-export type InspectorTabKey = 'workflows' | 'changes' | 'artifacts' | 'inbox' | 'runs';
+export type InspectorTabKey = 'workflows' | 'changes' | 'run' | 'artifacts' | 'inbox' | 'runs';
 
 export interface TaskInspectorV2Props {
   activeTab: InspectorTabKey;
   onSelectTab: (tab: InspectorTabKey) => void;
   hasActiveWorkflow: boolean;
   changesCount: number;
+  runningProcessesCount: number;
+  processesCount: number;
   artifactsCount: number;
   pendingApprovalsCount: number;
   runsCount: number;
@@ -18,6 +20,8 @@ export function TaskInspectorV2({
   onSelectTab,
   hasActiveWorkflow,
   changesCount,
+  runningProcessesCount,
+  processesCount,
   artifactsCount,
   pendingApprovalsCount,
   runsCount,
@@ -45,6 +49,21 @@ export function TaskInspectorV2({
         >
           <span>Changes</span>
           <span className="v2-count">{changesCount}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'run'}
+          className={`v2-inspector-tab${activeTab === 'run' ? ' active' : ''}`}
+          onClick={() => onSelectTab('run')}
+        >
+          <span>Run</span>
+          {runningProcessesCount > 0 && (
+            <span className="tab-live-dot process-live-dot" title="Running process" />
+          )}
+          <span className={runningProcessesCount > 0 ? 'v2-count v2-count-running' : 'v2-count'}>
+            {runningProcessesCount > 0 ? runningProcessesCount : processesCount}
+          </span>
         </button>
         <button
           type="button"

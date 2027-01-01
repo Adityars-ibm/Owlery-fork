@@ -39,16 +39,25 @@
   border-left: 1px solid var(--border-subtle);
 }
 
+/* Let all 6 inspector tabs (Workflow, Changes, Run, Files, Needs, Runs) fit cleanly without wrapping or clipping */
 [data-ui="v2"] .v2-inspector-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  align-items: center;
   gap: 2px;
   padding: 8px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+[data-ui="v2"] .v2-inspector-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 [data-ui="v2"] .v2-inspector-tab {
+  flex: 1 0 auto;
+  min-width: 0;
   height: 28px;
   padding: 0 6px;
   border: none;
@@ -74,6 +83,11 @@
 [data-ui="v2"] .v2-inspector-tab.active {
   background: var(--bg-surface-elevated);
   color: var(--text-primary);
+}
+
+[data-ui="v2"] .v2-inspector-tab .v2-count-running {
+  color: var(--success);
+  font-weight: 600;
 }
 
 [data-ui="v2"] .v2-inspector-body {

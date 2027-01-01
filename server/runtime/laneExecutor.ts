@@ -1,4 +1,6 @@
 import { parseMentions, selectPrimaryTaskAgent } from '../../shared/routing.ts'
+import type { ResolvedRunConfig, TaskProcess } from '../../shared/types/processes.ts'
+import { redactEnvForDisplay, resolveProjectRunConfigs } from '../runConfigs.ts'
 import { resolveInvokedSkills } from '../skills.ts'
 import type {
   Agent,
@@ -76,6 +78,7 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
     emit,
     getApiUrl,
     worktreeRoot,
+    processManager,
     queues,
     runningKeys,
     activeRunIdByKey,
@@ -341,6 +344,27 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
     prStatus: PrStatusSnapshot | null,
     prWorktreeStatus: PrWorktreeStatus | null,
   ): { freshPrompt: string; fallbackPrompt: string } {
+    const workspacePath = task?.worktree_path || project.path
+    let runConfigs: ResolvedRunConfig[] = []
+    let taskProcesses: TaskProcess[] = []
+    if (task) {
+      try {
+        runConfigs = resolveProjectRunConfigs(db, project, workspacePath).resolved.map((cfg) => ({
+          ...cfg,
+          env: redactEnvForDisplay(cfg.env),
+        }))
+      } catch {
+        runConfigs = []
+      }
+      try {
+        taskProcesses = processManager
+          ? processManager.listTaskProcesses(task.id)
+          : db.listTaskProcesses(task.id)
+      } catch {
+        taskProcesses = []
+      }
+    }
+
     if (isEphemeral) {
       const freshPrompt = buildEphemeralStepPrompt({
         project,
@@ -351,6 +375,8 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
         promptOverride: item.promptOverride,
         prStatus,
         prWorktreeStatus,
+        runConfigs,
+        taskProcesses,
       })
       return { freshPrompt, fallbackPrompt: freshPrompt }
     }
@@ -360,7 +386,6 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
       : null
     const lastPrHeadSha = existingTaskSession?.last_pr_head_sha ?? null
     const triggerText = item.promptOverride?.trim() || item.triggerMessage?.body || ''
-    const workspacePath = task?.worktree_path || project.path
     const invokedSkills = triggerText
       ? resolveInvokedSkills(triggerText, { workspacePath })
       : []
@@ -385,6 +410,8 @@ export function createLaneExecutor(ctx: RuntimeContext, deps: LaneExecutorDeps) 
       lastPrHeadSha,
       prWorktreeStatus,
       invokedSkills,
+      runConfigs,
+      taskProcesses,
     }
     const fallbackPrompt = buildPrompt({
       ...promptInput,

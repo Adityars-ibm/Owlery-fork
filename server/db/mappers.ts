@@ -21,6 +21,12 @@ import type {
   TaskWorkflowStatus,
   Workflow,
 } from '../../shared/types/domain.ts'
+import type {
+  ProjectRunConfig,
+  RunConfigKind,
+  TaskProcess,
+  TaskProcessStatus,
+} from '../../shared/types/processes.ts'
 import {
   CI_AUTO_FIX_MAX_ATTEMPTS_DEFAULT,
   CI_AUTO_FIX_MAX_ATTEMPTS_MAX,
@@ -30,7 +36,9 @@ import {
   VALID_APPROVAL_KINDS,
   VALID_NOTIFICATION_KINDS,
   VALID_WORKFLOW_STATUSES,
+  parseJsonNumberRecord,
   parseJsonStringArray,
+  parseJsonStringRecord,
   parseTaskWorkflowStepsJson,
   parseWorkflowStepDefsJson,
 } from './connection.ts'
@@ -368,3 +376,66 @@ export function toApproval(row: Record<string, unknown>): Approval {
       row.decided_at === null || row.decided_at === undefined ? null : String(row.decided_at),
   }
 }
+
+export function toProjectRunConfig(row: Record<string, unknown>): ProjectRunConfig {
+  const rawKind = String(row.kind ?? 'service')
+  const kind: RunConfigKind = rawKind === 'script' ? 'script' : 'service'
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    name: String(row.name),
+    kind,
+    command: String(row.command),
+    cwd_rel: String(row.cwd_rel ?? ''),
+    env: parseJsonStringRecord(row.env_json),
+    env_file: row.env_file === null || row.env_file === undefined ? null : String(row.env_file),
+    port_names: parseJsonStringArray(row.port_names_json),
+    url_template:
+      row.url_template === null || row.url_template === undefined
+        ? null
+        : String(row.url_template),
+    ready_pattern:
+      row.ready_pattern === null || row.ready_pattern === undefined
+        ? null
+        : String(row.ready_pattern),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  }
+}
+
+export function toTaskProcess(row: Record<string, unknown>): TaskProcess {
+  const rawKind = String(row.kind ?? 'service')
+  const kind: RunConfigKind = rawKind === 'script' ? 'script' : 'service'
+  const rawStatus = String(row.status ?? 'starting')
+  const status: TaskProcessStatus =
+    rawStatus === 'running' ||
+    rawStatus === 'exited' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'stopped'
+      ? rawStatus
+      : 'starting'
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    task_id: String(row.task_id),
+    config_id:
+      row.config_id === null || row.config_id === undefined ? null : String(row.config_id),
+    name: String(row.name),
+    kind,
+    command: String(row.command),
+    cwd: String(row.cwd),
+    started_by: String(row.started_by ?? 'user'),
+    status,
+    pid: row.pid === null || row.pid === undefined ? null : Number(row.pid),
+    exit_code:
+      row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+    signal: row.signal === null || row.signal === undefined ? null : String(row.signal),
+    ports: parseJsonNumberRecord(row.ports_json),
+    urls: parseJsonStringArray(row.urls_json),
+    log_path: String(row.log_path),
+    log_truncated: Boolean(row.log_truncated),
+    started_at: String(row.started_at),
+    ended_at: row.ended_at === null || row.ended_at === undefined ? null : String(row.ended_at),
+  }
+}
+

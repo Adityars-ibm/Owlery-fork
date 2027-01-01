@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { ResolvedRunConfig, TaskProcess } from '../../shared/types/processes.ts'
 import type { DiscoveredSkill } from '../../shared/types/skills.ts'
 import type { Agent, Memory, Message, Project, Task } from '../db.ts'
 import type { PrStatusSnapshot } from '../github.ts'
@@ -54,6 +55,8 @@ export interface BuildPromptInput {
   lastPrHeadSha?: string | null
   prWorktreeStatus?: PrWorktreeStatus | null
   invokedSkills?: DiscoveredSkill[]
+  runConfigs?: ResolvedRunConfig[]
+  taskProcesses?: TaskProcess[]
 }
 
 export const DEFAULT_EPHEMERAL_STEP_ROLE_PROMPT =
@@ -68,6 +71,8 @@ export interface BuildEphemeralStepPromptInput {
   promptOverride?: string | null
   prStatus?: PrStatusForPrompt | null
   prWorktreeStatus?: PrWorktreeStatus | null
+  runConfigs?: ResolvedRunConfig[]
+  taskProcesses?: TaskProcess[]
 }
 
 export interface CapturedBobArtifact {

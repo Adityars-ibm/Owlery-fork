@@ -10,6 +10,7 @@ import type {
 } from '../db.ts'
 import type { BobRunner, WorkflowContext } from '../bob.ts'
 import type { PrStatusSnapshot } from '../github.ts'
+import type { ProcessManager } from './processManager.ts'
 
 export const PR_URL_RE = /https:\/\/github\.com\/[^\s)\]>]+\/pull\/\d+/i
 export const EPHEMERAL_LANE_PREFIX = 'ephemeral:'
@@ -57,6 +58,7 @@ export interface EventBusOptions {
   emit?: (event: SseEvent) => void
   worktreeRoot?: string
   getPrStatus?: PrStatusProvider
+  processManager?: ProcessManager
 }
 
 export interface DispatchMessageOptions {
@@ -151,6 +153,7 @@ export interface RuntimeContext {
   emit: (event: SseEvent) => void
   getApiUrl: () => string
   worktreeRoot: string | undefined
+  processManager?: ProcessManager
   queues: Map<string, QueuedTask[]>
   runningKeys: Set<string>
   activeRunIdByKey: Map<string, string>
@@ -229,6 +232,7 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
   const emit = options.emit ?? (() => {})
   const getApiUrl = () => (typeof options.apiUrl === 'function' ? options.apiUrl() : options.apiUrl)
   const worktreeRoot = options.worktreeRoot
+  const processManager = options.processManager
 
   const queues = new Map<string, QueuedTask[]>()
   const runningKeys = new Set<string>()
@@ -539,6 +543,7 @@ export function createRuntimeContext(options: EventBusOptions): RuntimeContext {
     emit,
     getApiUrl,
     worktreeRoot,
+    processManager,
     queues,
     runningKeys,
     activeRunIdByKey,

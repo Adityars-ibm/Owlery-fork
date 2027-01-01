@@ -180,6 +180,18 @@
   color: var(--success);
 }
 
+.task-header-summary-row .task-pill.process-running,
+.task-header-summary-row .task-process-url-chip {
+  height: var(--pill-h-md);
+  font-size: var(--text-xs);
+}
+
+.task-header-summary-row .task-pill.process-running:focus-visible,
+.task-header-summary-row .task-process-url-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
 /* Expandable Details drawer (no overflow: hidden so popovers float cleanly) */
 .task-header-drawer {
   display: flex;

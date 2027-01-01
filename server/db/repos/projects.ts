@@ -170,6 +170,7 @@ export function createProjectsRepo(ctx: DbContext) {
           projectId,
         ).changes,
       )
+      runSql('DELETE FROM task_processes WHERE project_id = ?', projectId)
       const taskWorkflows = Number(
         runSql('DELETE FROM task_workflows WHERE project_id = ?', projectId).changes,
       )
@@ -194,6 +195,7 @@ export function createProjectsRepo(ctx: DbContext) {
       let workflows = 0
       let agents = 0
       if (includeAgentsAndWorkflows) {
+        runSql('DELETE FROM project_run_configs WHERE project_id = ?', projectId)
         workflows = Number(
           runSql('DELETE FROM workflows WHERE project_id = ?', projectId).changes,
         )

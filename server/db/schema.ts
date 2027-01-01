@@ -195,6 +195,52 @@ export function initializeSchema(sqlite: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe
       ON notifications (dedupe_key)
       WHERE dedupe_key IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS project_run_configs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'service',
+      command TEXT NOT NULL,
+      cwd_rel TEXT NOT NULL DEFAULT '',
+      env_json TEXT NOT NULL DEFAULT '{}',
+      env_file TEXT,
+      port_names_json TEXT NOT NULL DEFAULT '[]',
+      url_template TEXT,
+      ready_pattern TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_project_run_configs_project_name_ci
+      ON project_run_configs (project_id, LOWER(name));
+
+    CREATE TABLE IF NOT EXISTS task_processes (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      config_id TEXT REFERENCES project_run_configs(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'service',
+      command TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      started_by TEXT NOT NULL DEFAULT 'user',
+      status TEXT NOT NULL DEFAULT 'starting',
+      pid INTEGER,
+      exit_code INTEGER,
+      signal TEXT,
+      ports_json TEXT NOT NULL DEFAULT '{}',
+      urls_json TEXT NOT NULL DEFAULT '[]',
+      log_path TEXT NOT NULL,
+      log_truncated INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      ended_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_task_processes_task_started
+      ON task_processes (task_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_task_processes_project_status
+      ON task_processes (project_id, status);
   `)
 
   const hasColumn = (table: string, column: string): boolean => {

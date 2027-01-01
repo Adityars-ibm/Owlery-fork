@@ -117,6 +117,7 @@ export function registerProjectRoutes(router: Router): void {
       return
     }
     await ctx.bus.cancelProjectRuns(existing.id)
+    await ctx.processManager.stopProjectProcesses(existing.id, { deleteLogs: true })
     for (const task of ctx.db.listTasks(existing.id)) {
       if (task.worktree_path) {
         await removeTaskWorktreeAsync(existing.path, task.worktree_path)
@@ -136,6 +137,7 @@ export function registerProjectRoutes(router: Router): void {
     const body = await readJsonBody(req)
     const includeAgentsAndWorkflows = Boolean(body.includeAgentsAndWorkflows)
     await ctx.bus.cancelProjectRuns(project.id)
+    await ctx.processManager.stopProjectProcesses(project.id, { deleteLogs: true })
     for (const task of ctx.db.listTasks(project.id)) {
       if (task.worktree_path) {
         await removeTaskWorktreeAsync(project.path, task.worktree_path)

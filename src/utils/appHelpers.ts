@@ -20,6 +20,7 @@ export type TaskTabKey =
   | 'chat'
   | 'workflows'
   | 'changes'
+  | 'run'
   | 'artifacts'
   | 'inbox'
   | 'runs';
@@ -41,6 +42,7 @@ export const TASK_TAB_ORDER: readonly TaskTabKey[] = [
   'chat',
   'workflows',
   'changes',
+  'run',
   'artifacts',
   'inbox',
   'runs',

@@ -36,6 +36,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Terminal,
   Trash2,
   Workflow as WorkflowIcon,
   X,
@@ -64,6 +65,7 @@ import {
   listProjectPrStatuses,
   listProjects,
   listRuns,
+  listTaskProcesses,
   listTaskWorkflows,
   listTasks,
   listWorkflows,
@@ -95,6 +97,7 @@ import {
   type Task,
   type TaskArtifactSummary,
   type TaskGitStatus,
+  type TaskProcess,
   type TaskWorkflow,
   type Workflow,
 } from './api';
@@ -116,6 +119,7 @@ import { Runs, type RunsScope } from './features/task-room/Runs';
 import { TaskArtifactsTab } from './features/task-room/TaskArtifactsTab';
 import { TaskChangesTab } from './features/task-room/TaskChangesTab';
 import { TaskInspectorV2, type InspectorTabKey } from './features/task-room/TaskInspectorV2';
+import { TaskRunTab } from './features/task-room/TaskRunTab';
 import { TaskWorkflowsTab } from './features/workflows/TaskWorkflowsTab';
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
@@ -232,6 +236,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [taskArtifacts, setTaskArtifacts] = useState<TaskArtifactSummary[]>([]);
+  const [taskProcesses, setTaskProcesses] = useState<TaskProcess[]>([]);
   const [taskChangedFilesCount, setTaskChangedFilesCount] = useState<number>(0);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runActivityByRunId, setRunActivityByRunId] = useState<Record<string, string>>({});
@@ -575,6 +580,7 @@ export function App() {
     setMessages([]);
     setMemories([]);
     setTaskArtifacts([]);
+    setTaskProcesses([]);
     setTaskChangedFilesCount(0);
     setRuns([]);
     setRunActivityByRunId({});
@@ -634,6 +640,7 @@ export function App() {
     setShowHeaderDetails(false);
     setWorkflowHistory([]);
     setTaskArtifacts([]);
+    setTaskProcesses([]);
     setTaskChangedFilesCount(0);
   }, [activeTaskId]);
 
@@ -655,6 +662,25 @@ export function App() {
     }
     void refreshTaskArtifacts(activeTaskId);
   }, [activeTaskId, refreshTaskArtifacts]);
+
+  const refreshTaskProcesses = useCallback(async (taskId: string) => {
+    try {
+      const list = await listTaskProcesses(taskId);
+      if (activeTaskIdRef.current === taskId) {
+        setTaskProcesses(list);
+      }
+    } catch {
+      // Ignore task processes fetch errors so main UI stays responsive.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setTaskProcesses([]);
+      return;
+    }
+    void refreshTaskProcesses(activeTaskId);
+  }, [activeTaskId, refreshTaskProcesses]);
 
   const refreshTaskWorkflowHistory = useCallback(async (taskId: string) => {
     try {
@@ -815,6 +841,27 @@ export function App() {
       );
     };
 
+    const isTaskProcessForProject = (
+      candidate: unknown,
+      projectId: string
+    ): candidate is TaskProcess => {
+      if (!candidate || typeof candidate !== 'object') return false;
+      const c = candidate as Partial<TaskProcess>;
+      return (
+        typeof c.id === 'string' &&
+        typeof c.project_id === 'string' &&
+        c.project_id === projectId &&
+        typeof c.task_id === 'string' &&
+        typeof c.name === 'string' &&
+        typeof c.command === 'string' &&
+        typeof c.status === 'string' &&
+        typeof c.started_at === 'string' &&
+        Array.isArray(c.urls) &&
+        typeof c.ports === 'object' &&
+        c.ports !== null
+      );
+    };
+
     const isTaskForProject = (payload: unknown, projectId: string): payload is Task => {
       if (!payload || typeof payload !== 'object') return false;
       const candidate = payload as Partial<Task>;
@@ -915,6 +962,7 @@ export function App() {
       const tid = activeTaskIdRef.current;
       if (tid) {
         void refreshTaskArtifacts(tid);
+        void refreshTaskProcesses(tid);
         void refreshTaskWorkflowHistory(tid);
       }
     };
@@ -1159,6 +1207,7 @@ export function App() {
           if (pid && ev.projectId === pid) {
             setActiveTaskId(null);
             setTaskArtifacts([]);
+            setTaskProcesses([]);
             setWorkflowHistory([]);
             setRunActivityByRunId({});
             setActivityLogByRunId({});
@@ -1298,6 +1347,75 @@ export function App() {
               void refreshTaskArtifacts(activeTaskIdRef.current);
             }
           }
+          return;
+        }
+
+        if (type === 'task_process.updated') {
+          const rawEv = ev as Record<string, unknown>;
+          const rawPayload =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : null;
+          const candidateProcess =
+            rawEv.process ??
+            rawPayload?.process ??
+            (isTaskProcessForProject(rawPayload, pid) ? rawPayload : null);
+          const targetTaskId =
+            (typeof rawEv.taskId === 'string' && rawEv.taskId) ||
+            (typeof rawPayload?.taskId === 'string' && rawPayload.taskId) ||
+            (typeof rawPayload?.task_id === 'string' && rawPayload.task_id) ||
+            (isTaskProcessForProject(candidateProcess, pid) ? candidateProcess.task_id : null);
+
+          if (targetTaskId && activeTaskIdRef.current === targetTaskId) {
+            if (
+              isTaskProcessForProject(candidateProcess, pid) &&
+              candidateProcess.task_id === targetTaskId
+            ) {
+              setTaskProcesses((prev) => upsertById(prev, candidateProcess, true));
+            } else {
+              void refreshTaskProcesses(targetTaskId);
+            }
+          } else if (!targetTaskId && activeTaskIdRef.current) {
+            void refreshTaskProcesses(activeTaskIdRef.current);
+          }
+          return;
+        }
+
+        if (type === 'task_process.deleted') {
+          const rawEv = ev as Record<string, unknown>;
+          const rawPayload =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : null;
+          const targetTaskId =
+            (typeof rawEv.taskId === 'string' && rawEv.taskId) ||
+            (typeof rawPayload?.taskId === 'string' && rawPayload.taskId) ||
+            (typeof rawPayload?.task_id === 'string' && rawPayload.task_id) ||
+            null;
+          const deletedId =
+            (typeof rawEv.processId === 'string' && rawEv.processId) ||
+            (typeof rawPayload?.processId === 'string' && rawPayload.processId) ||
+            (typeof rawPayload?.process_id === 'string' && rawPayload.process_id) ||
+            (typeof rawPayload?.id === 'string' && rawPayload.id) ||
+            null;
+
+          if (targetTaskId && activeTaskIdRef.current === targetTaskId) {
+            if (deletedId) {
+              setTaskProcesses((prev) => prev.filter((p) => p.id !== deletedId));
+            } else {
+              void refreshTaskProcesses(targetTaskId);
+            }
+          } else if (!targetTaskId && activeTaskIdRef.current) {
+            if (deletedId) {
+              setTaskProcesses((prev) => prev.filter((p) => p.id !== deletedId));
+            } else {
+              void refreshTaskProcesses(activeTaskIdRef.current);
+            }
+          }
+          return;
+        }
+
+        if (type === 'run_config.updated') {
           return;
         }
 
@@ -1534,6 +1652,7 @@ export function App() {
     refreshProjects,
     refreshRuns,
     refreshTaskArtifacts,
+    refreshTaskProcesses,
     refreshTaskWorkflowHistory,
   ]);
 
@@ -1671,6 +1790,41 @@ export function App() {
     }
   }, []);
 
+  const handleTaskProcessesChange = useCallback((next: TaskProcess[]) => {
+    const currentTaskId = activeTaskIdRef.current;
+    if (!currentTaskId) {
+      setTaskProcesses([]);
+      return;
+    }
+    setTaskProcesses(next.filter((p) => p.task_id === currentTaskId));
+  }, []);
+
+  const activeTaskRunningProcesses = useMemo(
+    () => taskProcesses.filter((p) => p.status === 'running' || p.status === 'starting'),
+    [taskProcesses]
+  );
+
+  const activeTaskRunningUrls = useMemo(() => {
+    const seen = new Set<string>();
+    const result: { url: string; label: string }[] = [];
+    for (const proc of activeTaskRunningProcesses) {
+      if (!Array.isArray(proc.urls)) continue;
+      for (const rawUrl of proc.urls) {
+        if (typeof rawUrl !== 'string' || !isSafeHttpUrl(rawUrl) || seen.has(rawUrl)) continue;
+        seen.add(rawUrl);
+        let label = rawUrl;
+        try {
+          label = new URL(rawUrl).host;
+        } catch {
+          // Keep rawUrl fallback if host extraction fails.
+        }
+        result.push({ url: rawUrl, label });
+        if (result.length >= 2) return result;
+      }
+    }
+    return result;
+  }, [activeTaskRunningProcesses]);
+
   const handleSendDiffFeedback = useCallback(
     async (content: string, options: { interrupt: boolean }): Promise<boolean> => {
       if (!activeProject || !activeTask) return false;
@@ -1720,6 +1874,7 @@ export function App() {
     const tid = activeTaskIdRef.current;
     if (tid) {
       void refreshTaskArtifacts(tid);
+      void refreshTaskProcesses(tid);
       void refreshTaskWorkflowHistory(tid);
     }
   }, [
@@ -1727,6 +1882,7 @@ export function App() {
     refreshProjects,
     refreshActiveProjectData,
     refreshTaskArtifacts,
+    refreshTaskProcesses,
     refreshTaskWorkflowHistory,
   ]);
 
@@ -2757,6 +2913,20 @@ export function App() {
         />
       );
     }
+    if (section === 'run') {
+      return (
+        <TaskRunTab
+          projectId={activeProject.id}
+          taskId={activeTask.id}
+          isTaskDone={activeTask.status === 'done'}
+          agents={agents}
+          processes={taskProcesses}
+          onProcessesChange={handleTaskProcessesChange}
+          onSendLogsToAgent={handleSendDiffFeedback}
+          onError={reportError}
+        />
+      );
+    }
     if (section === 'artifacts') {
       return (
         <TaskArtifactsTab
@@ -3464,6 +3634,43 @@ export function App() {
                       </button>
                     );
                   })()}
+                {activeTaskRunningProcesses.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className={`task-pill process-running${
+                        taskTab === 'run' ||
+                        (uiVersion === 'v2' && v2InspectorOpen && activeV2InspectorTab === 'run')
+                          ? ' active'
+                          : ''
+                      }`}
+                      aria-pressed={
+                        taskTab === 'run' ||
+                        (uiVersion === 'v2' && v2InspectorOpen && activeV2InspectorTab === 'run')
+                      }
+                      title={`${activeTaskRunningProcesses.length} running process${
+                        activeTaskRunningProcesses.length === 1 ? '' : 'es'
+                      } — click to open Run tab`}
+                      onClick={() => openTaskSection('run')}
+                    >
+                      <span className="tab-live-dot process-live-dot" aria-hidden="true" />
+                      <span>{activeTaskRunningProcesses.length} running</span>
+                    </button>
+                    {activeTaskRunningUrls.map(({ url, label }) => (
+                      <a
+                        key={url}
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="task-pill task-process-url-chip"
+                        title={`Open ${url}`}
+                      >
+                        <span className="task-pill-truncate">{label}</span>
+                        <ExternalLink size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                      </a>
+                    ))}
+                  </>
+                )}
               </div>
 
               {showHeaderDetails && (
@@ -3970,6 +4177,33 @@ export function App() {
                 </button>
                 <button
                   ref={(el) => {
+                    tabButtonRefs.current.run = el;
+                  }}
+                  id="task-tab-run"
+                  type="button"
+                  role="tab"
+                  aria-selected={taskTab === 'run'}
+                  aria-controls="task-tabpanel"
+                  tabIndex={taskTab === 'run' ? 0 : -1}
+                  className={`tab-btn${taskTab === 'run' ? ' active' : ''}`}
+                  onClick={() => openTaskSection('run')}
+                  onKeyDown={(e) => handleTaskTabKeyDown(e, 'run')}
+                >
+                  <Terminal size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} />
+                  Run
+                  <span
+                    className={`tab-count${activeTaskRunningProcesses.length > 0 ? ' running' : ''}`}
+                  >
+                    {activeTaskRunningProcesses.length > 0
+                      ? activeTaskRunningProcesses.length
+                      : taskProcesses.length}
+                  </span>
+                  {activeTaskRunningProcesses.length > 0 && (
+                    <span className="tab-live-dot process-live-dot" title="Running process" />
+                  )}
+                </button>
+                <button
+                  ref={(el) => {
                     tabButtonRefs.current.artifacts = el;
                   }}
                   id="task-tab-artifacts"
@@ -4038,6 +4272,8 @@ export function App() {
                     onSelectTab={openTaskSection}
                     hasActiveWorkflow={activeTaskHasActiveWorkflow}
                     changesCount={taskChangedFilesCount}
+                    runningProcessesCount={activeTaskRunningProcesses.length}
+                    processesCount={taskProcesses.length}
                     artifactsCount={taskArtifacts.length}
                     pendingApprovalsCount={taskPendingApprovalsCount}
                     runsCount={taskRuns.length}

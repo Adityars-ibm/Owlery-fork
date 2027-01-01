@@ -1011,11 +1011,27 @@ input[type='checkbox']:focus-visible {
   font-weight: 700;
 }
 
+.tab-count.running,
+.tab-btn.active .tab-count.running {
+  background: var(--success-soft);
+  color: var(--success);
+  font-weight: 600;
+}
+
 .tab-live-dot {
   width: 6px;
   height: 6px;
   border-radius: var(--radius-full);
   background: var(--info);
+  animation: pulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.process-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--success);
   animation: pulse 1.2s ease-in-out infinite;
   flex-shrink: 0;
 }
@@ -3343,6 +3359,45 @@ a.task-pill:active,
   text-underline-offset: 2px;
 }
 
+/* Interactive running process summary pill */
+button.task-pill.process-running {
+  color: var(--success);
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  font-family: var(--font-sans);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+button.task-pill.process-running:hover:not(:disabled) {
+  color: var(--success);
+  border-color: var(--success);
+  background: var(--success-hover);
+}
+
+button.task-pill.process-running.active {
+  color: var(--success);
+  border-color: var(--success);
+  background: var(--success-hover);
+}
+
+/* Interactive local preview URL chip for running processes */
+a.task-pill.task-process-url-chip {
+  color: var(--text-secondary);
+  border-color: var(--border);
+  background: var(--bg-surface-elevated);
+  text-decoration: none;
+  max-width: 190px;
+}
+
+a.task-pill.task-process-url-chip:hover {
+  color: var(--info);
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .task-sessions {
   display: flex;
   align-items: center;
@@ -3696,7 +3751,8 @@ a.task-pill:active,
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .dot.pulse,
-  .tab-live-dot {
+  .tab-live-dot,
+  .process-live-dot {
     animation: none;
   }
 

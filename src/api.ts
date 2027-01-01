@@ -6,3 +6,4 @@ export * from './api/workflows.ts';
 export * from './api/github.ts';
 export * from './api/profile.ts';
 export * from './api/sse.ts';
+export * from './api/processes.ts';

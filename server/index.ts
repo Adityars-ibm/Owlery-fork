@@ -30,11 +30,13 @@ import { registerAgentRoutes } from './routes/agents.ts'
 import { registerApprovalRoutes } from './routes/approvals.ts'
 import { registerGitHubRoutes } from './routes/github.ts'
 import { registerMessageRoutes } from './routes/messages.ts'
+import { registerProcessRoutes } from './routes/processes.ts'
 import { registerProjectRoutes } from './routes/projects.ts'
 import { registerRunRoutes } from './routes/runs.ts'
 import { registerSystemRoutes } from './routes/system.ts'
 import { registerTaskRoutes } from './routes/tasks.ts'
 import { registerWorkflowRoutes } from './routes/workflows.ts'
+import { createProcessManager } from './runtime/processManager.ts'
 
 const SSE_HEARTBEAT_MS = 20_000
 
@@ -48,6 +50,9 @@ export interface CreateAppOptions {
   apiUrl?: string
   pickFolderFn?: () => Promise<string | null>
   worktreeRoot?: string
+  logRoot?: string
+  maxProcessesPerTask?: number
+  portRange?: string
   enablePrWatcher?: boolean
   prPollIntervalMs?: number
   ghBin?: string
@@ -206,6 +211,16 @@ export function createApp(options: CreateAppOptions = {}) {
     return raw
   }
 
+  const processManager = createProcessManager({
+    db,
+    emit,
+    worktreeRoot: options.worktreeRoot,
+    logRoot: options.logRoot,
+    maxProcessesPerTask: options.maxProcessesPerTask,
+    portRange: options.portRange,
+  })
+  processManager.reconcileOnStartup()
+
   const bus = createEventBus({
     db,
     runner,
@@ -213,6 +228,7 @@ export function createApp(options: CreateAppOptions = {}) {
     maxHops,
     emit,
     worktreeRoot: options.worktreeRoot,
+    processManager,
   })
 
   const prWatcher = createPrWatcher({
@@ -285,6 +301,7 @@ export function createApp(options: CreateAppOptions = {}) {
   registerSystemRoutes(router)
   registerProjectRoutes(router)
   registerTaskRoutes(router)
+  registerProcessRoutes(router)
   registerWorkflowRoutes(router)
   registerGitHubRoutes(router)
   registerAgentRoutes(router)
@@ -295,6 +312,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const ctx: RouteContext = {
     db,
     bus,
+    processManager,
     emit,
     broadcastSse,
     sseClients,
@@ -369,6 +387,7 @@ export function createApp(options: CreateAppOptions = {}) {
     closePromise = (async () => {
       bus.setPrStatusProvider(null)
       await bus.shutdown()
+      await processManager.shutdown()
       prWatcher.stop()
       githubQueueWatcher.stop()
       clearInterval(heartbeat)
@@ -396,6 +415,7 @@ export function createApp(options: CreateAppOptions = {}) {
     server,
     db,
     bus,
+    processManager,
     prWatcher,
     githubQueueWatcher,
     emit,
