@@ -521,4 +521,57 @@ describe('Process HTTP routes & owlery proc CLI', () => {
       await cleanup()
     }
   })
+
+  it('guards process start/restart against cross-origin/non-JSON requests and closes /logs/stream on terminal processes', async () => {
+    const { baseUrl, repoDir, cleanup } = await createTempApp()
+    try {
+      const project = (
+        await reqJson(baseUrl, 'POST', '/api/projects', { name: 'Sec', path: repoDir })
+      ).json
+      const task = (
+        await reqJson(baseUrl, 'POST', `/api/projects/${project.id}/tasks`, {
+          title: 'Sec Task',
+          createWorktree: false,
+        })
+      ).json
+
+      const crossSiteRes = await fetch(`${baseUrl}/api/tasks/${task.id}/processes`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'same-site',
+        },
+        body: JSON.stringify({ name: 'bad', command: 'echo hi' }),
+      })
+      assert.equal(crossSiteRes.status, 403)
+
+      const nonJsonRes = await fetch(`${baseUrl}/api/tasks/${task.id}/processes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ name: 'bad', command: 'echo hi' }),
+      })
+      assert.equal(nonJsonRes.status, 415)
+
+      const done = await reqJson(baseUrl, 'POST', `/api/tasks/${task.id}/processes`, {
+        name: 'short',
+        kind: 'script',
+        command: `${process.execPath} -e "console.log('BYE')"`,
+        wait_exit: true,
+        timeout_sec: 5,
+      })
+      assert.equal(done.status, 201)
+      assert.equal(done.json.status, 'exited')
+
+      // Stream for already-exited process should deliver snapshot and end immediately.
+      const streamRes = await fetch(
+        `${baseUrl}/api/tasks/${task.id}/processes/${done.json.id}/logs/stream`,
+      )
+      assert.equal(streamRes.status, 200)
+      const bodyText = await streamRes.text()
+      assert.match(bodyText, /"type":"snapshot"/)
+      assert.match(bodyText, /BYE/)
+    } finally {
+      await cleanup()
+    }
+  })
 })

@@ -443,7 +443,14 @@ async function handleProcCommand({ apiUrl, projectId, agentName, rest }) {
     if (flags.waitExit) payload.wait_exit = true
     const timeoutSec = parseProcTimeoutSec(flags.timeout)
     if (timeoutSec !== undefined) payload.timeout_sec = timeoutSec
-    const requestTimeoutMs = timeoutSec !== undefined ? Math.ceil((timeoutSec + 15) * 1000) : undefined
+    const hasWait =
+      flags.waitFor !== undefined || Boolean(flags.waitPort) || Boolean(flags.waitExit)
+    const requestTimeoutMs =
+      timeoutSec !== undefined
+        ? Math.ceil((timeoutSec + 15) * 1000)
+        : hasWait
+          ? Math.ceil((30 + 15) * 1000)
+          : undefined
     const result = await postJson(
       `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes`,
       payload,
@@ -481,7 +488,13 @@ async function handleProcCommand({ apiUrl, projectId, agentName, rest }) {
     if (flags.waitPort) payload.wait_port = true
     const timeoutSec = parseProcTimeoutSec(flags.timeout)
     if (timeoutSec !== undefined) payload.timeout_sec = timeoutSec
-    const requestTimeoutMs = timeoutSec !== undefined ? Math.ceil((timeoutSec + 15) * 1000) : undefined
+    const hasWait = flags.waitFor !== undefined || Boolean(flags.waitPort)
+    const requestTimeoutMs =
+      timeoutSec !== undefined
+        ? Math.ceil((timeoutSec + 15) * 1000)
+        : hasWait
+          ? Math.ceil((30 + 15) * 1000)
+          : undefined
     const result = await postJson(
       `${apiUrl}/api/tasks/${encodeURIComponent(taskId)}/processes/${encodeURIComponent(target.id)}/restart`,
       payload,

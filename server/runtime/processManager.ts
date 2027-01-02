@@ -125,6 +125,7 @@ const WAIT_MAX_TIMEOUT_SEC = 300
 const WAIT_TAIL_LINES = 40
 const DEFAULT_QUERY_TAIL = 500
 const DEFAULT_SNAPSHOT_TAIL = 500
+const MAX_DETECTED_URLS = 16
 
 const ANSI_STRIP_RE =
   // eslint-disable-next-line no-control-regex
@@ -572,9 +573,10 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     const patch: { urls?: string[]; status?: TaskProcessStatus } = {}
 
     const urls = extractLocalUrls(entry.text)
-    if (urls.length > 0) {
+    if (urls.length > 0 && ap.urlsSet.size < MAX_DETECTED_URLS) {
       let added = false
       for (const url of urls) {
+        if (ap.urlsSet.size >= MAX_DETECTED_URLS) break
         if (!ap.urlsSet.has(url)) {
           ap.urlsSet.add(url)
           added = true
@@ -761,9 +763,15 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     }
 
     let workspacePath: string
-    if (task.worktree_path && fs.existsSync(task.worktree_path)) {
+    if (task.worktree_path !== null) {
+      if (!fs.existsSync(task.worktree_path)) {
+        throw makeError(
+          'Task worktree directory is missing; cannot start process in main checkout',
+          409,
+        )
+      }
       workspacePath = task.worktree_path
-    } else if (task.worktree_path === null && isGitRepo(project.path)) {
+    } else if (isGitRepo(project.path)) {
       const { worktreePath, branchName } = await createTaskWorktreeAsync(
         project.path,
         task.id,
@@ -772,28 +780,30 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         task.branch_name,
         { setupCommand: project.worktree_setup_command },
       )
-      if (worktreePath || branchName) {
-        task =
-          db.updateTask(task.id, {
-            worktree_path: worktreePath,
-            branch_name: branchName,
-          }) ?? task
-        safeEmit({
-          type: 'task.updated',
-          projectId: project.id,
-          taskId: task.id,
-          payload: {
-            ...task,
-            sessions: db.listTaskSessions(task.id),
-            workflow: db.getTaskWorkflow(task.id),
-          },
-        })
+      if (!worktreePath || !fs.existsSync(worktreePath)) {
+        throw makeError(
+          'Task worktree could not be created; cannot start process in main checkout',
+          409,
+        )
       }
-      workspacePath = worktreePath && fs.existsSync(worktreePath) ? worktreePath : project.path
+      task =
+        db.updateTask(task.id, {
+          worktree_path: worktreePath,
+          branch_name: branchName,
+        }) ?? task
+      safeEmit({
+        type: 'task.updated',
+        projectId: project.id,
+        taskId: task.id,
+        payload: {
+          ...task,
+          sessions: db.listTaskSessions(task.id),
+          workflow: db.getTaskWorkflow(task.id),
+        },
+      })
+      workspacePath = worktreePath
     } else {
-      workspacePath = task.worktree_path && fs.existsSync(task.worktree_path)
-        ? task.worktree_path
-        : project.path
+      workspacePath = project.path
     }
 
     return { task, project, workspacePath }
@@ -1001,6 +1011,22 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       throw makeError('Process manager is shutting down', 409)
     }
 
+    if (input.config_id !== undefined && input.config_id !== null && typeof input.config_id !== 'string') {
+      throw makeError('config_id must be a string', 400)
+    }
+    if (input.config_name !== undefined && input.config_name !== null && typeof input.config_name !== 'string') {
+      throw makeError('config_name must be a string', 400)
+    }
+    if (input.wait_port !== undefined && typeof input.wait_port !== 'boolean') {
+      throw makeError('wait_port must be a boolean', 400)
+    }
+    if (input.wait_exit !== undefined && typeof input.wait_exit !== 'boolean') {
+      throw makeError('wait_exit must be a boolean', 400)
+    }
+    if (input.replace !== undefined && typeof input.replace !== 'boolean') {
+      throw makeError('replace must be a boolean', 400)
+    }
+
     let waitForRegex: RegExp | null = null
     if (input.wait_for !== undefined && input.wait_for !== null && input.wait_for !== '') {
       if (typeof input.wait_for !== 'string') {
@@ -1143,6 +1169,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     let allocatedPorts: Record<string, number> = {}
     let logFd: number | null = null
     let apCreated = false
+    let spawnedChild: ChildProcess | null = null
 
     try {
       // Collect required port names.
@@ -1190,12 +1217,20 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         throw makeError('wait_port requires an allocated or configured PORT', 400)
       }
 
+      const templatePorts: Record<string, number> =
+        templateRefs.hasBarePort &&
+        !hasPortKeyCI(Object.keys(allocatedPorts), 'PORT') &&
+        primaryPort !== null
+          ? { PORT: primaryPort, ...allocatedPorts }
+          : allocatedPorts
       const templateCtx = {
-        ports: allocatedPorts,
+        ports: templatePorts,
         worktreePath: workspacePath,
         projectPath: project.path,
       }
-      const expandedCommand = portAllocator.expandTemplate(command, templateCtx)
+      const expandedCommand = normalizeRunConfigCommand(
+        portAllocator.expandTemplate(command, templateCtx),
+      )
       const expandedUrlTemplate = urlTemplate
         ? portAllocator.expandTemplate(urlTemplate, templateCtx)
         : null
@@ -1288,6 +1323,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         detached: !isWin,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
+      spawnedChild = child
 
       const initialStatus: TaskProcessStatus = readyRegex ? 'starting' : 'running'
       const proc = db.createTaskProcess({
@@ -1341,7 +1377,17 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       logFd = null
       apCreated = true
       active.set(proc.id, ap)
-      if (!configId) {
+      const hasOverrides =
+        input.name !== undefined ||
+        input.command !== undefined ||
+        input.kind !== undefined ||
+        input.cwd_rel !== undefined ||
+        input.env !== undefined ||
+        input.env_file !== undefined ||
+        input.port_names !== undefined ||
+        input.url_template !== undefined ||
+        input.ready_pattern !== undefined
+      if (!configId || hasOverrides) {
         const fallback: StartTaskProcessInput = {
           name,
           command,
@@ -1354,21 +1400,22 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           ready_pattern: readyPatternStr,
           started_by: startedBy,
         }
-        const spec: StartTaskProcessInput = input.config_name
-          ? {
-              config_name: input.config_name,
-              ...(input.name !== undefined ? { name: input.name } : {}),
-              ...(input.command !== undefined ? { command: input.command } : {}),
-              ...(input.kind !== undefined ? { kind: input.kind } : {}),
-              ...(input.cwd_rel !== undefined ? { cwd_rel: cwdRel } : {}),
-              ...(input.env !== undefined ? { env: { ...overrideEnv } } : {}),
-              ...(input.env_file !== undefined ? { env_file: envFile } : {}),
-              ...(input.port_names !== undefined ? { port_names: [...requestedPortNames] } : {}),
-              ...(input.url_template !== undefined ? { url_template: urlTemplate } : {}),
-              ...(input.ready_pattern !== undefined ? { ready_pattern: readyPatternStr } : {}),
-              started_by: startedBy,
-            }
-          : fallback
+        const overrides: Partial<StartTaskProcessInput> = {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.command !== undefined ? { command: input.command } : {}),
+          ...(input.kind !== undefined ? { kind: input.kind } : {}),
+          ...(input.cwd_rel !== undefined ? { cwd_rel: cwdRel } : {}),
+          ...(input.env !== undefined ? { env: { ...overrideEnv } } : {}),
+          ...(input.env_file !== undefined ? { env_file: envFile } : {}),
+          ...(input.port_names !== undefined ? { port_names: [...requestedPortNames] } : {}),
+          ...(input.url_template !== undefined ? { url_template: urlTemplate } : {}),
+          ...(input.ready_pattern !== undefined ? { ready_pattern: readyPatternStr } : {}),
+        }
+        const spec: StartTaskProcessInput = configId
+          ? { config_id: configId, ...overrides, started_by: startedBy }
+          : input.config_name
+            ? { config_name: input.config_name, ...overrides, started_by: startedBy }
+            : fallback
         launchSpecs.set(proc.id, { spec, fallback })
       }
       pendingSet.delete(normName)
@@ -1412,6 +1459,9 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       })
     } catch (err) {
       if (!apCreated) {
+        if (spawnedChild) {
+          sendSignalToProcessGroup(spawnedChild, 'SIGKILL')
+        }
         portAllocator.release(allocatedPorts)
         if (logFd !== null) {
           try {
@@ -1473,24 +1523,24 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     const project = db.getProject(task.project_id)
     if (!project) throw makeError('Project not found', 404)
 
-    const workspacePath =
-      task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : project.path
+    if (task.worktree_path !== null && !fs.existsSync(task.worktree_path)) {
+      throw makeError(
+        'Task worktree directory is missing; cannot start process in main checkout',
+        409,
+      )
+    }
+
+    const existingAp = active.get(existing.id)
+    if (existingAp && !existingAp.finalized) {
+      await stopProcess(taskId, existing.id)
+    }
+
+    const workspacePath = task.worktree_path ?? project.path
     const rel = path.relative(path.resolve(workspacePath), path.resolve(existing.cwd))
     const cwdRel =
       rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel)
         ? rel.split(path.sep).join('/')
         : ''
-
-    if (existing.config_id && db.getProjectRunConfig(existing.config_id)) {
-      return startProcess(taskId, {
-        config_id: existing.config_id,
-        replace: true,
-        started_by: existing.started_by,
-        wait_for: opts?.wait_for,
-        wait_port: opts?.wait_port,
-        timeout_sec: opts?.timeout_sec,
-      })
-    }
 
     const waitOpts = {
       replace: true,
@@ -1500,7 +1550,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     }
     const saved = launchSpecs.get(existing.id)
     if (saved) {
-      if (saved.spec.config_name) {
+      if (saved.spec.config_id || saved.spec.config_name) {
         try {
           return await startProcess(taskId, { ...saved.spec, ...waitOpts })
         } catch (err) {
@@ -1511,17 +1561,22 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       return startProcess(taskId, { ...saved.spec, ...waitOpts })
     }
 
+    if (existing.config_id && db.getProjectRunConfig(existing.config_id)) {
+      return startProcess(taskId, {
+        config_id: existing.config_id,
+        started_by: existing.started_by,
+        ...waitOpts,
+      })
+    }
+
     return startProcess(taskId, {
       name: existing.name,
       command: existing.command,
       kind: existing.kind,
       cwd_rel: cwdRel,
       port_names: Object.keys(existing.ports),
-      replace: true,
       started_by: existing.started_by,
-      wait_for: opts?.wait_for,
-      wait_port: opts?.wait_port,
-      timeout_sec: opts?.timeout_sec,
+      ...waitOpts,
     })
   }
 
@@ -1606,6 +1661,8 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       opts?.afterSeq !== undefined && Number.isInteger(opts.afterSeq) && opts.afterSeq >= 0
         ? opts.afterSeq
         : undefined
+    const headZero = opts?.head === 0
+    const tailZero = opts?.tail === 0
     const head =
       opts?.head !== undefined && Number.isInteger(opts.head) && opts.head > 0
         ? opts.head
@@ -1664,7 +1721,9 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     }
 
     let entries: ProcessLogEntry[]
-    if (head !== undefined) {
+    if (headZero || tailZero) {
+      entries = []
+    } else if (head !== undefined) {
       entries = filtered.slice(0, head)
     } else if (tail !== undefined) {
       entries = filtered.slice(-tail)

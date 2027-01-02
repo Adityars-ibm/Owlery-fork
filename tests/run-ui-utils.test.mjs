@@ -206,6 +206,11 @@ describe('buildSendLogsMessage', () => {
     const msg = buildSendLogsMessage(makeProcess({ urls: [] }), []);
     assert.match(msg, /_No log output captured yet\._/);
   });
+
+  it('escapes backticks in proc.command with a wider inline code span', () => {
+    const msg = buildSendLogsMessage(makeProcess({ command: 'echo `uname`' }), []);
+    assert.match(msg, /- Command: `` echo `uname` ``/);
+  });
 });
 
 describe('isSafeHttpUrl', () => {

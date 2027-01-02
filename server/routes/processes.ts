@@ -8,7 +8,7 @@ import type {
   UpdateProjectRunConfigInput,
 } from '../../shared/types/processes.ts'
 import { redactEnvForDisplay, resolveProjectRunConfigs } from '../runConfigs.ts'
-import { readJsonBody, sendError, sendJson } from '../http/helpers.ts'
+import { readJsonBody, readSingleHeader, sendError, sendJson } from '../http/helpers.ts'
 import type { HttpError } from '../http/helpers.ts'
 import type { Router } from '../http/router.ts'
 
@@ -34,6 +34,30 @@ function parseOptionalNonNegIntParam(raw: string | null, label: string): number 
     throw makeBadRequest(`${label} must be a non-negative integer`)
   }
   return num
+}
+
+function isTerminalProcessStatus(status: string): boolean {
+  return status !== 'starting' && status !== 'running'
+}
+
+function assertSafeProcessMutationRequest(
+  req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  opts: { requireJsonContentType: boolean },
+): boolean {
+  const secFetchSite = readSingleHeader(req.headers['sec-fetch-site'])?.trim().toLowerCase()
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    sendError(res, 403, 'Forbidden cross-origin process request')
+    return false
+  }
+  if (opts.requireJsonContentType) {
+    const contentType = readSingleHeader(req.headers['content-type'])?.toLowerCase() ?? ''
+    if (!contentType.includes('application/json')) {
+      sendError(res, 415, 'Content-Type must be application/json')
+      return false
+    }
+  }
+  return true
 }
 
 function sanitizeLogFilename(raw: string): string {
@@ -189,6 +213,9 @@ export function registerProcessRoutes(router: Router): void {
   })
 
   router.post('/api/tasks/:taskId/processes', async (req, res, ctx, params) => {
+    if (!assertSafeProcessMutationRequest(req, res, { requireJsonContentType: true })) {
+      return
+    }
     const task = ctx.db.getTask(params.taskId)
     if (!task) {
       sendError(res, 404, 'Task not found')
@@ -278,6 +305,10 @@ export function registerProcessRoutes(router: Router): void {
       }
       try {
         res.write(`data: ${JSON.stringify(frame)}\n\n`)
+        if (frame.type === 'status' && isTerminalProcessStatus(frame.process.status)) {
+          res.end()
+          cleanup()
+        }
       } catch {
         cleanup()
       }
@@ -293,6 +324,11 @@ export function registerProcessRoutes(router: Router): void {
       })
       res.flushHeaders?.()
       res.write(`data: ${JSON.stringify(sub.snapshot)}\n\n`)
+      if (sub.snapshot.type === 'snapshot' && isTerminalProcessStatus(sub.snapshot.status)) {
+        res.end()
+        cleanup()
+        return
+      }
     } catch {
       cleanup()
       return
@@ -396,6 +432,9 @@ export function registerProcessRoutes(router: Router): void {
   })
 
   router.post('/api/tasks/:taskId/processes/:procId/restart', async (req, res, ctx, params) => {
+    if (!assertSafeProcessMutationRequest(req, res, { requireJsonContentType: false })) {
+      return
+    }
     const task = ctx.db.getTask(params.taskId)
     if (!task) {
       sendError(res, 404, 'Task not found')

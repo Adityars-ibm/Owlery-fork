@@ -297,6 +297,7 @@ export function TaskRunTab({
   const lastSeqRef = useRef(0);
   const activeStreamProcIdRef = useRef<string | null>(null);
   const lastLoadedProcIdRef = useRef<string | null>(null);
+  const lastReloadTokenRef = useRef(0);
   const logViewportRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
@@ -403,9 +404,11 @@ export function TaskRunTab({
     }
 
     const isSameProc = lastLoadedProcIdRef.current === procId;
+    const isManualReload = logReloadToken !== lastReloadTokenRef.current;
+    lastReloadTokenRef.current = logReloadToken;
     // If the process we were live-streaming just transitioned to a terminal state,
     // keep the already-streamed buffer instead of overwriting it with a shorter tail fetch.
-    if (!selectedIsActive && isSameProc && activeStreamProcIdRef.current === procId && logReloadToken === 0) {
+    if (!selectedIsActive && isSameProc && activeStreamProcIdRef.current === procId && !isManualReload) {
       activeStreamProcIdRef.current = null;
       return;
     }

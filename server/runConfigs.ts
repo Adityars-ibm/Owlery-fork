@@ -132,7 +132,7 @@ function detectWorktreePython(workspacePath: string, cwdRel: string): string {
     const absPath = path.join(workspacePath, candidate)
     try {
       if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
-        return cwdRel ? shellQuoteIfNeeded(absPath) : shellQuoteIfNeeded(candidate)
+        return cwdRel ? shellQuoteIfNeeded(`{{WORKTREE}}/${candidate}`) : shellQuoteIfNeeded(candidate)
       }
     } catch {
       continue

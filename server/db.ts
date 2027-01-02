@@ -197,4 +197,3 @@ export function createDb(dbPath?: string) {
 }
 
 export type OwleryDb = ReturnType<typeof createDb>
-

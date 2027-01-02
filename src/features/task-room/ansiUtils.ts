@@ -218,6 +218,19 @@ function makeCodeFence(content: string): string {
   return '`'.repeat(Math.max(3, longest + 1));
 }
 
+function makeInlineCode(value: string): string {
+  const matches = value.match(/`+/g);
+  let longest = 0;
+  if (matches) {
+    for (const run of matches) {
+      if (run.length > longest) longest = run.length;
+    }
+  }
+  const delim = '`'.repeat(longest + 1);
+  const needsPad = value.startsWith('`') || value.endsWith('`');
+  return needsPad ? `${delim} ${value} ${delim}` : `${delim}${value}${delim}`;
+}
+
 export function buildSendLogsMessage(
   proc: TaskProcess,
   entries: ProcessLogEntry[],
@@ -240,7 +253,7 @@ export function buildSendLogsMessage(
   const lines: string[] = [
     `Process logs from **${proc.name}** (${statusSummary}):`,
     '',
-    `- Command: \`${proc.command}\``,
+    `- Command: ${makeInlineCode(proc.command)}`,
     `- Status: \`${proc.status}\``,
   ];
 

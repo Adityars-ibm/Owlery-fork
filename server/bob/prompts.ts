@@ -229,23 +229,27 @@ function sortProcessesActiveFirst(processes: TaskProcess[]): TaskProcess[] {
   })
 }
 
+function collapseOneLine(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim()
+}
+
 function formatProcessLine(proc: TaskProcess): string {
   const details: string[] = [proc.status]
   if (proc.exit_code !== null && proc.exit_code !== undefined) {
     details.push(`exit ${proc.exit_code}`)
   }
   if (proc.started_by) {
-    details.push(`by ${proc.started_by}`)
+    details.push(`by ${collapseOneLine(proc.started_by)}`)
   }
   const portEntries = Object.entries(proc.ports ?? {})
   if (portEntries.length > 0) {
-    details.push(`ports: ${portEntries.map(([k, v]) => `${k}=${v}`).join(', ')}`)
+    details.push(`ports: ${portEntries.map(([k, v]) => `${collapseOneLine(k)}=${v}`).join(', ')}`)
   }
   if (proc.urls && proc.urls.length > 0) {
-    details.push(`urls: ${proc.urls.join(', ')}`)
+    details.push(`urls: ${proc.urls.map(collapseOneLine).join(', ')}`)
   }
-  details.push(`log: \`${proc.log_path}\``)
-  return `- **${proc.name}** (\`${proc.id.slice(0, 8)}\`, ${proc.kind}) [${details.join(' | ')}]`
+  details.push(`log: \`${collapseOneLine(proc.log_path)}\``)
+  return `- **${collapseOneLine(proc.name)}** (\`${proc.id.slice(0, 8)}\`, ${proc.kind}) [${details.join(' | ')}]`
 }
 
 function formatRunConfigsAndProcesses(
@@ -261,18 +265,18 @@ function formatRunConfigsAndProcesses(
     lines.push(`Available run configs (never inspect or print secret env values):`)
     const shown = configs.slice(0, RUN_CONFIGS_MAX_ENTRIES)
     for (const cfg of shown) {
-      const cmdCollapsed = cfg.command.replace(/\s+/g, ' ').trim()
+      const cmdCollapsed = collapseOneLine(cfg.command)
       const cmdPreview =
         cmdCollapsed.length > RUN_CONFIG_CMD_PREVIEW_CHARS
           ? `${cmdCollapsed.slice(0, RUN_CONFIG_CMD_PREVIEW_CHARS - 1)}…`
           : cmdCollapsed
       const meta: string[] = [cfg.kind, cfg.source]
-      if (cfg.cwd_rel) meta.push(`cwd: ${cfg.cwd_rel}`)
-      if (cfg.port_names.length > 0) meta.push(`ports: ${cfg.port_names.join(',')}`)
-      if (cfg.url_template) meta.push(`url: ${cfg.url_template}`)
-      const envKeys = Object.keys(cfg.env ?? {})
+      if (cfg.cwd_rel) meta.push(`cwd: ${collapseOneLine(cfg.cwd_rel)}`)
+      if (cfg.port_names.length > 0) meta.push(`ports: ${cfg.port_names.map(collapseOneLine).join(',')}`)
+      if (cfg.url_template) meta.push(`url: ${collapseOneLine(cfg.url_template)}`)
+      const envKeys = Object.keys(cfg.env ?? {}).map(collapseOneLine)
       if (envKeys.length > 0) meta.push(`env keys: ${envKeys.join(', ')}`)
-      lines.push(`- **${cfg.name}** [${meta.join(' | ')}]: \`${cmdPreview}\``)
+      lines.push(`- **${collapseOneLine(cfg.name)}** [${meta.join(' | ')}]: \`${cmdPreview}\``)
     }
     if (configs.length > shown.length) {
       lines.push(`- ... (${configs.length - shown.length} more configs omitted; run \`owlery proc configs\`)`)

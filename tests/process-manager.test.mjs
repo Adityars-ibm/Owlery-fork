@@ -654,4 +654,121 @@ describe('ProcessManager', () => {
       await fx.cleanup()
     }
   })
+
+  it('fails closed on missing worktree, expands {{PORT}} with static .env PORT, preserves config_id overrides on restart, handles tail=0, rejects non-string config_name, and caps urls', async () => {
+    const fx = makeFixture()
+    try {
+      // 1. Missing worktree_path throws 409 instead of falling back to project.path.
+      const missingWtTask = fx.db.createTask({ project_id: fx.project.id, title: 'Missing WT' })
+      fx.db.updateTask(missingWtTask.id, { worktree_path: path.join(fx.root, 'does-not-exist-wt') })
+      await assert.rejects(
+        () => fx.pm.startProcess(missingWtTask.id, { name: 'no-fallback', command: 'echo hi' }),
+        (err) => err.statusCode === 409,
+      )
+
+      // 2. Non-string config_name / config_id / wait_port return 400.
+      await assert.rejects(
+        () => fx.pm.startProcess(fx.task.id, { name: 'bad', command: 'echo hi', config_name: 123 }),
+        (err) => err.statusCode === 400,
+      )
+      await assert.rejects(
+        () => fx.pm.startProcess(fx.task.id, { name: 'bad', command: 'echo hi', config_id: {} }),
+        (err) => err.statusCode === 400,
+      )
+      await assert.rejects(
+        () => fx.pm.startProcess(fx.task.id, { name: 'bad', command: 'echo hi', wait_port: 'yes' }),
+        (err) => err.statusCode === 400,
+      )
+
+      // 3. {{PORT}} expands even when .env defines a static PORT.
+      fs.writeFileSync(path.join(fx.repoDir, '.env'), 'PORT=45678\n', 'utf8')
+      const staticPortProc = await fx.pm.startProcess(fx.task.id, {
+        name: 'static-port',
+        kind: 'service',
+        command: 'echo PORT_ARG={{PORT}}',
+        env_file: '.env',
+        wait_exit: true,
+        timeout_sec: 10,
+      })
+      assert.equal(staticPortProc.command, 'echo PORT_ARG=45678')
+      const zeroTail = await fx.pm.queryLogs(fx.task.id, staticPortProc.id, { tail: 0 })
+      assert.deepEqual(zeroTail.entries, [])
+      const zeroHead = await fx.pm.queryLogs(fx.task.id, staticPortProc.id, { head: 0 })
+      assert.deepEqual(zeroHead.entries, [])
+
+      // 4. restartProcess preserves config_id overrides and stops the previous process.
+      const savedCfg = fx.db.createProjectRunConfig({
+        project_id: fx.project.id,
+        name: 'base-svc',
+        kind: 'service',
+        command: 'node -e "console.log(\'OVR=\' + (process.env.EXTRA_FLAG || \'missing\')); setInterval(() => {}, 1000);"',
+      })
+      const ovr1 = await fx.pm.startProcess(fx.task.id, {
+        config_id: savedCfg.id,
+        name: 'custom-override-name',
+        env: { EXTRA_FLAG: 'preserved' },
+        wait_for: 'OVR=',
+        timeout_sec: 10,
+      })
+      assert.equal(ovr1.ready, true)
+      const ovr1Pid = ovr1.pid
+      const ovr2 = await fx.pm.restartProcess(fx.task.id, ovr1.id, {
+        wait_for: 'OVR=',
+        timeout_sec: 10,
+      })
+      assert.equal(ovr2.ready, true)
+      assert.equal(ovr2.name, 'custom-override-name')
+      const prevDead = await waitUntil(() => !isPidAlive(ovr1Pid), 2000)
+      assert.equal(prevDead, true)
+      const ovr2Logs = await fx.pm.queryLogs(fx.task.id, ovr2.id)
+      assert.ok(ovr2Logs.entries.some((e) => e.text.includes('OVR=preserved')))
+      await fx.pm.stopProcess(fx.task.id, ovr2.id)
+
+      // 5. urlsSet caps at 16 detected URLs.
+      const urlSpam = await fx.pm.startProcess(fx.task.id, {
+        name: 'url-cap',
+        kind: 'script',
+        command: 'node -e "for (let i = 0; i < 25; i++) console.log(\'http://127.0.0.1:8000/p/\' + i);"',
+        wait_exit: true,
+        timeout_sec: 10,
+      })
+      assert.equal(urlSpam.urls.length, 16)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('rejects expanded commands exceeding 2000 chars before spawning and kills orphaned child if DB insert fails', async () => {
+    const fx = makeFixture()
+    try {
+      const longCmd = `echo ${'x'.repeat(1980)} {{PROJECT}}`
+      assert.ok(longCmd.length <= 2000)
+      await assert.rejects(
+        () => fx.pm.startProcess(fx.task.id, { name: 'too-long', kind: 'script', command: longCmd }),
+        (err) => err.statusCode === 400,
+      )
+      assert.equal(fx.pm.listTaskProcesses(fx.task.id).length, 0)
+
+      // Verify a child spawned before a DB insert failure is SIGKILLed instead of orphaned.
+      const origCreate = fx.db.createTaskProcess
+      let capturedPid = null
+      fx.db.createTaskProcess = (input) => {
+        capturedPid = input.pid
+        throw new Error('simulated DB failure')
+      }
+      try {
+        await assert.rejects(
+          () => fx.pm.startProcess(fx.task.id, { name: 'db-fail', kind: 'script', command: 'sleep 30' }),
+          /simulated DB failure/,
+        )
+      } finally {
+        fx.db.createTaskProcess = origCreate
+      }
+      assert.ok(capturedPid && capturedPid > 0)
+      const killed = await waitUntil(() => !isPidAlive(capturedPid), 2000)
+      assert.equal(killed, true)
+    } finally {
+      await fx.cleanup()
+    }
+  })
 })
